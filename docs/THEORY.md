@@ -415,7 +415,63 @@ where it is fast and where it is validated against the reference algorithm.
 
 ---
 
-## 7. What the validation does and does not establish
+## 7. From CAD surface to voxels (`src/core/mesh.cpp`, `voxelize.cpp`)
+
+### 7.1 Enclosed volume of a triangle mesh
+
+By the divergence theorem with `F = x/3`, `V = ∮ (x·n)/3 dA`. For a triangle
+`(a, b, c)` that integral is the signed volume of the tetrahedron it forms with
+the origin, `a·(b×c)/6`. Summed over a closed surface with outward-facing
+(counter-clockwise) triangles this gives the enclosed volume; a negative sum
+means the surface is inside-out, which the importer uses to flip it. The
+normals stored in STL files are ignored; they are frequently wrong.
+
+### 7.2 Inside/outside by signed ray crossings
+
+A point is inside a closed, consistently oriented surface if a ray from it
+crosses the surface an odd number of times. Counting *signed* crossings
+(+1 where the ray enters, −1 where it leaves, decided by the sign of the
+triangle normal along the ray) gives the winding number, which is also right
+for overlapping shells: inside the union the count is non-zero, whereas plain
+parity would call the overlap "outside".
+
+One ray is shared by a whole column of voxels: for each axis, every triangle is
+projected onto the perpendicular plane, the columns whose sample point falls
+inside the projected triangle are found with edge functions (barycentric
+coordinates), and the crossing coordinate along the axis is interpolated. Each
+column's crossings are sorted and the winding number is accumulated while
+walking along the column. Cost is proportional to the triangles' projected
+area in voxels plus the number of voxels.
+
+### 7.3 Why three directions and a vote
+
+If the surface has a gap, a ray through the gap misses a crossing and
+misclassifies part of its column. The same voxels are also tested by rays
+along the other two axes, which pass through different triangles, so the
+classification uses the majority of the three directions. The number of voxels
+where the directions disagreed is reported; zero means the surface behaved as
+a closed one. This is not a full generalized winding number: two gaps that
+line up along two axes can still fool it, and a large missing patch cannot be
+repaired by any voting.
+
+Sample points are the voxel centres shifted by about 10⁻⁵ h, different in each
+direction, so that rays do not run exactly along mesh edges or through
+vertices of axis-aligned CAD geometry, where a crossing would be counted for
+two triangles or for none.
+
+### 7.4 Grid padding
+
+The multigrid hierarchy halves the grid until a dimension becomes odd, so
+dimensions are rounded up to a multiple of `2^k` (k ≤ 5, limited by the
+thinnest direction, which must keep at least one voxel on the coarsest level).
+Padding voxels are "outside": zero stiffness, no unknowns in the solve, but
+they do occupy memory. The staircase surface of the voxel model means surface
+stresses on curved or inclined faces are mesh-dependent; volume converges with
+`h` (measured in `tests/test_voxelize.cpp`).
+
+---
+
+## 8. What the validation does and does not establish
 
 - Element and assembly: patch test and comparison with an independent direct
   solve establish that `K u = f` is solved correctly for the *voxel model*.

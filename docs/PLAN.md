@@ -29,6 +29,11 @@ The text below is the plan as written before coding. What changed, and why:
    because the installed driver is older than the toolkit (BUILDING.md).
 6. **Tests.** An in-repo header replaced a test framework; the FD gradient test
    became a step-size study after the single-step version proved inconclusive.
+7. **Dependencies (milestone 3).** `glad` was added as the OpenGL loader (small,
+   not listed in the prompt). vcpkg uses the release-only triplet to keep
+   OpenCASCADE's build time and disk use down.
+8. **Voxelizer.** Signed ray crossings with a 3-direction majority vote (the
+   prompt's "robust ray parity" option), not the generalized winding number.
 
 ## 0. Machine findings
 

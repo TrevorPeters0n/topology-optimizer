@@ -216,3 +216,88 @@ support (FDM); nothing in the optimizer knows that yet.
 - Minimum member size is controlled only through `r_min`; given the element's
   shear locking (milestone 1), `r_min` should be at least ~2 voxels for the FE
   result to be trustworthy in thin members.
+
+---
+
+## Milestone 3 — STL/STEP import, voxelization, 3D viewer
+
+### What works
+
+- **STL import**, ASCII and binary (detected from the file), vertices welded,
+  normals from vertex order (the file's normals are ignored), inside-out meshes
+  flipped, open-edge count reported.
+- **STEP import** through OpenCASCADE 8.0.1: every B-rep face is tessellated
+  and its triangles carry the face index (the basis for face selection in
+  milestone 4); the file's length unit is converted to mm.
+- **Voxelizer**: signed ray crossings along x, y and z with a 2-of-3 vote
+  (THEORY.md section 7), grid padded for multigrid, part centred in the grid.
+- **Viewer** (`topopt_app`): load by path or file dialog; shaded part with
+  bounding box and axes; orbit, pan, zoom, preset views; mesh statistics with a
+  watertightness indicator; material picker with units; voxel-size input with
+  live grid dimensions, voxel count and GPU-memory estimate before running; a
+  warning when the thinnest dimension has fewer than 4 voxels; voxelize and
+  preview the voxel model.
+- CLI: `topopt_cli voxelize <file> --h <mm>`.
+- `make_samples` writes an L-bracket with bolt holes as STEP and STL.
+
+### Test results
+
+| Test | Result | Tolerance |
+|------|--------|-----------|
+| Box 20×10×5 mm, h = 0.5: voxel volume, voxel-by-voxel classification | exact | 1e-12 |
+| Sphere R = 10: voxel vs mesh volume at h = 1 / 0.5 / 0.25 mm | 1.06 % / 0.34 % / 0.08 % | 1 % at 0.5, 0.5 % at 0.25 |
+| Leaky sphere (3 triangles removed, 9 open edges), inside-voxel count vs intact | identical (138 voxels decided by vote) | 0.5 % |
+| Two overlapping box shells: voxel volume vs union | exact | 1e-12 |
+| STL binary / ASCII / inside-out round trip: counts, closed surface, volume | 1e-9 | 1e-6 |
+| Thin plate 80×60×3 mm: coarsest multigrid level | 2016 DOFs | 20 000 |
+| STEP block with hole: faces | 7, all tagged | 7 |
+| STEP: watertight after welding | 0 open edges | 0 |
+| STEP written in mm and in inches: size and position in mm | ≤ 4e-11 mm | 1e-6 mm |
+| STEP volume vs exact, deflection 0.05 / 0.005 mm | 3.4e-4 / 7.6e-5 | 3e-3 / 5e-4 |
+| STEP → voxels at h = 0.5 mm, volume vs exact | 3.2e-3 | 1e-2 |
+| L-shape from two shells → voxels → GPU solve vs direct solve (h = 2.5 mm) | 1.4e-11 | 1e-6 |
+| … deflection h = 2.5 → 1.25 mm | 4.5 % change | 10 % |
+
+The L-shape deflection converges 0.2368 → 0.2480 → 0.2527 mm at h = 2.5,
+1.25, 0.5 mm (1.9 % between the last two). The sample bracket voxelizes with
+−0.04 % volume error at 0.5 mm.
+
+### Timings
+
+| Operation | Time |
+|-----------|-----:|
+| Load `l_bracket.step` (17 faces, 544 triangles) | 0.04 s |
+| Voxelize bracket at 0.5 mm (1.15 M-voxel grid) | 0.013 s |
+| Voxelize bracket at 0.25 mm (9.2 M-voxel grid) | 0.07 s |
+| GPU solve, L-shape at 0.5 mm (320 k part voxels in a 1.15 M grid), rtol 1e-8 | 0.56 s, 27 PCG its |
+
+### How the viewer was checked
+
+By me, through the screenshot mode: the STEP bracket and the voxelized STL
+bracket render correctly with the panel contents shown. **Not checked: mouse
+orbit/pan/zoom and the file dialog**, which need a person at the window.
+The preset-view buttons use the same camera code as the screenshots.
+
+### Changes to earlier milestones
+
+- Multigrid may now coarsen down to a single voxel of thickness, so thin
+  plates do not end with a huge coarsest problem. Milestone 1–2 tests rerun.
+- Grid padding picks the smallest power-of-two multiple that leaves a coarsest
+  level of ≤ 3000 DOFs, instead of always the largest: padding to 32 inflated
+  the bracket grid by 64 %.
+
+### Known limitations
+
+- **Bounding-box grid.** Memory and matrix-free work scale with the box, not
+  the part: the bracket fills 17 % of its grid (195 k of 1.15 M voxels at
+  0.5 mm). Outside voxels cost memory and kernel time but no unknowns. A sparse
+  grid would fix this and is a substantial change to the solver.
+- The 3-direction vote copes with small gaps, not with large missing patches or
+  gaps that line up along two axes.
+- STEP files with several solids are treated as one surface; faces shared
+  between touching solids would be counted twice. Assemblies are not handled.
+- The voxel preview draws every boundary face; fine up to a few million
+  voxels, not optimised beyond that.
+- The STEP tessellation tolerance is fixed at 0.05 mm in the app.
+- Face picking, supports and loads are milestone 4; the viewer cannot run the
+  optimizer yet.

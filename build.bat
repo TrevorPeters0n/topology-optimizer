@@ -20,5 +20,5 @@ if not defined CUDA_PATH for /d %%D in ("%ProgramFiles%\NVIDIA GPU Computing Too
 if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
 rem Build directory: "build" unless TOPOPT_BUILD_DIR is set (e.g. build-double for -DTOPOPT_DOUBLE=ON).
 if not defined TOPOPT_BUILD_DIR set "TOPOPT_BUILD_DIR=build"
-cmake -S "%~dp0." -B "%~dp0%TOPOPT_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_INSTALLED_DIR="%~dp0build\vcpkg_installed" %* || exit /b 1
+cmake -S "%~dp0." -B "%~dp0%TOPOPT_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-release -DVCPKG_HOST_TRIPLET=x64-windows-release -DVCPKG_INSTALLED_DIR="%~dp0build\vcpkg_installed_m3" -DVCPKG_INSTALL_OPTIONS=--clean-after-build %* || exit /b 1
 cmake --build "%~dp0%TOPOPT_BUILD_DIR%" || exit /b 1

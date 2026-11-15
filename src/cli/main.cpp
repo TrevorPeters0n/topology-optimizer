@@ -4,8 +4,10 @@
 //   topopt_cli bench <cantilever|mbb> [nx ny nz] [--top3d] [--optimizer oc|mma]
 //                    [--volfrac v] [--rmin r_mm] [--max-iter n] [--out <dir>]
 //   topopt_cli solve <nx> <ny> <nz> [--rtol r]     single FE solve (timing / VRAM)
+//   topopt_cli voxelize <part.stl|.step> --h <mm> [--out <dir>]   import + voxelize report
 #include "core/benchmarks.h"
 #include "core/project_io.h"
+#include "core/voxelize.h"
 #include "gpu/optimizer.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -156,6 +158,36 @@ int main(int argc, char** argv) {
             else if (optName == "oc") set.optimizer = OptimizerKind::OC;
             set.maxIter = std::stoi(option("--max-iter", std::to_string(set.maxIter).c_str()));
             return runOptimization(p, set, option("--out", ""));
+        }
+        if (args[0] == "voxelize" && args.size() >= 2) {
+            const double t0 = now();
+            const TriMesh mesh = loadMesh(args[1]);
+            const double tLoad = now() - t0;
+            double lo[3], hi[3];
+            mesh.bounds(lo, hi);
+            std::printf("%s: %zu triangles, %zu vertices", args[1].c_str(), mesh.tris.size(), mesh.verts.size());
+            if (mesh.numFaces) std::printf(", %u B-rep faces", mesh.numFaces);
+            std::printf(" (loaded in %.3f s)\n", tLoad);
+            std::printf("Size %.4f x %.4f x %.4f mm, volume %.6g mm^3, area %.6g mm^2, open edges %zu\n", hi[0] - lo[0], hi[1] - lo[1],
+                        hi[2] - lo[2], mesh.signedVolume(), mesh.area(), mesh.countOpenEdges());
+            VoxelizeOptions vo;
+            vo.h = std::stod(option("--h", "1.0"));
+            const double t1 = now();
+            const VoxelizeResult r = voxelize(mesh, vo);
+            std::printf("Voxel size %.4g mm: grid %d x %d x %d (multiples of %d) = %zu voxels, %zu inside (%.3f s)\n", vo.h, r.grid.nx,
+                        r.grid.ny, r.grid.nz, 1 << r.padPower, r.grid.numElems(), r.inside, now() - t1);
+            std::printf("Voxel volume %.6g mm^3 (%+.3f %% vs mesh), %zu voxels decided by majority vote\n", r.voxelVolume,
+                        100 * (r.voxelVolume - r.meshVolume) / r.meshVolume, r.disagreements);
+            std::printf("Estimated GPU buffers for 1 load case: %.0f MB\n", estimateGpuBytes(r.grid, 1) / 1048576.0);
+            const std::string out = option("--out", "");
+            if (!out.empty()) {
+                std::filesystem::create_directories(out);
+                std::vector<float> rho(r.cls.size());
+                for (size_t e = 0; e < rho.size(); ++e) rho[e] = r.cls[e] != Outside ? 1.0f : 0.0f;
+                saveDensity(out + "/voxels.bin", r.grid, rho);
+                std::printf("Wrote %s/voxels.bin\n", out.c_str());
+            }
+            return 0;
         }
         if (args[0] == "solve" && args.size() >= 4)
             return runSolve(std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3]), std::stod(option("--rtol", "1e-5")));

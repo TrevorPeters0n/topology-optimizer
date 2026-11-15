@@ -32,8 +32,10 @@ struct Grid {
         c.nx = nx / 2; c.ny = ny / 2; c.nz = nz / 2; c.h = 2 * h;
         return c;
     }
+    // A coarse level may be a single voxel thick: thin plates and brackets would
+    // otherwise be left with a huge coarsest problem.
     bool canCoarsen() const {
-        return nx % 2 == 0 && ny % 2 == 0 && nz % 2 == 0 && nx >= 4 && ny >= 4 && nz >= 4;
+        return nx % 2 == 0 && ny % 2 == 0 && nz % 2 == 0 && nx >= 2 && ny >= 2 && nz >= 2;
     }
 };
 

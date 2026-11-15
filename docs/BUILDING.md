@@ -10,8 +10,16 @@
 | vcpkg | `C:\vcpkg` (shallow clone) | `git clone` + `bootstrap-vcpkg.bat` |
 | Python venv (reference script only) | `validation\.venv` (numpy, scipy) | `python -m venv` |
 
-Dependencies from vcpkg (manifest `vcpkg.json`, installed into `build\vcpkg_installed`):
-`eigen3`, `nlohmann-json`.
+Dependencies from vcpkg (manifest `vcpkg.json`, triplet `x64-windows-release`,
+installed into `build\vcpkg_installed_m3`): `eigen3`, `nlohmann-json`, `glfw3`,
+`glad`, `imgui` (GLFW + OpenGL3 backends) and, through the default manifest
+feature `step`, `opencascade` 8.0.1 for STEP import.
+
+OpenCASCADE is the heavy one: about 30 minutes to compile here. vcpkg keeps a
+binary cache, so it is only compiled once. The release-only triplet halves the
+build time and disk use (no debug libraries), and `--clean-after-build` removes
+the build tree afterwards. Without OpenCASCADE the project still builds, with
+STL import only; without GLFW/glad/ImGui the viewer is skipped.
 
 ## Build
 
@@ -36,7 +44,7 @@ with `C:\vcpkg` (set `TOPOPT_VCPKG` to use another clone).
 test.bat
 ```
 
-runs all six through ctest (about 4.5 minutes; `test.bat -R test_patch` runs
+runs all nine through ctest (about 5 minutes; `test.bat -R test_patch` runs
 one). `ctest` itself is only on PATH inside the Visual Studio environment,
 which `test.bat` sets up. A single test executable can also be run directly,
 e.g. `build\test_cantilever.exe`; each prints what it compared, the reference,
@@ -54,6 +62,9 @@ in CMake). On a different GPU generation pass e.g. `build.bat -DTOPOPT_CUDA_ARCH
 | `test_gradient` | sensitivities vs finite differences through filter + projection; GPU vs CPU |
 | `test_mma` | MMA on problems with checkable optima (CPU only) |
 | `test_topopt` | cantilever + MBB against the independent Python reference |
+| `test_voxelize` | STL read/write, voxelizer on box, sphere, leaky sphere, overlapping shells, thin plate (CPU only) |
+| `test_step` | STEP import: faces, watertightness, units, volume (CPU only, needs OpenCASCADE) |
+| `test_import_solve` | imported shape -> voxels -> GPU solve vs direct solve |
 
 Regenerating the benchmark reference (about 10 minutes):
 
@@ -63,6 +74,19 @@ cd validation
 .venv\Scripts\python top3d_port.py mbb
 ```
 
+## Viewer
+
+```bat
+build\make_samples samples
+build\topopt_app
+build\topopt_app --open samples\l_bracket.step
+```
+
+Left drag orbits, right or middle drag pans, the wheel zooms. `make_samples`
+writes an L-bracket with bolt holes as STEP and STL. For checking the viewer
+without a person, `--open <file> [--voxel <h>] [--view iso|x|y|z] --screenshot out.ppm`
+renders five frames, writes the image and exits.
+
 ## CLI
 
 ```bat
@@ -70,7 +94,8 @@ build\topopt_cli info
 build\topopt_cli bench cantilever 60 4 20 --top3d --out out\cantilever
 build\topopt_cli bench cantilever 160 40 80 --out out\big
 build\topopt_cli run bench\cantilever_pla.json --out out\pla
-build\topopt_cli solve 200 100 100
+build\topopt_cli solve 208 104 104
+build\topopt_cli voxelize samples\l_bracket.step --h 0.5
 ```
 
 `--out` writes `density.bin` (physical density, format in `src/core/project_io.h`),
