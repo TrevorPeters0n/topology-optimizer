@@ -1,0 +1,187 @@
+#include "project_io.h"
+#include <nlohmann/json.hpp>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+
+using nlohmann::json;
+
+namespace topopt {
+
+// Typical handbook values; printed parts vary a lot with process settings.
+// Edit to match your own material tests.  E [MPa], nu [-], yield [MPa].
+const std::vector<Material>& materialLibrary() {
+    static const std::vector<Material> lib = {
+        {"PLA", 3500.0, 0.36, 50.0},
+        {"PETG", 2100.0, 0.38, 45.0},
+        {"ABS", 2200.0, 0.35, 40.0},
+        {"Standard resin", 2800.0, 0.35, 55.0},
+        {"Tough resin", 1600.0, 0.40, 35.0},
+        {"Aluminum 6061-T6", 68900.0, 0.33, 276.0},
+    };
+    return lib;
+}
+
+namespace {
+
+struct Box { double lo[3], hi[3]; };
+
+Box readBox(const json& j) {
+    if (!j.is_array() || j.size() != 6) throw std::runtime_error("project: \"box\" must be [x0,y0,z0,x1,y1,z1]");
+    Box b;
+    for (int a = 0; a < 3; ++a) { b.lo[a] = j[a].get<double>(); b.hi[a] = j[a + 3].get<double>(); }
+    return b;
+}
+
+// Node index range [i0,i1] per axis covered by the box (with a small tolerance).
+bool nodeRange(const Grid& g, const Box& b, int lo[3], int hi[3]) {
+    const int n[3] = {g.nx, g.ny, g.nz};
+    const double tol = 1e-6 * g.h;
+    for (int a = 0; a < 3; ++a) {
+        lo[a] = std::max(0, int(std::ceil((b.lo[a] - g.origin[a] - tol) / g.h)));
+        hi[a] = std::min(n[a], int(std::floor((b.hi[a] - g.origin[a] + tol) / g.h)));
+        if (lo[a] > hi[a]) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+Problem loadProject(const std::string& path, OptSettings& s) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot open project file: " + path);
+    const json j = json::parse(in, nullptr, true, true);
+
+    Problem p;
+    Grid& g = p.grid;
+    const json& jg = j.at("grid");
+    g.nx = jg.at("nx"); g.ny = jg.at("ny"); g.nz = jg.at("nz"); g.h = jg.at("h");
+    if (g.nx < 1 || g.ny < 1 || g.nz < 1 || g.h <= 0) throw std::runtime_error("project: invalid grid");
+
+    const json& jm = j.at("material");
+    p.material.name = jm.value("name", "custom");
+    bool fromLib = false;
+    for (const Material& m : materialLibrary())
+        if (m.name == p.material.name) { p.material = m; fromLib = true; }
+    if (jm.contains("E")) p.material.E = jm["E"];
+    else if (!fromLib) throw std::runtime_error("project: material needs \"E\" (or a library name)");
+    if (jm.contains("nu")) p.material.nu = jm["nu"];
+    if (jm.contains("yield")) p.material.yield = jm["yield"];
+
+    p.cls.assign(g.numElems(), Design);
+    for (const json& r : j.value("regions", json::array())) {
+        const std::string type = r.at("type");
+        const uint8_t c = type == "solid" ? Solid : type == "void" ? Void : type == "outside" ? Outside : 255;
+        if (c == 255) throw std::runtime_error("project: unknown region type '" + type + "'");
+        const Box b = readBox(r.at("box"));
+        for (int ek = 0; ek < g.nz; ++ek)
+            for (int ej = 0; ej < g.ny; ++ej)
+                for (int ei = 0; ei < g.nx; ++ei) {
+                    const double c3[3] = {g.origin[0] + (ei + 0.5) * g.h, g.origin[1] + (ej + 0.5) * g.h, g.origin[2] + (ek + 0.5) * g.h};
+                    bool inside = true;
+                    for (int a = 0; a < 3; ++a) inside = inside && c3[a] >= b.lo[a] && c3[a] <= b.hi[a];
+                    if (inside) p.cls[g.elem(ei, ej, ek)] = c;
+                }
+    }
+
+    for (const json& jl : j.at("load_cases")) {
+        LoadCase lc;
+        lc.name = jl.value("name", "load case");
+        lc.weight = jl.value("weight", 1.0);
+        lc.enabled = jl.value("enabled", true);
+        lc.fixed.assign(g.numNodes(), 0);
+        for (const json& js : jl.at("supports")) {
+            const std::string axes = js.value("axes", "xyz");
+            uint8_t bits = 0;
+            for (char ch : axes) bits |= ch == 'x' ? FixX : ch == 'y' ? FixY : ch == 'z' ? FixZ : 0;
+            int lo[3], hi[3];
+            if (!nodeRange(g, readBox(js.at("box")), lo, hi)) throw std::runtime_error("project: a support box selects no nodes (" + lc.name + ")");
+            for (int k = lo[2]; k <= hi[2]; ++k)
+                for (int jn = lo[1]; jn <= hi[1]; ++jn)
+                    for (int i = lo[0]; i <= hi[0]; ++i) lc.fixed[g.node(i, jn, k)] |= bits;
+        }
+        for (const json& jf : jl.at("loads")) {
+            int lo[3], hi[3];
+            if (!nodeRange(g, readBox(jf.at("box")), lo, hi)) throw std::runtime_error("project: a load box selects no nodes (" + lc.name + ")");
+            const bool total = jf.contains("total");
+            const json& jv = total ? jf["total"] : jf.at("per_node");
+            const double F[3] = {jv[0], jv[1], jv[2]};
+            // Tributary weights: end nodes of each selected span carry half as much.
+            double wsum = 0;
+            auto weight = [&](int i, int jn, int k) {
+                const int c[3] = {i, jn, k};
+                double w = 1;
+                for (int a = 0; a < 3; ++a)
+                    if (hi[a] > lo[a] && (c[a] == lo[a] || c[a] == hi[a])) w *= 0.5;
+                return w;
+            };
+            for (int k = lo[2]; k <= hi[2]; ++k)
+                for (int jn = lo[1]; jn <= hi[1]; ++jn)
+                    for (int i = lo[0]; i <= hi[0]; ++i) wsum += weight(i, jn, k);
+            for (int k = lo[2]; k <= hi[2]; ++k)
+                for (int jn = lo[1]; jn <= hi[1]; ++jn)
+                    for (int i = lo[0]; i <= hi[0]; ++i) {
+                        const double w = total ? weight(i, jn, k) / wsum : 1.0;
+                        for (int a = 0; a < 3; ++a)
+                            if (F[a] != 0) lc.load.emplace_back(uint32_t(3 * g.node(i, jn, k) + a), F[a] * w);
+                    }
+        }
+        p.cases.push_back(std::move(lc));
+    }
+    if (p.cases.empty()) throw std::runtime_error("project: no load cases");
+
+    const json js = j.value("settings", json::object());
+    s.volfrac = js.value("volfrac", s.volfrac);
+    s.rmin = js.value("rmin", s.rmin);
+    s.eminRatio = js.value("emin_ratio", s.eminRatio);
+    s.penalStart = js.value("penal_start", s.penalStart);
+    s.penalEnd = js.value("penal_end", s.penalEnd);
+    s.penalStep = js.value("penal_step", s.penalStep);
+    s.penalEvery = js.value("penal_every", s.penalEvery);
+    s.betaStart = js.value("beta_start", s.betaStart);
+    s.betaMax = js.value("beta_max", s.betaMax);
+    s.betaEvery = js.value("beta_every", s.betaEvery);
+    s.eta = js.value("eta", s.eta);
+    s.move = js.value("move", s.move);
+    s.maxIter = js.value("max_iter", s.maxIter);
+    s.tolChange = js.value("tol_change", s.tolChange);
+    s.tolObjective = js.value("tol_objective", s.tolObjective);
+    s.changeOnPhysical = js.value("change_on_physical", s.changeOnPhysical);
+    s.ocBisectTol = js.value("oc_bisect_tol", s.ocBisectTol);
+    s.solverRtol = js.value("solver_rtol", s.solverRtol);
+    s.solverMaxIter = js.value("solver_max_iter", s.solverMaxIter);
+    const std::string opt = js.value("optimizer", std::string(s.optimizer == OptimizerKind::MMA ? "mma" : "oc"));
+    if (opt == "oc") s.optimizer = OptimizerKind::OC;
+    else if (opt == "mma") s.optimizer = OptimizerKind::MMA;
+    else throw std::runtime_error("project: optimizer must be \"oc\" or \"mma\"");
+    return p;
+}
+
+void saveDensity(const std::string& path, const Grid& g, const std::vector<float>& rho) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("cannot write " + path);
+    const int32_t hdr[4] = {1, g.nx, g.ny, g.nz};
+    out.write("TOPD", 4);
+    out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char*>(&g.h), sizeof(double));
+    out.write(reinterpret_cast<const char*>(rho.data()), std::streamsize(rho.size() * sizeof(float)));
+}
+
+std::vector<float> loadDensity(const std::string& path, Grid& g) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + path);
+    char magic[4];
+    int32_t hdr[4];
+    in.read(magic, 4);
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (std::memcmp(magic, "TOPD", 4) != 0 || hdr[0] != 1) throw std::runtime_error("not a density file: " + path);
+    g.nx = hdr[1]; g.ny = hdr[2]; g.nz = hdr[3];
+    in.read(reinterpret_cast<char*>(&g.h), sizeof(double));
+    std::vector<float> rho(g.numElems());
+    in.read(reinterpret_cast<char*>(rho.data()), std::streamsize(rho.size() * sizeof(float)));
+    if (!in) throw std::runtime_error("truncated density file: " + path);
+    return rho;
+}
+
+} // namespace topopt

@@ -1,0 +1,197 @@
+#include "solver.h"
+#include "../core/ref_fe.h"
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+
+namespace topopt::gpu {
+
+namespace {
+double now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
+
+GpuSolver::GpuSolver(const Grid& grid, double nu, SolverParams params) : params_(params) {
+    ke_ = elementStiffness(nu);
+    lmax_ = jacobiEigenBound(ke_);
+    kdiag_ = ke_[0];
+    for (int q = 0; q < 24; ++q)
+        if (std::abs(ke_[q * 24 + q] - kdiag_) > 1e-12 * kdiag_) throw std::runtime_error("KE0 diagonal not uniform");
+    setElementStiffness(ke_.data());
+
+    // Level hierarchy: coarsen while possible.
+    Grid g = grid;
+    for (int l = 0; l < params_.maxLevels; ++l) {
+        Level L;
+        L.grid = g;
+        L.dims = Dims{g.nx, g.ny, g.nz};
+        levels_.push_back(std::move(L));
+        if (!g.canCoarsen()) break;
+        g = g.coarsened();
+    }
+    const Grid& gc = levels_.back().grid;
+    if (gc.numDofs() > params_.maxCoarseDofs)
+        throw std::runtime_error("GpuSolver: coarsest level has " + std::to_string(gc.numDofs()) +
+                                 " dofs; grid dimensions must be divisible by a higher power of two");
+
+    for (size_t l = 0; l < levels_.size(); ++l) {
+        Level& L = levels_[l];
+        const size_t nn = L.grid.numNodes(), ne = L.grid.numElems();
+        L.Eh.resize(ne);
+        L.invDiag.resize(nn);
+        L.userMask.resize(nn);
+        L.effMask.resize(nn);
+        const bool coarsest = (l + 1 == levels_.size());
+        if (l > 0) { L.x.resize(3 * nn); L.b.resize(3 * nn); }
+        if (!coarsest) {
+            L.r.resize(3 * nn); L.d.resize(3 * nn);
+            setZero(3 * nn, L.d.data());
+        }
+    }
+    const size_t nd = grid.numDofs();
+    r_.resize(nd); p_.resize(nd); q_.resize(nd); rf_.resize(nd); z_.resize(nd);
+    hostB_.resize(gc.numDofs());
+    hostX_.resize(gc.numDofs());
+}
+
+GpuSolver::~GpuSolver() = default;
+
+void GpuSolver::setup() {
+    const double t0 = now();
+    for (size_t l = 0; l < levels_.size(); ++l) {
+        Level& L = levels_[l];
+        if (l > 0) {
+            Level& F = levels_[l - 1];
+            coarsenEh(F.dims, F.Eh.data(), L.Eh.data());
+            if (masksDirty_) coarsenMask(F.dims, F.userMask.data(), L.userMask.data());
+        }
+        buildDiag(L.dims, L.Eh.data(), L.userMask.data(), real(kdiag_), L.effMask.data(), L.invDiag.data());
+    }
+    masksDirty_ = false;
+    // Coarsest level: assemble + factorize on the CPU in double.
+    Level& C = levels_.back();
+    const std::vector<real> EhR = C.Eh.download();
+    std::vector<double> Eh(EhR.begin(), EhR.end());
+    const std::vector<uint8_t> mask = C.effMask.download();
+    coarse_.reset(new RefFE(C.grid, ke_, Eh, mask));
+    setupSeconds_ = now() - t0;
+}
+
+void GpuSolver::smooth(Level& L, const real* b, real* x, bool zeroInit) {
+    const double lmin = lmax_ / params_.chebRatio;
+    const double theta = 0.5 * (lmax_ + lmin), delta = 0.5 * (lmax_ - lmin);
+    const double sigma = theta / delta;
+    double rho = 1.0 / sigma;
+    const size_t nn = L.grid.numNodes();
+    if (zeroInit) {
+        chebUpdate(nn, L.invDiag.data(), b, L.d.data(), x, 0, real(1.0 / theta), 1);
+    } else {
+        applyK<real>(L.dims, L.Eh.data(), L.effMask.data(), x, b, L.r.data());
+        chebUpdate(nn, L.invDiag.data(), L.r.data(), L.d.data(), x, 0, real(1.0 / theta), 2);
+    }
+    for (int it = 1; it < params_.chebDegree; ++it) {
+        applyK<real>(L.dims, L.Eh.data(), L.effMask.data(), x, b, L.r.data());
+        const double rhoNew = 1.0 / (2.0 * sigma - rho);
+        chebUpdate(nn, L.invDiag.data(), L.r.data(), L.d.data(), x, real(rhoNew * rho), real(2.0 * rhoNew / delta), 0);
+        rho = rhoNew;
+    }
+}
+
+void GpuSolver::vcycle(int l, const real* b, real* x) {
+    Level& L = levels_[l];
+    if (l + 1 == int(levels_.size())) {
+        const size_t nd = L.grid.numDofs();
+#ifdef TOPOPT_DOUBLE
+        std::vector<double> tb(nd);
+        deviceDownload(tb.data(), b, nd * sizeof(real));
+        std::vector<double> tx = coarse_->solve(tb);
+        deviceUpload(x, tx.data(), nd * sizeof(real));
+#else
+        deviceDownload(hostB_.data(), b, nd * sizeof(real));
+        coarse_->solve(hostB_.data(), hostX_.data());
+        deviceUpload(x, hostX_.data(), nd * sizeof(real));
+#endif
+        return;
+    }
+    Level& N = levels_[l + 1];
+    smooth(L, b, x, true);
+    applyK<real>(L.dims, L.Eh.data(), L.effMask.data(), x, b, L.r.data());
+    restrictResidual(L.dims, L.r.data(), N.effMask.data(), N.b.data());
+    vcycle(l + 1, N.b.data(), N.x.data());
+    prolongAdd(L.dims, N.x.data(), L.effMask.data(), x);
+    smooth(L, b, x, false);
+}
+
+void GpuSolver::apply(const double* x, double* y) {
+    Level& L = levels_[0];
+    applyK<double>(L.dims, L.Eh.data(), L.effMask.data(), x, nullptr, y);
+}
+
+SolveStats GpuSolver::solve(const double* f, double* u) {
+    if (!coarse_) throw std::runtime_error("GpuSolver::solve called before setup()");
+    SolveStats st;
+    const double t0 = now();
+    Level& L = levels_[0];
+    const size_t nn = L.grid.numNodes(), nd = 3 * nn;
+
+    convert(nd, f, q_.data());
+    maskVector(nn, L.effMask.data(), q_.data());
+    const double normF = std::sqrt(dot(nd, q_.data(), q_.data()));
+    if (normF == 0.0) {
+        setZero(nd, u);
+        st.converged = true;
+        st.seconds = now() - t0;
+        return st;
+    }
+    maskVector(nn, L.effMask.data(), u);
+    applyK<double>(L.dims, L.Eh.data(), L.effMask.data(), u, q_.data(), r_.data()); // r = f - K u
+    double rel = std::sqrt(dot(nd, r_.data(), r_.data())) / normF;
+    if (!std::isfinite(rel)) { // unusable warm start: restart from zero
+        setZero(nd, u);
+        convert(nd, q_.data(), r_.data());
+        rel = 1.0;
+    }
+    double rzOld = 0;
+    while (rel > params_.rtol && st.iters < params_.maxIter) {
+        // z = B r with the float32 V-cycle; everything else in double.
+        convert(nd, r_.data(), rf_.data());
+        vcycle(0, rf_.data(), z_.data());
+        const double rz = dot(nd, r_.data(), z_.data());
+        if (st.iters == 0) convert(nd, z_.data(), p_.data());
+        else xpay(nd, z_.data(), rz / rzOld, p_.data());
+        rzOld = rz;
+        apply(p_.data(), q_.data());
+        const double pq = dot(nd, p_.data(), q_.data());
+        if (!(pq > 0.0) || !std::isfinite(rz)) break; // breakdown
+        const double alpha = rz / pq;
+        axpy(nd, alpha, p_.data(), u);
+        axpy(nd, -alpha, q_.data(), r_.data());
+        rel = std::sqrt(dot(nd, r_.data(), r_.data())) / normF;
+        ++st.iters;
+        if (params_.verbose) std::printf("    pcg %3d  rel.res %.3e\n", st.iters, rel);
+    }
+    st.relRes = rel;
+    // True residual, recomputed from scratch (the recursively updated one can drift).
+    convert(nd, f, q_.data());
+    maskVector(nn, L.effMask.data(), q_.data());
+    applyK<double>(L.dims, L.Eh.data(), L.effMask.data(), u, q_.data(), p_.data());
+    st.trueRelRes = std::sqrt(dot(nd, p_.data(), p_.data())) / normF;
+    st.converged = rel <= params_.rtol;
+    st.seconds = now() - t0;
+    return st;
+}
+
+SolveStats GpuSolver::solve(const std::vector<double>& f, std::vector<double>& u) {
+    const size_t nd = grid().numDofs();
+    DeviceBuffer<double> fd(nd), ud(nd);
+    fd.upload(f);
+    if (u.size() != nd) u.assign(nd, 0.0);
+    ud.upload(u);
+    SolveStats st = solve(fd.data(), ud.data());
+    ud.download(u.data());
+    return st;
+}
+
+} // namespace topopt::gpu

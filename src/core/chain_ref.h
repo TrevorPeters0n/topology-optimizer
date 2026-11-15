@@ -1,0 +1,22 @@
+// CPU double-precision reference of the full design chain (filter ->
+// projection -> SIMP -> direct FE solve -> compliance) with analytic
+// sensitivities. Independent of the GPU code path; used by the validation
+// tests (finite-difference gradient check, GPU-vs-reference comparison).
+// Small grids only: it assembles and factorizes a global matrix.
+#pragma once
+#include "problem.h"
+#include <vector>
+
+namespace topopt {
+
+struct RefEval {
+    double objective = 0, volume = 0;
+    std::vector<double> compliance;   // per load case
+    std::vector<double> xPhys;
+    std::vector<double> dc, dv;       // d objective / dx, d volume / dx (per element)
+};
+
+RefEval evaluateRef(const Problem& problem, const OptSettings& settings, const std::vector<double>& x,
+                    double penal, double beta, bool wantGrad);
+
+} // namespace topopt

@@ -1,0 +1,91 @@
+// Problem definition shared by CLI, tests and (later) the GUI.
+// Units: mm, N, MPa.
+#pragma once
+#include "grid.h"
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace topopt {
+
+enum ElemClass : uint8_t {
+    Outside = 0, // not part of the design space: zero stiffness, not counted in volume
+    Design = 1,  // free density
+    Solid = 2,   // keep-solid (rho = 1)
+    Void = 3     // keep-void (rho = 0, stiffness E_min)
+};
+
+struct Material {
+    std::string name = "generic";
+    double E = 1.0;      // Young's modulus [MPa]
+    double nu = 0.3;     // Poisson ratio [-]
+    double yield = 0.0;  // yield strength [MPa] (stress check, milestone 5)
+};
+
+struct LoadCase {
+    std::string name = "load case";
+    double weight = 1.0;
+    bool enabled = true;
+    std::vector<uint8_t> fixed;                    // Dirichlet bits per node (size numNodes)
+    std::vector<std::pair<uint32_t, double>> load; // (dof index, force [N]); repeated dofs add up
+};
+
+struct Problem {
+    Grid grid;
+    Material material;
+    std::vector<uint8_t> cls; // ElemClass per element
+    std::vector<LoadCase> cases;
+};
+
+enum class OptimizerKind { OC, MMA };
+
+struct OptSettings {
+    double volfrac = 0.3;        // V / V0 limit [-]
+    double rmin = 1.5;           // filter radius [mm]
+    double eminRatio = 1e-9;     // E_min / E0
+    // SIMP continuation: p goes penalStart -> penalEnd in steps of penalStep every penalEvery iterations.
+    double penalStart = 1.0, penalEnd = 3.0, penalStep = 0.25;
+    int penalEvery = 5;
+    // Heaviside continuation: beta starts at betaStart once p has reached penalEnd and
+    // doubles every betaEvery iterations up to betaMax. betaMax <= 0 disables projection.
+    double betaStart = 1.0, betaMax = 32.0, eta = 0.5;
+    int betaEvery = 25;
+    // MMA is the default: with Heaviside projection the OC heuristic keeps bouncing design
+    // variables at the move limit (measured on the cantilever benchmark, docs/MILESTONES.md).
+    OptimizerKind optimizer = OptimizerKind::MMA;
+    double move = 0.2;           // per-iteration move limit on x
+    // OC Lagrange-multiplier bisection: stop when (l2 - l1)/(l1 + l2) < ocBisectTol.
+    // ocLambdaMax = 0 picks a unit-independent bracket automatically; a positive value
+    // is the upper bracket in top3d's convention (dV/dx = 1 per voxel), used only to
+    // reproduce the reference algorithm's bisection sequence exactly.
+    double ocBisectTol = 1e-5;
+    double ocLambdaMax = 0.0;
+    int maxIter = 300;
+    double tolChange = 0.01;     // stop when the max density change < tolChange (after continuation)
+    // Which density the change is measured on: the physical one (what gets built; default) or the
+    // raw design variable (top3d's criterion). Design variables in void regions have almost no
+    // effect on the structure and can keep moving after the structure has converged.
+    bool changeOnPhysical = true;
+    double tolObjective = 1e-4;  // ... or when the objective changed by less than this (relative) over 5 iterations
+    double solverRtol = 1e-5;
+    int solverMaxIter = 400;
+};
+
+// Hook for external warm starts (e.g. a future ML surrogate): anything that can
+// fill a design-variable field for a given problem. The default is uniform = volfrac.
+class InitialDensitySource {
+public:
+    virtual ~InitialDensitySource() = default;
+    // x has numElems entries; fill values in [0,1] for Design voxels (others are overwritten).
+    virtual void fill(const Problem& problem, const OptSettings& settings, std::vector<float>& x) = 0;
+};
+
+class UniformInitialDensity final : public InitialDensitySource {
+public:
+    void fill(const Problem&, const OptSettings& s, std::vector<float>& x) override {
+        for (auto& v : x) v = float(s.volfrac);
+    }
+};
+
+} // namespace topopt

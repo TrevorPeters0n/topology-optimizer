@@ -1,0 +1,484 @@
+// CUDA kernels for the matrix-free solver. Orchestration lives in solver.cpp.
+#include "kernels.h"
+#include <cuda_runtime.h>
+#include <stdexcept>
+#include <string>
+
+namespace topopt::gpu {
+
+namespace {
+
+__constant__ float cKEf[576];
+__constant__ double cKEd[576];
+__device__ __forceinline__ const float* keOf(float) { return cKEf; }
+__device__ __forceinline__ const double* keOf(double) { return cKEd; }
+
+const int kThreads = 256;
+const int kDotBlocks = 512;
+
+inline int blocksFor(size_t n) { return int((n + kThreads - 1) / kThreads); }
+
+void check(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
+}
+void checkLaunch(const char* what) { check(cudaGetLastError(), what); }
+
+// ---------------------------------------------------------------- operator
+template <class T>
+__global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __restrict__ mask,
+                        const T* __restrict__ x, const T* __restrict__ b, T* __restrict__ y) {
+    const int npx = d.nx + 1, npy = d.ny + 1, npz = d.nz + 1;
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= (long long)npx * npy * npz) return;
+    const int i = int(n % npx), j = int((n / npx) % npy), k = int(n / ((long long)npx * npy));
+    const uint8_t m = mask[n];
+    const T* ke = keOf(T(0));
+    T acc[3] = {0, 0, 0};
+    if (m != 7) {
+        for (int o = 0; o < 8; ++o) {
+            const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - (o >> 2);
+            if (ei < 0 || ej < 0 || ek < 0 || ei >= d.nx || ej >= d.ny || ek >= d.nz) continue;
+            const T E = T(Eh[ei + (long long)d.nx * (ej + (long long)d.ny * ek)]);
+            if (E == T(0)) continue;
+            T s0 = 0, s1 = 0, s2 = 0;
+            const T* row = ke + (3 * o) * 24;
+            for (int c = 0; c < 8; ++c) {
+                const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+                const T ux = x[3 * nb], uy = x[3 * nb + 1], uz = x[3 * nb + 2];
+                const int col = 3 * c;
+                s0 += row[col] * ux + row[col + 1] * uy + row[col + 2] * uz;
+                s1 += row[24 + col] * ux + row[24 + col + 1] * uy + row[24 + col + 2] * uz;
+                s2 += row[48 + col] * ux + row[48 + col + 1] * uy + row[48 + col + 2] * uz;
+            }
+            acc[0] += E * s0; acc[1] += E * s1; acc[2] += E * s2;
+        }
+    }
+    for (int a = 0; a < 3; ++a) {
+        const bool fixed = (m >> a) & 1;
+        T v;
+        if (b) v = fixed ? T(0) : b[3 * n + a] - acc[a];
+        else   v = fixed ? x[3 * n + a] : acc[a];
+        y[3 * n + a] = v;
+    }
+}
+
+__global__ void kBuildDiag(Dims d, const real* __restrict__ Eh, const uint8_t* __restrict__ userMask, real kdiag,
+                           uint8_t* __restrict__ effMask, real* __restrict__ invDiag) {
+    const int npx = d.nx + 1, npy = d.ny + 1, npz = d.nz + 1;
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= (long long)npx * npy * npz) return;
+    const int i = int(n % npx), j = int((n / npx) % npy), k = int(n / ((long long)npx * npy));
+    real sum = 0;
+    for (int o = 0; o < 8; ++o) {
+        const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - (o >> 2);
+        if (ei < 0 || ej < 0 || ek < 0 || ei >= d.nx || ej >= d.ny || ek >= d.nz) continue;
+        sum += Eh[ei + (long long)d.nx * (ej + (long long)d.ny * ek)];
+    }
+    if (sum > real(0)) { effMask[n] = userMask[n]; invDiag[n] = real(1) / (kdiag * sum); }
+    else               { effMask[n] = 7;           invDiag[n] = 0; }
+}
+
+__global__ void kCoarsenEh(Dims f, const real* __restrict__ Ef, real* __restrict__ Ec) {
+    const int cx = f.nx / 2, cy = f.ny / 2, cz = f.nz / 2;
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (long long)cx * cy * cz) return;
+    const int I = int(e % cx), J = int((e / cx) % cy), K = int(e / ((long long)cx * cy));
+    real s = 0;
+    for (int o = 0; o < 8; ++o)
+        s += Ef[(2 * I + (o & 1)) + (long long)f.nx * ((2 * J + ((o >> 1) & 1)) + (long long)f.ny * (2 * K + (o >> 2)))];
+    Ec[e] = real(0.25) * s;
+}
+
+__global__ void kCoarsenMask(Dims f, const uint8_t* __restrict__ mf, uint8_t* __restrict__ mc) {
+    const int cpx = f.nx / 2 + 1, cpy = f.ny / 2 + 1, cpz = f.nz / 2 + 1;
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= (long long)cpx * cpy * cpz) return;
+    const int I = int(n % cpx), J = int((n / cpx) % cpy), K = int(n / ((long long)cpx * cpy));
+    uint8_t m = 0;
+    for (int dz = -1; dz <= 1; ++dz)
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int i = 2 * I + dx, j = 2 * J + dy, k = 2 * K + dz;
+                if (i < 0 || j < 0 || k < 0 || i > f.nx || j > f.ny || k > f.nz) continue;
+                m |= mf[i + (long long)(f.nx + 1) * (j + (long long)(f.ny + 1) * k)];
+            }
+    mc[n] = m;
+}
+
+// ---------------------------------------------------------------- transfers
+__global__ void kRestrict(Dims f, const real* __restrict__ rf, const uint8_t* __restrict__ mc, real* __restrict__ bc) {
+    const int cpx = f.nx / 2 + 1, cpy = f.ny / 2 + 1, cpz = f.nz / 2 + 1;
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= (long long)cpx * cpy * cpz) return;
+    const int I = int(n % cpx), J = int((n / cpx) % cpy), K = int(n / ((long long)cpx * cpy));
+    real s[3] = {0, 0, 0};
+    for (int dz = -1; dz <= 1; ++dz)
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int i = 2 * I + dx, j = 2 * J + dy, k = 2 * K + dz;
+                if (i < 0 || j < 0 || k < 0 || i > f.nx || j > f.ny || k > f.nz) continue;
+                const real w = (dx ? real(0.5) : real(1)) * (dy ? real(0.5) : real(1)) * (dz ? real(0.5) : real(1));
+                const long long nf = i + (long long)(f.nx + 1) * (j + (long long)(f.ny + 1) * k);
+                s[0] += w * rf[3 * nf]; s[1] += w * rf[3 * nf + 1]; s[2] += w * rf[3 * nf + 2];
+            }
+    const uint8_t m = mc[n];
+    for (int a = 0; a < 3; ++a) bc[3 * n + a] = ((m >> a) & 1) ? real(0) : s[a];
+}
+
+__global__ void kProlongAdd(Dims f, const real* __restrict__ xc, const uint8_t* __restrict__ mf, real* __restrict__ xf) {
+    const int npx = f.nx + 1, npy = f.ny + 1, npz = f.nz + 1;
+    const int cpx = f.nx / 2 + 1, cpy = f.ny / 2 + 1;
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= (long long)npx * npy * npz) return;
+    const int i = int(n % npx), j = int((n / npx) % npy), k = int(n / ((long long)npx * npy));
+    // Per axis: even index -> one coarse node, weight 1; odd -> two neighbours, weight 1/2 each.
+    const int i0 = i / 2, j0 = j / 2, k0 = k / 2;
+    const int ni = (i & 1) + 1, nj = (j & 1) + 1, nk = (k & 1) + 1;
+    const real w = real(1) / real(ni * nj * nk);
+    real s[3] = {0, 0, 0};
+    for (int c = 0; c < nk; ++c)
+        for (int b = 0; b < nj; ++b)
+            for (int a = 0; a < ni; ++a) {
+                const long long nc = (i0 + a) + (long long)cpx * ((j0 + b) + (long long)cpy * (k0 + c));
+                s[0] += xc[3 * nc]; s[1] += xc[3 * nc + 1]; s[2] += xc[3 * nc + 2];
+            }
+    const uint8_t m = mf[n];
+    for (int a = 0; a < 3; ++a)
+        if (!((m >> a) & 1)) xf[3 * n + a] += w * s[a];
+}
+
+// ---------------------------------------------------------------- smoother / BLAS
+__global__ void kChebUpdate(long long nNodes, const real* __restrict__ invDiag, const real* __restrict__ r,
+                            real* __restrict__ dd, real* __restrict__ x, real c1, real c2, int mode) {
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= nNodes) return;
+    const real s = c2 * invDiag[n];
+    for (int a = 0; a < 3; ++a) {
+        const long long q = 3 * n + a;
+        const real v = (mode ? real(0) : c1 * dd[q]) + s * r[q];
+        dd[q] = v;
+        x[q] = (mode == 1) ? v : x[q] + v;
+    }
+}
+
+template <class A, class B>
+__global__ void kDot(long long n, const A* __restrict__ a, const B* __restrict__ b, double* __restrict__ partial) {
+    __shared__ double sh[kThreads];
+    double s = 0;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x; q < n; q += stride) s += double(a[q]) * double(b[q]);
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int w = blockDim.x / 2; w > 0; w >>= 1) {
+        if (threadIdx.x < w) sh[threadIdx.x] += sh[threadIdx.x + w];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) partial[blockIdx.x] = sh[0];
+}
+
+template <class X, class Y>
+__global__ void kAxpy(long long n, Y alpha, const X* __restrict__ x, Y* __restrict__ y) {
+    const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < n) y[q] += alpha * Y(x[q]);
+}
+template <class X, class Y>
+__global__ void kXpay(long long n, const X* __restrict__ x, Y beta, Y* __restrict__ y) {
+    const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < n) y[q] = Y(x[q]) + beta * y[q];
+}
+template <class In, class Out>
+__global__ void kConvert(long long n, const In* __restrict__ in, Out* __restrict__ out) {
+    const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < n) out[q] = Out(in[q]);
+}
+template <class T>
+__global__ void kMask(long long nNodes, const uint8_t* __restrict__ mask, T* __restrict__ x) {
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= nNodes) return;
+    const uint8_t m = mask[n];
+    for (int a = 0; a < 3; ++a)
+        if ((m >> a) & 1) x[3 * n + a] = 0;
+}
+
+__global__ void kElementEnergy(Dims d, const double* __restrict__ u, real* __restrict__ w) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (long long)d.nx * d.ny * d.nz) return;
+    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    const int npx = d.nx + 1, npy = d.ny + 1;
+    double ue[24];
+    for (int c = 0; c < 8; ++c) {
+        const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+        ue[3 * c] = u[3 * nb]; ue[3 * c + 1] = u[3 * nb + 1]; ue[3 * c + 2] = u[3 * nb + 2];
+    }
+    // u_e^T KE0 u_e is a small difference of large terms when the element moves almost rigidly.
+    double s = 0;
+    for (int r = 0; r < 24; ++r) {
+        double t = 0;
+        for (int c = 0; c < 24; ++c) t += cKEd[r * 24 + c] * ue[c];
+        s += t * ue[r];
+    }
+    w[e] = real(s);
+}
+
+// ---------------------------------------------------------------- design-field kernels
+// mode 0: forward (out_e = invW_e * sum w in_f); mode 1: transpose; mode 2: weights (out = 1/sum w)
+__global__ void kFilter(Dims d, real R, const uint8_t* __restrict__ cls, const real* __restrict__ invW,
+                        const real* __restrict__ in, real* __restrict__ out, int mode) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (long long)d.nx * d.ny * d.nz) return;
+    if (cls[e] == 0) { out[e] = 0; return; }
+    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    const int rr = int(ceilf(float(R)));
+    double s = 0;
+    for (int dz = -rr; dz <= rr; ++dz) {
+        const int fk = ek + dz;
+        if (fk < 0 || fk >= d.nz) continue;
+        for (int dy = -rr; dy <= rr; ++dy) {
+            const int fj = ej + dy;
+            if (fj < 0 || fj >= d.ny) continue;
+            for (int dx = -rr; dx <= rr; ++dx) {
+                const int fi = ei + dx;
+                if (fi < 0 || fi >= d.nx) continue;
+                const real w = R - sqrt(real(dx * dx + dy * dy + dz * dz));
+                if (w <= real(0)) continue;
+                const long long f = fi + (long long)d.nx * (fj + (long long)d.ny * fk);
+                if (cls[f] == 0) continue;
+                if (mode == 0) s += double(w) * double(in[f]);
+                else if (mode == 1) s += double(w) * double(in[f]) * double(invW[f]);
+                else s += double(w);
+            }
+        }
+    }
+    if (mode == 0) out[e] = real(s * double(invW[e]));
+    else if (mode == 1) out[e] = real(s);
+    else out[e] = real(1.0 / s);
+}
+
+__device__ inline real heavisideDenom(real beta, real eta) { return tanh(beta * eta) + tanh(beta * (real(1) - eta)); }
+
+__global__ void kProject(long long n, real beta, real eta, const uint8_t* __restrict__ cls,
+                         const real* __restrict__ xt, real* __restrict__ xp) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    const uint8_t c = cls[e];
+    real v;
+    if (c == 1) v = beta > real(0) ? (tanh(beta * eta) + tanh(beta * (xt[e] - eta))) / heavisideDenom(beta, eta) : xt[e];
+    else v = (c == 2) ? real(1) : real(0);
+    xp[e] = v;
+}
+
+__global__ void kProjectChain(long long n, real beta, real eta, const uint8_t* __restrict__ cls,
+                              const real* __restrict__ xt, real* __restrict__ g) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    if (cls[e] != 1) { g[e] = 0; return; }
+    if (beta > real(0)) {
+        const real t = tanh(beta * (xt[e] - eta));
+        g[e] *= beta * (real(1) - t * t) / heavisideDenom(beta, eta);
+    }
+}
+
+__global__ void kSimp(long long n, const uint8_t* __restrict__ cls, const real* __restrict__ xp, real E0H, real EminH,
+                      real p, real* __restrict__ Eh) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    Eh[e] = cls[e] == 0 ? real(0) : EminH + pow(xp[e], p) * (E0H - EminH);
+}
+
+__global__ void kAccumSens(long long n, const uint8_t* __restrict__ cls, const real* __restrict__ xp,
+                           const real* __restrict__ w, real E0H, real EminH, real p, real weight, real* __restrict__ dc) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    if (cls[e] == 0) return;
+    // p x^(p-1); for p == 1 this is exactly 1 (pow(0,0) would be ambiguous).
+    const real dEdx = (p == real(1) ? real(1) : p * pow(xp[e], p - real(1))) * (E0H - EminH);
+    dc[e] -= weight * dEdx * w[e];
+}
+
+__global__ void kOcUpdate(long long n, const uint8_t* __restrict__ cls, const real* __restrict__ x,
+                          const real* __restrict__ dc, const real* __restrict__ dv, real lambda, real move,
+                          real* __restrict__ xNew) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    if (cls[e] != 1) { xNew[e] = x[e]; return; }
+    const real ratio = fmax(real(0), -dc[e]) / fmax(lambda * dv[e], real(1e-30));
+    real v = x[e] * sqrt(ratio);
+    v = fmin(v, x[e] + move); v = fmin(v, real(1));
+    v = fmax(v, x[e] - move); v = fmax(v, real(0));
+    xNew[e] = v;
+}
+
+__global__ void kSum(long long n, const real* __restrict__ a, double* __restrict__ partial) {
+    __shared__ double sh[kThreads];
+    double s = 0;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x; q < n; q += stride) s += double(a[q]);
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int w = blockDim.x / 2; w > 0; w >>= 1) {
+        if (threadIdx.x < w) sh[threadIdx.x] += sh[threadIdx.x + w];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) partial[blockIdx.x] = sh[0];
+}
+
+__global__ void kFill(long long n, real v, real* __restrict__ x) {
+    const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < n) x[q] = v;
+}
+
+double* dotScratch() {
+    static double* p = nullptr;
+    if (!p) check(cudaMalloc(&p, kDotBlocks * sizeof(double)), "cudaMalloc(dot scratch)");
+    return p;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- wrappers
+void setElementStiffness(const double* ke576) {
+    float tmp[576];
+    for (int q = 0; q < 576; ++q) tmp[q] = float(ke576[q]);
+    check(cudaMemcpyToSymbol(cKEf, tmp, sizeof(tmp)), "cudaMemcpyToSymbol(KE float)");
+    check(cudaMemcpyToSymbol(cKEd, ke576, 576 * sizeof(double)), "cudaMemcpyToSymbol(KE double)");
+}
+
+template <class T>
+void applyK(Dims d, const real* Eh, const uint8_t* mask, const T* x, const typename Ident<T>::type* b, T* y) {
+    kApplyK<T><<<blocksFor(d.nodes()), kThreads>>>(d, Eh, mask, x, b, y);
+    checkLaunch("applyK");
+}
+template void applyK<float>(Dims, const real*, const uint8_t*, const float*, const float*, float*);
+template void applyK<double>(Dims, const real*, const uint8_t*, const double*, const double*, double*);
+
+void buildDiag(Dims d, const real* Eh, const uint8_t* userMask, real kdiag, uint8_t* effMask, real* invDiag) {
+    kBuildDiag<<<blocksFor(d.nodes()), kThreads>>>(d, Eh, userMask, kdiag, effMask, invDiag);
+    checkLaunch("buildDiag");
+}
+void coarsenEh(Dims f, const real* Ef, real* Ec) {
+    const size_t nc = size_t(f.nx / 2) * (f.ny / 2) * (f.nz / 2);
+    kCoarsenEh<<<blocksFor(nc), kThreads>>>(f, Ef, Ec);
+    checkLaunch("coarsenEh");
+}
+void coarsenMask(Dims f, const uint8_t* mf, uint8_t* mc) {
+    const size_t nc = size_t(f.nx / 2 + 1) * (f.ny / 2 + 1) * (f.nz / 2 + 1);
+    kCoarsenMask<<<blocksFor(nc), kThreads>>>(f, mf, mc);
+    checkLaunch("coarsenMask");
+}
+void restrictResidual(Dims f, const real* rf, const uint8_t* mc, real* bc) {
+    const size_t nc = size_t(f.nx / 2 + 1) * (f.ny / 2 + 1) * (f.nz / 2 + 1);
+    kRestrict<<<blocksFor(nc), kThreads>>>(f, rf, mc, bc);
+    checkLaunch("restrict");
+}
+void prolongAdd(Dims f, const real* xc, const uint8_t* mf, real* xf) {
+    kProlongAdd<<<blocksFor(f.nodes()), kThreads>>>(f, xc, mf, xf);
+    checkLaunch("prolongAdd");
+}
+void chebUpdate(size_t nNodes, const real* invDiag, const real* r, real* d, real* x, real c1, real c2, int mode) {
+    kChebUpdate<<<blocksFor(nNodes), kThreads>>>((long long)nNodes, invDiag, r, d, x, c1, c2, mode);
+    checkLaunch("chebUpdate");
+}
+template <class A, class B> double dot(size_t n, const A* a, const B* b) {
+    double* part = dotScratch();
+    kDot<A, B><<<kDotBlocks, kThreads>>>((long long)n, a, b, part);
+    checkLaunch("dot");
+    double host[kDotBlocks];
+    check(cudaMemcpy(host, part, sizeof(host), cudaMemcpyDeviceToHost), "cudaMemcpy(dot)");
+    double s = 0;
+    for (int q = 0; q < kDotBlocks; ++q) s += host[q];
+    return s;
+}
+template double dot<float, float>(size_t, const float*, const float*);
+template double dot<double, double>(size_t, const double*, const double*);
+template double dot<double, float>(size_t, const double*, const float*);
+template double dot<float, double>(size_t, const float*, const double*);
+
+template <class X, class Y> void axpy(size_t n, double alpha, const X* x, Y* y) {
+    kAxpy<X, Y><<<blocksFor(n), kThreads>>>((long long)n, Y(alpha), x, y);
+    checkLaunch("axpy");
+}
+template void axpy<float, float>(size_t, double, const float*, float*);
+template void axpy<float, double>(size_t, double, const float*, double*);
+template void axpy<double, double>(size_t, double, const double*, double*);
+
+template <class X, class Y> void xpay(size_t n, const X* x, double beta, Y* y) {
+    kXpay<X, Y><<<blocksFor(n), kThreads>>>((long long)n, x, Y(beta), y);
+    checkLaunch("xpay");
+}
+template void xpay<float, float>(size_t, const float*, double, float*);
+template void xpay<float, double>(size_t, const float*, double, double*);
+template void xpay<double, double>(size_t, const double*, double, double*);
+
+template <class In, class Out> void convert(size_t n, const In* in, Out* out) {
+    kConvert<In, Out><<<blocksFor(n), kThreads>>>((long long)n, in, out);
+    checkLaunch("convert");
+}
+template void convert<double, float>(size_t, const double*, float*);
+template void convert<float, double>(size_t, const float*, double*);
+template void convert<double, double>(size_t, const double*, double*);
+template void convert<float, float>(size_t, const float*, float*);
+
+template <class T> void setZero(size_t n, T* x) { check(cudaMemset(x, 0, n * sizeof(T)), "cudaMemset"); }
+template void setZero<float>(size_t, float*);
+template void setZero<double>(size_t, double*);
+
+template <class T> void maskVector(size_t nNodes, const uint8_t* mask, T* x) {
+    kMask<T><<<blocksFor(nNodes), kThreads>>>((long long)nNodes, mask, x);
+    checkLaunch("maskVector");
+}
+template void maskVector<float>(size_t, const uint8_t*, float*);
+template void maskVector<double>(size_t, const uint8_t*, double*);
+
+void elementEnergy(Dims d, const double* u, real* w) {
+    kElementEnergy<<<blocksFor(d.elems()), kThreads>>>(d, u, w);
+    checkLaunch("elementEnergy");
+}
+void filterWeights(Dims d, real R, const uint8_t* cls, real* invW) {
+    kFilter<<<blocksFor(d.elems()), kThreads>>>(d, R, cls, nullptr, nullptr, invW, 2);
+    checkLaunch("filterWeights");
+}
+void filterForward(Dims d, real R, const uint8_t* cls, const real* invW, const real* in, real* out) {
+    kFilter<<<blocksFor(d.elems()), kThreads>>>(d, R, cls, invW, in, out, 0);
+    checkLaunch("filterForward");
+}
+void filterTranspose(Dims d, real R, const uint8_t* cls, const real* invW, const real* in, real* out) {
+    kFilter<<<blocksFor(d.elems()), kThreads>>>(d, R, cls, invW, in, out, 1);
+    checkLaunch("filterTranspose");
+}
+void projectDensity(size_t n, real beta, real eta, const uint8_t* cls, const real* xt, real* xp) {
+    kProject<<<blocksFor(n), kThreads>>>((long long)n, beta, eta, cls, xt, xp);
+    checkLaunch("projectDensity");
+}
+void projectChain(size_t n, real beta, real eta, const uint8_t* cls, const real* xt, real* g) {
+    kProjectChain<<<blocksFor(n), kThreads>>>((long long)n, beta, eta, cls, xt, g);
+    checkLaunch("projectChain");
+}
+void simpModulus(size_t n, const uint8_t* cls, const real* xp, real E0H, real EminH, real p, real* Eh) {
+    kSimp<<<blocksFor(n), kThreads>>>((long long)n, cls, xp, E0H, EminH, p, Eh);
+    checkLaunch("simpModulus");
+}
+void accumulateComplianceSens(size_t n, const uint8_t* cls, const real* xp, const real* w, real E0H, real EminH, real p, real weight, real* dc) {
+    kAccumSens<<<blocksFor(n), kThreads>>>((long long)n, cls, xp, w, E0H, EminH, p, weight, dc);
+    checkLaunch("accumulateComplianceSens");
+}
+void ocUpdate(size_t n, const uint8_t* cls, const real* x, const real* dc, const real* dv, real lambda, real move, real* xNew) {
+    kOcUpdate<<<blocksFor(n), kThreads>>>((long long)n, cls, x, dc, dv, lambda, move, xNew);
+    checkLaunch("ocUpdate");
+}
+double sum(size_t n, const real* a) {
+    double* part = dotScratch();
+    kSum<<<kDotBlocks, kThreads>>>((long long)n, a, part);
+    checkLaunch("sum");
+    double host[kDotBlocks];
+    check(cudaMemcpy(host, part, sizeof(host), cudaMemcpyDeviceToHost), "cudaMemcpy(sum)");
+    double s = 0;
+    for (int q = 0; q < kDotBlocks; ++q) s += host[q];
+    return s;
+}
+void fill(size_t n, real v, real* x) {
+    kFill<<<blocksFor(n), kThreads>>>((long long)n, v, x);
+    checkLaunch("fill");
+}
+void sync() { check(cudaDeviceSynchronize(), "cudaDeviceSynchronize"); }
+
+} // namespace topopt::gpu

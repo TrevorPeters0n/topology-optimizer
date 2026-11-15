@@ -1,0 +1,23 @@
+{
+  "//": "80 x 20 x 40 mm PLA cantilever, 0.5 mm voxels (160 x 40 x 80 = 512k). Two load cases.",
+  "grid": { "nx": 160, "ny": 40, "nz": 80, "h": 0.5 },
+  "material": { "name": "PLA" },
+  "regions": [
+    { "type": "solid", "box": [76, 0, 0, 80, 20, 4] }
+  ],
+  "load_cases": [
+    {
+      "name": "down",
+      "weight": 1.0,
+      "supports": [ { "box": [0, 0, 0, 0, 20, 40], "axes": "xyz" } ],
+      "loads": [ { "box": [80, 0, 0, 80, 20, 4], "total": [0, 0, -200] } ]
+    },
+    {
+      "name": "sideways",
+      "weight": 0.5,
+      "supports": [ { "box": [0, 0, 0, 0, 20, 40], "axes": "xyz" } ],
+      "loads": [ { "box": [80, 0, 0, 80, 20, 4], "total": [0, 100, 0] } ]
+    }
+  ],
+  "settings": { "volfrac": 0.25, "rmin": 1.5, "optimizer": "oc", "max_iter": 300 }
+}

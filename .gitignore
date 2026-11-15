@@ -1,0 +1,9 @@
+build/
+out/
+vcpkg_installed/
+*.bin
+.vs/
+.venv/
+__pycache__/
+*.npy
+build-double/
