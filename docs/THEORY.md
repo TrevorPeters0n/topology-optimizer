@@ -197,16 +197,52 @@ smoother being convergent in the energy norm, which §3.3 guarantees.
 
 ### 3.5 Precision
 
-Vectors are float32 (≈ 7 digits). All dot products and norms are accumulated in
-double: a sum over 6 M float products would otherwise lose most of its digits.
-Consequences that the tests measure instead of assuming:
+**What was planned and what the tests showed.** The plan was float32 vectors
+with double-precision dot products. That failed validation, and the way it
+failed is worth understanding.
 
-- The recursively updated residual `r −= αAp` drifts from the true `f − Ku`.
-  The solver recomputes the true residual at exit and reports both.
-- The attainable relative residual has a floor of roughly `ε_float × κ`-ish
-  size; requesting a tolerance below it only burns iterations.
-- Element energies `u_eᵀ KE0 u_e` are small differences of large terms when an
-  element moves almost rigidly, so that kernel accumulates in double.
+Evaluating a residual `f − K u` in floating point with unit round-off `ε` has
+an error of about `ε ‖K‖ ‖u‖`, and `‖K‖‖u‖ / ‖f‖` can be as large as the
+condition number `κ(K)`. So the *relative* residual cannot be computed, and
+therefore not reduced, below roughly `ε κ`. For elasticity `κ ~ (L/h)²` in
+general, multiplied by `(L/t)²` for a member of length `L` and thickness `t`
+in bending. For the test beam (`L/h = 256`, `L/t = 8`) that is `κ ~ 4·10⁶`,
+and with `ε = 6·10⁻⁸` the floor is `~0.2`. Measured in float32:
+
+| elements through thickness | true relative residual | tip deflection error |
+|---:|---:|---:|
+| 8  | 7.7e-3 | +0.4 % |
+| 16 | 2.3e-2 | +4.6 % |
+| 32 | 7.6e-2 | +21.8 % |
+
+while CG's own recursively updated residual `r ← r − αKp` happily reported
+`10⁻⁶`: that recursion never looks at `u` again, so it converges even when `u`
+has stopped improving. Topology-optimized parts are made of slender members,
+so this is the normal case, not a corner case.
+
+**What the code does now: mixed precision.**
+
+- The CG iteration is in double: `u`, `f`, the residual, the search direction
+  and the one operator application per iteration (`ε = 10⁻¹⁶`, floor `~10⁻¹⁰`
+  for the beam above).
+- The multigrid V-cycle, which is ~85 % of the arithmetic, stays in float32.
+  It only has to be an approximate inverse: PCG converges for any fixed SPD
+  preconditioner, and float round-off inside it perturbs the preconditioner
+  slightly instead of the answer.
+- Per-voxel fields (densities, moduli, sensitivities) are float32. The modulus
+  being stored in float means the problem solved differs from the intended one
+  by a relative `10⁻⁷` in each `E_e`: a perturbation of the data, not an
+  accumulating solver error.
+- Element energies `u_eᵀ KE0 u_e` are evaluated in double from the double `u`;
+  they are small differences of large terms when an element moves almost
+  rigidly.
+- The true residual `f − Ku` is recomputed in double at exit and reported next
+  to the recursive one.
+
+With this the mixed-precision results match a full-double build to all printed
+digits, with the same iteration counts, at about 1/3 of the full-double run
+time on this GPU (consumer GPUs do double arithmetic several times slower than
+float). `-DTOPOPT_DOUBLE=ON` still builds everything in double for comparison.
 
 ---
 
@@ -351,9 +387,31 @@ as `V/v* − 1 ≤ 0`, so both are O(1), as the method expects.
 
 `p` goes 1 → 3 in steps of 0.25 every 5 iterations; then `β` goes 1 → 32,
 doubling every 25 iterations. Stopping criteria are only evaluated once both
-have reached their final values: max design change below tolerance, objective
+have reached their final values: max density change below tolerance, objective
 flat over 5 iterations, or the iteration limit. The schedule is a default, not
 a derived quantity; it is exposed in the settings.
+
+The density change is measured on the *physical* density `x̄`. Design variables
+in regions that end up void have almost no influence on the structure
+(`dx̄/dx̃ → 0` away from the threshold once `β` is large), so they can keep
+moving at the move limit long after the structure has stopped changing;
+measuring `max|Δx|` there would never signal convergence.
+
+### 6.4 OC versus MMA in practice
+
+Measured on the 60×4×20 cantilever with the default continuation:
+
+- OC: once `β ≥ 8` the update moves variables by the full move limit every
+  iteration, the objective jitters by ~1 % and nothing converges within 300
+  iterations (final compliance 1760). The OC update is a heuristic fixed-point
+  iteration with a fixed damping exponent; the steep projection makes the map
+  from `x` to stiffness much more nonlinear than that damping assumes.
+- MMA: smooth convergence in 188 iterations, compliance 1680 (4.5 % lower),
+  grayness 0.01 %. Its per-variable asymptotes tighten automatically on
+  variables that oscillate.
+
+Hence MMA is the default. OC remains for filter-only runs without projection,
+where it is fast and where it is validated against the reference algorithm.
 
 ---
 

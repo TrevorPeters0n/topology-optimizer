@@ -33,12 +33,18 @@ with `C:\vcpkg` (set `TOPOPT_VCPKG` to use another clone).
 ## Tests
 
 ```bat
-cd build
-ctest --output-on-failure
+test.bat
 ```
 
-or run a single test executable, e.g. `build\test_cantilever.exe`; each prints
-what it compared, the reference, the error and the tolerance.
+runs all six through ctest (about 4.5 minutes; `test.bat -R test_patch` runs
+one). `ctest` itself is only on PATH inside the Visual Studio environment,
+which `test.bat` sets up. A single test executable can also be run directly,
+e.g. `build\test_cantilever.exe`; each prints what it compared, the reference,
+the error and the tolerance.
+
+The driver on this machine supports CUDA 13.3 and the toolkit is 13.5, so the
+kernels are compiled for the GPU's native architecture (`TOPOPT_CUDA_ARCH=86`
+in CMake). On a different GPU generation pass e.g. `build.bat -DTOPOPT_CUDA_ARCH=89`.
 
 | Test | Validates |
 |------|-----------|

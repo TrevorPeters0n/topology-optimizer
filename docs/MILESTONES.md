@@ -1,0 +1,218 @@
+# Milestone reports
+
+Hardware for all numbers: NVIDIA GeForce RTX 3050 6GB Laptop GPU (driver 610.88),
+Windows 11, MSVC 19.44, CUDA 13.5. Units: mm, N, MPa.
+
+All six test programs pass (`cd build && ctest`). Each prints value, reference,
+error and tolerance; the numbers below are copied from those logs.
+
+---
+
+## Milestone 1 — voxel grid, hex element, matrix-free MG-PCG solver
+
+### What works
+
+- Structured voxel grid; 8-node hex with one precomputed 24×24 `KE0`.
+- Matrix-free operator on the GPU (no global matrix), per-axis Dirichlet
+  supports, zero-stiffness "outside" voxels removed from the system.
+- Geometric multigrid V-cycle (Chebyshev/Jacobi smoothing with a rigorous
+  eigenvalue bound, trilinear transfer, rediscretized coarse levels, CPU sparse
+  Cholesky on the coarsest level) as preconditioner for CG.
+- Mixed precision: CG in double, multigrid in float32.
+- CPU double reference (Eigen assembled matrix + Cholesky) for validation.
+
+### Test results
+
+| Test | Result | Tolerance |
+|------|--------|-----------|
+| Element: rigid-body modes → zero force (ν = 0, 0.3, 0.45) | ≤ 5.0e-16 | 1e-12 |
+| Element: constant-strain energy exact | ≤ 6.4e-16 | 1e-12 |
+| Mesh patch (uniaxial tension, rollers), CPU double | 2.1e-15 | 1e-9 |
+| Mesh patch, GPU | 9.8e-9 | 1e-4 |
+| GPU vs direct solve, random density (contrast ~125), rel. L2 | 3.8e-9, 1.7e-9 | 1e-4 |
+| GPU vs direct solve, L-shaped part with outside voxels | 7.6e-10, 5.7e-10 | 1e-4 |
+| GPU vs direct solve, solid frame in 1e-9 void: compliance | 2.5e-11, 1.5e-10 | 1e-3 |
+| … same, displacement on solid nodes | 1.7e-8, 5.5e-9 | 1e-3 |
+
+(two values = 16×8×8 and 32×16×16 grids; PCG rtol 1e-6)
+
+Cantilever 80 × 10 × 10 mm, E = 2000 MPa, tip shear 10 N, against Timoshenko
+(ν = 0, reference 1.033600 mm):
+
+| elements through thickness | h [mm] | elements | DOFs | tip deflection [mm] | error | PCG its | solve [s] |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2  | 5.0    | 64      | 459     | 0.917333 | −11.25 % | 2 | 0.003 |
+| 4  | 2.5    | 512     | 2 475   | 1.001776 | −3.08 %  | 7 | 0.006 |
+| 8  | 1.25   | 4 096   | 15 795  | 1.025459 | −0.79 %  | 7 | 0.009 |
+| 16 | 0.625  | 32 768  | 111 843 | 1.031565 | −0.20 %  | 7 | 0.018 |
+| 32 | 0.3125 | 262 144 | 839 619 | 1.033105 | −0.05 %  | 8 | 0.105 |
+
+Error falls by ~4× per halving of `h` (second order). Criteria were ≤ 2 % at 16
+elements and monotone decrease: both met. The mesh is too stiff when coarse
+(shear locking of the trilinear element): **members need about 4 voxels across
+to be within ~3 % in bending, 8 for under 1 %.** With ν = 0.3 the fully clamped
+end restrains Poisson contraction, which beam theory ignores; the FE result
+converges to −0.9 % of Timoshenko there. That case is reported, not asserted.
+
+### The float32 failure
+
+The first implementation followed the prompt (float32 vectors, double dot
+products) and failed: at 32 elements through the thickness the deflection was
+off by +21.8 % although CG reported convergence. Cause and fix (mixed
+precision) are derived in THEORY.md §3.5. A full-double build gives the same
+numbers as the mixed build to all printed digits.
+
+### Solver timing and memory (single cold-start solve, rtol 1e-5)
+
+| Grid | Voxels | DOFs | Levels | PCG its | Solve [s] | per iteration | GPU buffers |
+|------|-------:|-----:|-------:|--------:|----------:|--------------:|------------:|
+| 160 × 80 × 80   | 1.02 M | 3.17 M  | 5 | 9 | 0.33 | 36 ms  | 140 MB |
+| 208 × 104 × 104 | 2.25 M | 6.91 M  | 4 | 9 | 0.93 | 104 ms | 304 MB |
+| 256 × 128 × 128 | 4.19 M | 12.83 M | 7 | 9 | 1.12 | 125 ms | 565 MB |
+
+Iteration count is independent of mesh size for uniform material. The middle
+row is slower per iteration and has a 5.7 s setup (others 0.12 s) because its
+dimensions only allow 4 levels, leaving a 15k-DOF coarsest problem for the CPU.
+**Grid dimensions should be multiples of 16 or 32**; the voxelizer in milestone
+3 will pad to that automatically.
+
+### Limitations
+
+- Convergence degrades with stiffness contrast: ~9 iterations for uniform
+  material, 30–50 for near-0/1 designs (see milestone 2 runs). That is the
+  price of rediscretized coarse levels at a contrast of 10⁹; it was acceptable
+  in every run so far.
+- The coarsest solve and the factorization run on the CPU.
+- Only homogeneous Dirichlet conditions (fixed = 0); no prescribed displacement.
+- The patch test is the regular-mesh version (a voxel grid has no distorted elements).
+
+---
+
+## Milestone 2 — filter, projection, OC/MMA, load cases, benchmarks, CLI
+
+### What works
+
+- Density filter (cone weights, radius in mm), smoothed Heaviside projection,
+  SIMP, with sensitivities through the exact transpose chain, on the GPU.
+- OC (GPU bisection) and MMA (Svanberg; CPU, multithreaded), continuation on
+  `p` and `β`, three stopping criteria.
+- Multiple weighted load cases, each with its own supports and loads.
+- Keep-solid, keep-void and outside regions.
+- Headless CLI (`topopt_cli`): built-in benchmarks, JSON project files,
+  density/history/summary output, per-run GPU memory report.
+- Material library (PLA, PETG, ABS, standard resin, tough resin, 6061-T6);
+  values are typical handbook numbers to be edited against your own tests.
+- `InitialDensitySource` interface for an external warm start (nothing else).
+
+### Test results
+
+Sensitivities (12×8×8 L-shaped part with solid, void and outside voxels, two
+load cases with different supports):
+
+| Check | p=3, β=0 | p=3, β=4 | p=1, β=16 | Tolerance |
+|-------|---------:|---------:|----------:|----------:|
+| CPU analytic vs central FD, best step (compliance) | 1.8e-8 | 1.3e-7 | 1.8e-6 | 1e-5 |
+| CPU analytic vs central FD, best step (volume)     | 1.3e-11 | 6.1e-10 | 6.2e-9 | 1e-5 |
+| GPU vs CPU compliance gradient, rel. L2 | 5.2e-8 | 1.1e-7 | 1.7e-7 | 1e-3 |
+| GPU vs CPU objective                    | 1.0e-8 | 3.5e-8 | 6.8e-11 | 1e-4 |
+
+FD error vs step for p=3, β=0: 1.6e-6 (h=1e-2), 1.8e-8 (1e-3), 1.7e-7 (1e-4),
+5.7e-6 (1e-5), 3.5e-5 (1e-6): second-order decrease, then round-off growth.
+The first version of this test used only h = 1e-6 and failed its tolerance for
+that reason; the tolerance was not changed.
+
+MMA: Svanberg's 3-variable toy problem satisfies the KKT conditions to 6e-12
+with both constraints active; a 2000-variable separable problem matches its
+closed-form optimum to 8e-7.
+
+Benchmarks, 60×4×20 voxels, volume fraction 0.3, p = 3, r_min = 1.5, OC,
+against `validation/top3d_port.py`:
+
+| Check | Cantilever | MBB | Tolerance |
+|-------|-----------:|----:|----------:|
+| Iteration-1 compliance | 1.3e-7 | 1.3e-7 | 1e-4 |
+| Compliance history, iterations 1–10 | 4.8e-7 | 3.6e-7 | 1e-3 |
+| Final compliance | 1.9e-4 (2417.26 vs 2417.71) | 1.0e-7 (2406.5597 vs 2406.5599) | 2 % |
+| Mean abs. density difference | 0.013 | 2.4e-6 | 0.05 |
+| Iterations | 145 vs 148 | 200 vs 200 | reported |
+
+The cantilever's stopping test (max change < 0.01) hovers at the threshold for
+the last ~50 iterations, so a 3-iteration difference and slightly different
+gray regions are expected. Side-by-side images: `validation/render_density.py`.
+
+**What "the reference" is.** It is my own NumPy/SciPy implementation of the
+algorithm published as top3d (assembled matrix, double, sparse direct solve),
+not the original `top3d.m`, and no compliance value is quoted from the paper:
+I could not verify one from memory and would not invent one. What is
+established: two independent implementations of the same published algorithm
+agree to 6–7 digits step by step. What is not: a comparison against numbers
+printed in Liu & Tovar (2014). If you have MATLAB/Octave, running
+`top3d(60,20,4,0.3,3,1.5)` and comparing with `validation/cantilever_reference.json`
+would close that gap; the load is on the bottom edge of the free end as in the
+paper's default.
+
+A finding from that comparison: with my own (unit-independent) bracket for the
+OC multiplier the early history differed from the reference by 2.6e-3. The
+reference's bisection stops at a relative bracket width of 1e-3, so its result
+depends on the starting bracket. Reproducing its bracket removed the
+difference (table above). Outside the top3d-compatibility settings the
+bisection tolerance is 1e-5.
+
+Other checks: MMA on the same problem ends 1.8 % below the reference compliance
+(tolerance 5 %; different optimizers find different local optima). Default
+settings (MMA with continuation) converge in 188 iterations to a design with
+grayness 0.01 % and compliance 1680, 30 % below the gray reference design.
+
+### Optimization run times
+
+Default settings (continuation p 1→3 then β 1→32, filter radius 1.5 mm) unless
+noted. "Compute time" is median iteration time × iterations.
+
+| Problem | Voxels | Load cases | Optimizer | Iterations | Stop reason | Median per iteration | Compute time | GPU buffers | Final grayness |
+|---------|-------:|-----------:|-----------|-----------:|-------------|---------------------:|-------------:|------------:|---------------:|
+| Cantilever 60×4×20 | 4.8 k | 1 | MMA | 190 | objective plateau | 0.15 s | 0.5 min | 1.3 MB | 0.01 % |
+| Cantilever 160×40×80 | 512 k | 1 | MMA, single-threaded | 171 | objective plateau | 2.9 s | 8.4 min | 111 MB | 0.02 % |
+| Cantilever 256×64×128 | 2.10 M | 1 | MMA | 170 | change < tol | 4.5 s | 12.7 min | 449 MB | 0.02 % |
+| `bench/cantilever_pla.json` | 512 k | 2 | MMA | 187 | objective plateau | 1.75 s | 5.5 min | 136 MB | 0.60 % |
+| `bench/cantilever_pla.json` | 512 k | 2 | OC | 300 | iteration cap | 1.4 s | 7.0 min | 136 MB | 0.66 % |
+
+Why median × iterations and not the wall-clock total the CLI prints: the laptop
+dozed while unattended. One iteration of the PLA/MMA run is recorded at 1108 s
+(wall clock 1448 s for 328 s of work), and 22 iterations of the 2.1 M run took
+more than three times the median (up to 32 s; wall clock 1160 s), partly
+because I ran other jobs alongside. `validation/summarize_history.py` prints
+these statistics from any `history.csv`. The 512k single-load-case run had no
+such outliers (wall clock 482 s).
+
+Multithreading MMA afterwards cut the 512k iteration from 2.6 s to 1.05 s in a
+12-iteration rerun with identical objective values; the 512k row above predates
+that and has not been rerun in full.
+
+PCG iterations per solve (min / median / max): 512k cantilever 2 / 18 / 44,
+2.1 M cantilever 2 / 23 / 43, PLA project 16 / 35 / 51. They start at ~7 for
+the uniform design, peak mid-run while the design is changing and contrast is
+rising, and drop to single digits once the design settles and the warm start
+is good.
+
+Result images (`validation/render_density.py`): the 512k and 2.1 M cantilevers
+give the same layout, two flanges joined by thin shear-web walls; the
+two-load-case PLA part becomes a closed box section. Note for later
+milestones: closed hollow sections cannot be drained (resin) or need internal
+support (FDM); nothing in the optimizer knows that yet.
+
+### Known limitations
+
+- **OC with projection does not settle** (see the OC row above and THEORY.md
+  §6.4). Use MMA (the default) whenever `beta_max > 0`.
+- MMA runs on the CPU and is now the largest part of an iteration at 0.5–2 M
+  voxels. Moving it to the GPU is straightforward for one or two constraints.
+- The plateau criterion can stop a run a few iterations after `β` reaches its
+  final value if the objective is already flat; tighten `tol_objective` if a
+  run looks cut short.
+- Geometry is still box-shaped regions from the JSON file; imported geometry,
+  voxelization and face selection are milestones 3–4.
+- No stress evaluation yet (milestone 5). Compliance-optimal designs can have
+  stress concentrations.
+- Minimum member size is controlled only through `r_min`; given the element's
+  shear locking (milestone 1), `r_min` should be at least ~2 voxels for the FE
+  result to be trustworthy in thin members.

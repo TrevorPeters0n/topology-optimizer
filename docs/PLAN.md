@@ -6,6 +6,30 @@ Anything marked **DECISION** is a choice I made that you may want to overrule.
 
 Units everywhere: mm, N, MPa (so energy/compliance is N·mm = mJ).
 
+## Deviations from this plan (added after milestones 1–2)
+
+The text below is the plan as written before coding. What changed, and why:
+
+1. **Precision (§3, §4).** Pure float32 with double dot products failed the
+   Timoshenko and direct-solve tests (the "known risk" in §3 materialised).
+   The solver is now mixed precision: CG vectors in double, multigrid in
+   float32. Details and the failing numbers: THEORY.md §3.5. This departs from
+   the prompt's "float32 storage"; a pure-float32 solver is not accurate enough
+   for slender structures.
+2. **VRAM (§4).** Because of 1. and because load/displacement vectors are kept
+   on the GPU per load case, memory is higher than the table below: measured
+   449 MB of buffers at 2.1 M voxels with one load case (+ ~100 MB per extra
+   load case). Still far under 4 GB. Measured figures: MILESTONES.md.
+3. **Default optimizer (§5).** MMA, not OC: OC does not settle once the
+   Heaviside projection is sharp (THEORY.md §6.4). MMA's per-variable loops are
+   multithreaded on the CPU.
+4. **Stopping (§5).** The design-change criterion is evaluated on the physical
+   density rather than the raw design variable (THEORY.md §6.3).
+5. **CUDA build.** Kernels are compiled for the GPU's native architecture
+   because the installed driver is older than the toolkit (BUILDING.md).
+6. **Tests.** An in-repo header replaced a test framework; the FD gradient test
+   became a step-size study after the single-step version proved inconclusive.
+
 ## 0. Machine findings
 
 - `nvidia-smi` reports **RTX 3050 6GB Laptop GPU, 6144 MiB**, not 4 GB. The

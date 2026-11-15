@@ -19,5 +19,5 @@
       "loads": [ { "box": [80, 0, 0, 80, 20, 4], "total": [0, 100, 0] } ]
     }
   ],
-  "settings": { "volfrac": 0.25, "rmin": 1.5, "optimizer": "oc", "max_iter": 300 }
+  "settings": { "volfrac": 0.25, "rmin": 1.5, "optimizer": "mma", "max_iter": 300 }
 }
