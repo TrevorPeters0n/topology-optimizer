@@ -301,3 +301,109 @@ The preset-view buttons use the same camera code as the screenshots.
 - The STEP tessellation tolerance is fixed at 0.05 mm in the app.
 - Face picking, supports and loads are milestone 4; the viewer cannot run the
   optimizer yet.
+
+---
+
+## Milestone 4 — face selection, supports and loads, load cases, keep regions, live run
+
+### What works
+
+- **Faces.** STEP uses its B-rep faces. STL triangles are grouped into faces by
+  region growing over neighbouring triangles whose normals differ by less than
+  a user-set angle (default 30°).
+- **Picking.** Click selects the face under the cursor, Ctrl+click adds or
+  removes, clicking empty space clears. Selected faces are yellow.
+- **Assignments** on the selection, for the active load case: fixed support
+  (any of X, Y, Z), force (vector, or a magnitude pushing/pulling along the
+  face normal; the total is spread over the selected faces), keep-solid and
+  keep-void regions of a given depth behind the faces. Supports and forces can
+  add a keep-solid region in the same click. Supported faces are blue with
+  pins, loaded faces red with an arrow, keep-solid green, keep-void purple.
+- **Load cases**: add, rename, weight, enable/disable, remove.
+- **Run** on a worker thread with pause, resume and stop; the density preview
+  (voxels above an adjustable threshold) refreshes every N iterations; plots
+  of compliance and volume fraction; iteration read-out with PCG count and GPU
+  buffer size; readable error messages (for example a load case with no
+  support).
+- **Project file** (`*.topopt.json`): geometry path, face angle, voxel size,
+  material, load cases, assignments and optimizer settings; save/open in the
+  app, `topopt_cli run-setup` headless.
+- Material values are editable in the app.
+
+### How selections reach the voxel model (`src/core/setup.cpp`)
+
+Every boundary face of the voxel model (a square between an inside and an
+outside voxel) is tagged with the mesh face it lies on: among the triangles
+about as close as the nearest one, the one facing the same way as the square.
+A support fixes the nodes of the squares tagged with the selected faces. A
+force is a uniform traction over those squares: each square has area h² and
+gives a quarter to each corner, scaled so the total is exactly the requested
+force. A keep region is every part voxel whose centre lies within the given
+depth of the selected faces.
+
+### Test results (`test_setup`)
+
+| Check | Result | Tolerance |
+|-------|--------|-----------|
+| Face grouping: box / sample bracket STL | 6 / 11 faces | 6 / 11 |
+| Ray pick onto the bracket base: hit distance, face | 94 mm exact, base top face | 1e-9 |
+| Box: support on a face fixes exactly that plane's nodes | 231 of 231 | exact |
+| Box: 100 N on a face, sum and tributary distribution | exact | 1e-12 |
+| Bracket hole selected through its cylindrical face: farthest support node from the cylinder | 0.61 mm at h = 1 mm | 1 voxel |
+| Keep-solid ring 2 mm around a 6 mm hole: volume vs annulus | −4.5 % | 15 % |
+| Force on a hole face: applied total | exact | 1e-12 |
+| Load case without supports | rejected with a message | rejected |
+| Project file round trip | identical | identical |
+| Optimization from selections (bracket, 1 mm voxels, 40 %): stop reason | objective plateau, 174 iterations | not the cap |
+| … volume fraction | 0.4000 | 1e-3 |
+| … keep-solid voxels exactly 1, outside exactly 0 | yes (936 solid) | exact |
+| … grayness | 0.08 % | 5 % |
+
+All ten test programs pass.
+
+### How the app was checked
+
+Through its scripted mode, looking at the screenshots:
+
+- project loaded: colours, pins, force arrow and the item list are right;
+- three scripted clicks (one plain, two with Ctrl) through the real picking
+  code select exactly the three faces under those pixels;
+- run at iteration 60: live preview with keep-solid rings, plots, read-out;
+- run to completion: "Finished: objective plateau", 172 iterations, same
+  result as `topopt_cli run-setup` on the same file (compliance 1092.1 N·mm).
+
+**Not checked by me:** real mouse clicks (the scripted clicks share the code
+from the pixel position onwards, not the mouse-event handling), the Pause /
+Resume / Stop buttons, Save/Open project through the dialogs, and removing
+items or load cases through the UI.
+
+### Timings (sample bracket, 1 mm voxels, 143 k-voxel grid, 24 k part voxels)
+
+| Run | Iterations | Per iteration | GPU buffers |
+|-----|-----------:|--------------:|------------:|
+| 1 load case (test) | 174 | 0.24 s | 38 MB |
+| 2 load cases (sample project) | 172 | 0.35 s | 38 MB |
+
+PCG needs 50–130 iterations per solve late in these runs, noticeably more
+than the block benchmarks (20–50): thin plates a few voxels thick with 10⁹
+contrast are the hard case for this multigrid.
+
+### Known limitations
+
+- **Preview is blocky**: voxels above a threshold, not a smooth isosurface.
+  Marching cubes comes with export in milestone 5 and will replace it.
+- **Face ids are tied to the mesh.** For STL they depend on the grouping
+  angle; changing it removes existing assignments. If a STEP file is
+  re-exported with a different face order, saved projects point at the wrong
+  faces. Nothing detects that yet.
+- **Forces on inclined or curved faces** are spread over the staircase voxel
+  faces, which have more area than the true face; the total force is exact,
+  the local distribution is not.
+- **No pressure loads, no moments, no prescribed displacements.**
+- A load case is rejected if x, y or z is not fixed anywhere, but supports
+  that still allow a rotation are not detected; the solver then fails to
+  converge rather than explaining why.
+- Picking tests every triangle (fine for meshes up to a few hundred thousand
+  triangles).
+- The STL face grouping can merge faces across fillets (everything joined by
+  small angle steps becomes one face); lower the angle to split them.

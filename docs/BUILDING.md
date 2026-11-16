@@ -44,7 +44,7 @@ with `C:\vcpkg` (set `TOPOPT_VCPKG` to use another clone).
 test.bat
 ```
 
-runs all nine through ctest (about 5 minutes; `test.bat -R test_patch` runs
+runs all ten through ctest (about 6 minutes; `test.bat -R test_patch` runs
 one). `ctest` itself is only on PATH inside the Visual Studio environment,
 which `test.bat` sets up. A single test executable can also be run directly,
 e.g. `build\test_cantilever.exe`; each prints what it compared, the reference,
@@ -65,6 +65,7 @@ in CMake). On a different GPU generation pass e.g. `build.bat -DTOPOPT_CUDA_ARCH
 | `test_voxelize` | STL read/write, voxelizer on box, sphere, leaky sphere, overlapping shells, thin plate (CPU only) |
 | `test_step` | STEP import: faces, watertightness, units, volume (CPU only, needs OpenCASCADE) |
 | `test_import_solve` | imported shape -> voxels -> GPU solve vs direct solve |
+| `test_setup` | face grouping, picking, face selections -> supports/forces/regions on voxels, project file, optimization from selections |
 
 Regenerating the benchmark reference (about 10 minutes):
 
@@ -74,18 +75,32 @@ cd validation
 .venv\Scripts\python top3d_port.py mbb
 ```
 
-## Viewer
+## App
 
 ```bat
 build\make_samples samples
 build\topopt_app
-build\topopt_app --open samples\l_bracket.step
+build\topopt_app --project samples\l_bracket.topopt.json
 ```
 
-Left drag orbits, right or middle drag pans, the wheel zooms. `make_samples`
-writes an L-bracket with bolt holes as STEP and STL. For checking the viewer
-without a person, `--open <file> [--voxel <h>] [--view iso|x|y|z] --screenshot out.ppm`
-renders five frames, writes the image and exits.
+`make_samples` writes an L-bracket with bolt holes as STEP and STL plus a
+ready-made project (supports in the two base holes, forces on the upright
+hole in two load cases, keep-solid rings).
+
+Workflow in the app: load geometry; click a face (Ctrl+click for several);
+add it as a support, a force, or a keep-solid/keep-void region for the load
+case marked with the dot; pick the voxel size; press Run. Left drag orbits,
+right or middle drag pans, the wheel zooms.
+
+Scripted checks without a person (used to verify the app):
+
+```bat
+build\topopt_app --project samples\l_bracket.topopt.json --run --shot-iter 60 --screenshot out\run.ppm
+build\topopt_app --open samples\l_bracket.step --click 620 330 --ctrl-click 900 760 --screenshot out\pick.ppm
+```
+
+`--click` / `--ctrl-click` take framebuffer pixel positions and go through the
+same picking code as the mouse.
 
 ## CLI
 
@@ -96,6 +111,7 @@ build\topopt_cli bench cantilever 160 40 80 --out out\big
 build\topopt_cli run bench\cantilever_pla.json --out out\pla
 build\topopt_cli solve 208 104 104
 build\topopt_cli voxelize samples\l_bracket.step --h 0.5
+build\topopt_cli run-setup samples\l_bracket.topopt.json --out out\bracket
 ```
 
 `--out` writes `density.bin` (physical density, format in `src/core/project_io.h`),

@@ -67,15 +67,6 @@ if(OpenCASCADE_FOUND)
   target_link_libraries(topopt_core PUBLIC ${TOPOPT_OCCT_STEP} TKXSBase TKMesh TKTopAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel)
 endif()
 
-# ---- viewer app ----
-if(glfw3_FOUND AND glad_FOUND AND imgui_FOUND)
-  file(GLOB APP_SRC CONFIGURE_DEPENDS src/app/*.cpp src/app/*.h)
-  add_executable(topopt_app ${APP_SRC})
-  target_link_libraries(topopt_app PRIVATE topopt_core glfw glad::glad imgui::imgui)
-else()
-  message(WARNING "glfw3 / glad / imgui not found: the viewer app is not built.")
-endif()
-
 # ---- sample geometry generator (needs OpenCASCADE) ----
 if(OpenCASCADE_FOUND)
   add_executable(make_samples tools/make_samples.cpp)
@@ -99,6 +90,19 @@ if(TOPOPT_HAVE_CUDA)
   # ---- CLI ----
   add_executable(topopt_cli src/cli/main.cpp)
   target_link_libraries(topopt_cli PRIVATE topopt_gpu)
+endif()
+
+# ---- desktop app ----
+if(glfw3_FOUND AND glad_FOUND AND imgui_FOUND)
+  file(GLOB APP_SRC CONFIGURE_DEPENDS src/app/*.cpp src/app/*.h)
+  add_executable(topopt_app ${APP_SRC})
+  target_link_libraries(topopt_app PRIVATE topopt_core glfw glad::glad imgui::imgui)
+  if(TOPOPT_HAVE_CUDA)
+    target_link_libraries(topopt_app PRIVATE topopt_gpu)
+    target_compile_definitions(topopt_app PRIVATE TOPOPT_APP_GPU)
+  endif()
+else()
+  message(WARNING "glfw3 / glad / imgui not found: the desktop app is not built.")
 endif()
 
 # ---- tests ----

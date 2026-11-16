@@ -3,10 +3,12 @@
 //   topopt_cli run <project.json> [--out <dir>]
 //   topopt_cli bench <cantilever|mbb> [nx ny nz] [--top3d] [--optimizer oc|mma]
 //                    [--volfrac v] [--rmin r_mm] [--max-iter n] [--out <dir>]
+//   topopt_cli run-setup <file.topopt.json> [--out <dir>] [--h <mm>]   project made in the app (geometry + face selections)
 //   topopt_cli solve <nx> <ny> <nz> [--rtol r]     single FE solve (timing / VRAM)
 //   topopt_cli voxelize <part.stl|.step> --h <mm> [--out <dir>]   import + voxelize report
 #include "core/benchmarks.h"
 #include "core/project_io.h"
+#include "core/setup.h"
 #include "core/voxelize.h"
 #include "gpu/optimizer.h"
 #include <nlohmann/json.hpp>
@@ -158,6 +160,21 @@ int main(int argc, char** argv) {
             else if (optName == "oc") set.optimizer = OptimizerKind::OC;
             set.maxIter = std::stoi(option("--max-iter", std::to_string(set.maxIter).c_str()));
             return runOptimization(p, set, option("--out", ""));
+        }
+        if (args[0] == "run-setup" && args.size() >= 2) {
+            Setup s = loadSetup(args[1]);
+            const std::string hArg = option("--h", "");
+            if (!hArg.empty()) s.voxelSize = std::stod(hArg);
+            const TriMesh mesh = loadSetupGeometry(s);
+            VoxelizeOptions vo;
+            vo.h = s.voxelSize;
+            const VoxelizeResult vox = voxelize(mesh, vo);
+            const FaceVoxelMap map(mesh, vox);
+            BuildReport rep;
+            const Problem p = buildProblem(mesh, vox, map, s, &rep);
+            std::printf("%s: %zu triangles, %u faces; %zu part voxels of %.4g mm\n", s.geometryPath.c_str(), mesh.tris.size(), mesh.numFaces, vox.inside, vo.h);
+            for (const auto& w : rep.warnings) std::printf("warning: %s\n", w.c_str());
+            return runOptimization(p, s.settings, option("--out", ""));
         }
         if (args[0] == "voxelize" && args.size() >= 2) {
             const double t0 = now();

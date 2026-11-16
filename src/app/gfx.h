@@ -26,6 +26,8 @@ struct Camera {
     void pan(float dx, float dy, float viewportHeight);
     void zoom(float wheel);
     void fit(const double lo[3], const double hi[3]);
+    // World-space ray through pixel (px, py) of a w x h viewport (origin top-left).
+    void ray(float px, float py, float w, float h, double origin[3], double dir[3]) const;
     Mat4 view() const;
     Mat4 proj(float aspect) const;
 };

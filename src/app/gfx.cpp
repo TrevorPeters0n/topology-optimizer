@@ -84,6 +84,21 @@ void Camera::fit(const double lo[3], const double hi[3]) {
     distance = float(std::sqrt(r2) / std::sin(0.5 * fovy)) * 1.05f;
 }
 
+void Camera::ray(float px, float py, float w, float h, double origin[3], double dir[3]) const {
+    float e[3]; eye(e);
+    float f[3] = {target[0] - e[0], target[1] - e[1], target[2] - e[2]};
+    normalize(f);
+    const float up[3] = {0, 0, 1};
+    float s[3]; cross(f, up, s); normalize(s);
+    float u[3]; cross(s, f, u);
+    const float ty = std::tan(0.5f * fovy), tx = ty * w / h;
+    const float nx = 2.0f * (px + 0.5f) / w - 1.0f, ny = 1.0f - 2.0f * (py + 0.5f) / h;
+    for (int a = 0; a < 3; ++a) {
+        origin[a] = e[a];
+        dir[a] = f[a] + nx * tx * s[a] + ny * ty * u[a];
+    }
+}
+
 Mat4 Camera::view() const {
     float e[3]; eye(e);
     const float up[3] = {0, 0, 1};

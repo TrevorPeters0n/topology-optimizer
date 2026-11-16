@@ -1,0 +1,97 @@
+{
+  "face_angle_deg": 30.0,
+  "format": "topopt-setup-1",
+  "geometry": "l_bracket.stl",
+  "items": [
+    {
+      "faces": [
+        9,
+        10
+      ],
+      "fix": [
+        true,
+        true,
+        true
+      ],
+      "kind": "support",
+      "load_case": 0
+    },
+    {
+      "faces": [
+        5
+      ],
+      "force_N": [
+        200.0,
+        0.0,
+        0.0
+      ],
+      "kind": "force",
+      "load_case": 0
+    },
+    {
+      "faces": [
+        9,
+        10
+      ],
+      "fix": [
+        true,
+        true,
+        true
+      ],
+      "kind": "support",
+      "load_case": 1
+    },
+    {
+      "faces": [
+        5
+      ],
+      "force_N": [
+        0.0,
+        100.0,
+        0.0
+      ],
+      "kind": "force",
+      "load_case": 1
+    },
+    {
+      "depth_mm": 2.0,
+      "faces": [
+        9,
+        10,
+        5
+      ],
+      "kind": "keep_solid"
+    }
+  ],
+  "load_cases": [
+    {
+      "enabled": true,
+      "name": "pull +x",
+      "weight": 1.0
+    },
+    {
+      "enabled": true,
+      "name": "side +y",
+      "weight": 0.5
+    }
+  ],
+  "material": {
+    "E_MPa": 3500.0,
+    "name": "PLA",
+    "nu": 0.36,
+    "yield_MPa": 50.0
+  },
+  "settings": {
+    "beta_max": 32.0,
+    "max_iter": 300,
+    "move": 0.2,
+    "optimizer": "mma",
+    "penal_end": 3.0,
+    "rmin_mm": 2.0,
+    "solver_rtol": 1e-05,
+    "tol_change": 0.01,
+    "tol_objective": 0.0001,
+    "volfrac": 0.4
+  },
+  "voxel_size_mm": 1.0
+}
