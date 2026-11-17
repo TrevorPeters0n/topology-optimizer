@@ -71,6 +71,19 @@ struct OptSettings {
     double tolObjective = 1e-4;  // ... or when the objective changed by less than this (relative) over 5 iterations
     double solverRtol = 1e-5;
     int solverMaxIter = 400;
+
+    // ---- stress constraint (milestone 6, docs/THEORY.md section 11); needs MMA ----
+    // One constraint per enabled load case:  c * ( sum_e (rho_e^q * vonMises_e)^P )^(1/P) <= stressLimit,
+    // where vonMises_e is the solid-material stress at the voxel centre and c is the adaptive
+    // normalization that makes the p-norm track the true maximum.
+    bool stressConstraint = false;
+    double stressLimit = 0.0;        // [MPa], e.g. yield / safety factor
+    double stressP = 8.0;            // p-norm exponent
+    double stressQ = 0.5;            // relaxation exponent q (stress of gray material = rho^q * solid stress)
+    double stressAlpha = 0.5;        // damping of the normalization update
+    // Keep-solid voxels are left out of the constraint: they are where loads and supports
+    // act, and the stress there is singular (it would make the constraint unsatisfiable).
+    bool stressExcludeSolid = true;
 };
 
 // Hook for external warm starts (e.g. a future ML surrogate): anything that can

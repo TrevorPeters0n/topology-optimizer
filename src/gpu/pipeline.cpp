@@ -1,5 +1,6 @@
 #include "pipeline.h"
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace topopt::gpu {
@@ -42,6 +43,12 @@ Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(
         for (size_t k = 0; k < i && bcGroup_[i] < 0; ++k)
             if (prob_.cases[k].fixed == lc.fixed) bcGroup_[i] = bcGroup_[k];
         if (bcGroup_[i] < 0) bcGroup_[i] = groups++;
+    }
+    if (set_.stressConstraint) {
+        sig_.resize(ne_); gS_.resize(ne_);
+        rhs_.resize(3 * nn_);
+        lam_.resize(nc);
+        for (size_t i = 0; i < nc; ++i) { lam_[i].resize(3 * nn_); setZero(3 * nn_, lam_[i].data()); }
     }
 }
 
@@ -87,6 +94,13 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
     const size_t nc = prob_.cases.size();
     res.compliance.assign(nc, 0.0);
     res.stats.assign(nc, SolveStats{});
+    if (set_.stressConstraint) {
+        res.stressPN.assign(nc, 0.0);
+        res.stressMax.assign(nc, 0.0);
+        res.dStress.assign(nc, {});
+    }
+    const double lameL = prob_.material.E * prob_.material.nu / ((1 + prob_.material.nu) * (1 - 2 * prob_.material.nu));
+    const double lameM = prob_.material.E / (2 * (1 + prob_.material.nu));
     bool modulusFresh = true; // moduli changed, so the first solve needs a setup regardless of the group
     for (size_t i = 0; i < nc; ++i) {
         const LoadCase& lc = prob_.cases[i];
@@ -104,6 +118,30 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
         if (wantGrad) {
             elementEnergy(dims_, u_[i].data(), tmp_.data());
             accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(lc.weight), dc_.data());
+        }
+        if (set_.stressConstraint) {
+            // Relaxed von Mises, its p-norm (host, double, scaled by the maximum so large exponents cannot overflow) ...
+            stressRelaxed(dims_, g.h, lameL, lameM, set_.stressQ, cls_.data(), set_.stressExcludeSolid, u_[i].data(), xPhys_.data(), sig_.data());
+            const std::vector<real> sg = sig_.download();
+            double smax = 0;
+            for (real v : sg) smax = std::max(smax, double(v));
+            double sum = 0;
+            if (smax > 0) for (real v : sg) if (v > real(0)) sum += std::pow(double(v) / smax, set_.stressP);
+            const double PN = smax > 0 ? smax * std::pow(sum, 1.0 / set_.stressP) : 0.0;
+            res.stressPN[i] = PN;
+            res.stressMax[i] = smax;
+            if (wantGrad && PN > 0) {
+                // ... and its sensitivity: adjoint solve K lambda = d(PN)/du, then
+                // d(PN)/d(xPhys) = explicit - dE/drho * lambda_e^T KE0 u_e, chained back to x.
+                stressAdjointLoad(dims_, g.h, lameL, lameM, set_.stressQ, set_.stressP, PN, u_[i].data(), xPhys_.data(), sig_.data(), rhs_.data());
+                const SolveStats sa = solver_->solve(rhs_.data(), lam_[i].data());
+                res.pcgIters += sa.iters;
+                elementBilinear(dims_, lam_[i].data(), u_[i].data(), tmp_.data());
+                stressSensitivity(ne_, cls_.data(), xPhys_.data(), sig_.data(), tmp_.data(), PN, set_.stressP, set_.stressQ, E0H, EminH, real(penal), gS_.data());
+                projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), gS_.data());
+                filterTranspose(dims_, R_, cls_.data(), invW_.data(), gS_.data(), tmp_.data());
+                res.dStress[i] = tmp_.download();
+            }
         }
     }
     if (wantGrad) {

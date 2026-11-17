@@ -1,4 +1,4 @@
-# Building and running
+﻿# Building and running
 
 ## Toolchain on this machine
 
@@ -44,7 +44,7 @@ with `C:\vcpkg` (set `TOPOPT_VCPKG` to use another clone).
 test.bat
 ```
 
-runs all twelve through ctest (about 7 minutes; `test.bat -R test_patch` runs
+runs all thirteen through ctest (about 12 minutes; `test.bat -R test_patch` runs
 one). `ctest` itself is only on PATH inside the Visual Studio environment,
 which `test.bat` sets up. A single test executable can also be run directly,
 e.g. `build\test_cantilever.exe`; each prints what it compared, the reference,
@@ -67,6 +67,7 @@ in CMake). On a different GPU generation pass e.g. `build.bat -DTOPOPT_CUDA_ARCH
 | `test_import_solve` | imported shape -> voxels -> GPU solve vs direct solve |
 | `test_isosurface` | isosurface: closed, oriented, volume/area, Taubin smoothing, round trip (CPU only) |
 | `test_stress` | von Mises vs uniaxial and beam theory, analysis, optimize -> export -> verify |
+| `test_stress_opt` | stress-constraint gradient vs finite differences, GPU vs CPU, L-bracket benchmark |
 | `test_setup` | face grouping, picking, face selections -> supports/forces/regions on voxels, project file, optimization from selections |
 
 Regenerating the benchmark reference (about 10 minutes):
@@ -128,6 +129,14 @@ maximum and 99.9th-percentile von Mises stress, safety factor, largest
 displacement; a warning when the safety factor is below `--min-sf`, default 2).
 `--export <file.stl>` writes the smoothed surface and runs the verification
 step; `--smooth <n>` sets the Taubin passes (default 10).
+`--stress-limit <MPa>` adds the stress constraint (one per load case, MMA);
+the run first reports the peak stress of the fully solid part, which is the
+lowest limit that can be met, and ends with whether the limit was met.
+
+```bat
+build\topopt_cli bench lbracket 96 8 96 --stress-limit 4.9 --out out\lbracket
+build\topopt_cli run-setup samples\l_bracket.topopt.json --stress-limit 36 --export out\bracket.stl
+```
 
 
 `--out` writes `density.bin` (physical density, format in `src/core/project_io.h`),

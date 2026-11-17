@@ -528,3 +528,119 @@ at that size).
   STL); nothing checks for trapped resin or unsupported interior.
 - Result files are not checked against the geometry they were made for beyond
   the grid dimensions.
+
+---
+
+## Milestone 6 — stress-constrained optimization
+
+### What works
+
+- **Stress constraint during optimization** (MMA): relaxed stress
+  `σ = ρ^q · solid von Mises` (q = 0.5), p-norm aggregation (P = 8) with
+  adaptive normalization, one constraint per enabled load case, adjoint
+  sensitivities with one extra GPU solve per load case, chained through the
+  projection and the filter.
+- **Attainability check**: before optimizing, the fully solid part is analysed
+  and the run says if the limit is below what any design could reach.
+- **Status at the end**: "stress limit met / NOT met" with the peak in the
+  constrained voxels.
+- CLI `--stress-limit <MPa>`, `bench lbracket`; app checkbox and limit field;
+  stored in project files.
+
+### Test results (`test_stress_opt`)
+
+Gradient of the stress p-norm (12×8×8 L-shaped part with outside, keep-solid
+and keep-void voxels, two load cases):
+
+| Check | p=3, β=0 | p=3, β=4 | Tolerance |
+|-------|---------:|---------:|----------:|
+| CPU adjoint vs central FD, best step, case A | 2.8e-7 | 6.7e-7 | 1e-5 |
+| … case B | 5.6e-7 | 2.5e-7 | 1e-5 |
+| GPU vs CPU p-norm | 2.8e-9, 3.1e-8 | 1.4e-10, 3.3e-8 | 1e-5 |
+| GPU vs CPU gradient, rel. L2 | 1.2e-7, 7.9e-8 | 3.0e-7, 1.4e-7 | 1e-3 |
+
+FD error vs step (case A, β = 0): 2.0e-5, 2.8e-7, 8.9e-7, 7.4e-6, 5.2e-5 for
+h = 1e-2 … 1e-6. One criterion was revised: "error falls ≥ 30× from h = 1e-2 to
+1e-3" failed for one of the four cases (6.4e-6 → 5.6e-7, 11×) because the error
+at 1e-3 was already at the round-off floor; the check now also accepts an
+error below 1e-6 there. The 1e-5 best-step tolerance is unchanged.
+
+L-bracket benchmark (96×8×96 voxels, leg width 38, 60 N, volume fraction 0.4,
+r_min 2.5 voxels; clamped end and load pad keep-solid and excluded):
+
+| | Compliance only | Stress limit = 0.7 × that peak | Criterion |
+|---|---:|---:|---|
+| Iterations, stop reason | 182, objective plateau | 219, objective plateau | not the cap |
+| Peak von Mises (non-pad voxels, ρ ≥ 0.5) | 7.006 MPa | 4.904 MPa | ≤ 1.15 × limit (4.904) |
+| Compliance | 47.21 N·mm | 49.80 N·mm (+5.5 %) | ≤ +25 % |
+| Volume fraction | 0.4000 | 0.4000 | ≤ 0.401 |
+| Run time | 32 s | 59 s | — |
+
+A 30 % lower peak stress costs 5.5 % stiffness. The designs differ where
+expected (`validation/render_corner.py`): without the constraint the upper
+member of the horizontal leg runs straight into the sharp inner corner; with
+it, the member drops away from the corner and joins through a sloped fillet.
+
+**What this validates and what it does not.** The gradient is verified, and
+the optimizer demonstrably holds the peak stress at the limit and reshapes the
+re-entrant corner in the way the literature describes for this benchmark. I
+have not compared against a published number: the usual L-bracket results are
+2D, minimise mass rather than compliance, and depend on mesh, P and q, so
+there is no single reference value I could quote honestly. The comparison is
+qualitative plus the self-consistency checks above.
+
+### Two things found while testing
+
+1. **Limit cycle.** With the textbook normalization update the run sat at the
+   limit from iteration ~200 but cycled with period 5 (compliance ±0.05 %,
+   stress ±0.07 %) and ran to the 500-iteration cap. Damping the update after
+   continuation fixed it (THEORY.md 11.3). The stopping tolerances were not
+   changed.
+2. **Unattainable limits.** On the sample bracket a 25 MPa limit ended at
+   34 MPa with no comment. The fully solid bracket already peaks at 29.8 MPa in
+   the constrained voxels, so 25 MPa cannot be reached by any design. The tool
+   now checks this first and reports the outcome at the end.
+
+### Sample bracket with a stress limit (1 mm voxels, PLA, volume fraction 0.4)
+
+| | No stress constraint | Limit 36 MPa |
+|---|---:|---:|
+| Iterations | 172 | 175 |
+| Peak, constrained voxels | — | 35.2 MPa (met) |
+| Post-check max, pull +x (all solid voxels) | 41.0 MPa | 37.9 MPa |
+| Post-check max, side +y | 21.7 MPa | 26.1 MPa |
+| Compliance pull +x / side +y | 1021.7 / 140.9 N·mm | 999.5 / 138.8 N·mm |
+| Safety factor (yield 50 MPa) | 1.22 | 1.32 |
+| Time per iteration | 0.37 s | 0.54 s |
+
+The post-check maximum (37.9 MPa) is above the 36 MPa limit because it
+includes the keep-solid rings around the bolt holes, which the constraint
+leaves out. Note also that the side-load stress went *up*: both load cases are
+only required to stay under the same limit, and the optimizer used that room.
+The lower compliance in the constrained run is not a contradiction; the
+problem is non-convex and the two runs ended in different local optima.
+
+All thirteen test programs pass.
+
+### Known limitations
+
+- **Keep-solid regions are not constrained**, and that is where bolts and loads
+  sit. The safety factor in the results table (which includes them) is the
+  number to act on, not the constraint status.
+- **Singular and staircase stresses** (THEORY.md 8.3) drive the constraint as
+  much as real stress concentrations do; a sharp internal corner in the CAD
+  part will dominate it. Fillet the part or keep such corners in keep-solid
+  regions if they are not what you want optimized.
+- **One extra solve per load case per iteration**, and stress-constrained runs
+  on thin parts need many PCG iterations (the bracket: 120–250 per iteration
+  in total).
+- **Parameters P, q, α are fixed defaults** from the literature, not tuned per
+  problem. Results are sensitive to P in particular.
+- **Formulation**: compliance + volume + stress. "Lightest part that stays
+  under the limit" (minimise mass) is not implemented.
+- **App check**: a project with the stress constraint switched on (25 MPa, an
+  unattainable limit) was run through the app in scripted mode; the note about
+  the solid part's peak (29.8 MPa), the per-iteration peak read-out and the
+  final "STRESS LIMIT NOT MET" all appear. Ticking the checkbox and typing the
+  limit by hand were not exercised by me.
+- Stress-constrained optimization at 1–2 M voxels has not been run.

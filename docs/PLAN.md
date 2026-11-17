@@ -37,6 +37,11 @@ The text below is the plan as written before coding. What changed, and why:
 9. **Isosurface (milestone 5).** Marching *tetrahedra* (6 per cell) instead of
    marching cubes: no ambiguous cases, watertight by construction, and no
    256-entry table to get wrong; about twice the triangles (THEORY.md 9.1).
+11. **Stress constraint (milestone 6).** Formulation: compliance objective with
+    a volume constraint plus one p-norm stress constraint per load case (the
+    alternative "minimise mass subject to stress" is not implemented). The
+    normalization update is damped after continuation, and keep-solid voxels
+    are excluded from the constraint (THEORY.md 11.3, 11.5).
 10. **Stress reporting.** Besides the maximum von Mises stress the 99.9th
     percentile is reported, because the maximum usually sits on one voxel at a
     singular point. The safety factor uses the maximum (conservative).

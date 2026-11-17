@@ -90,6 +90,11 @@
     "penal_end": 3.0,
     "rmin_mm": 2.0,
     "solver_rtol": 1e-05,
+    "stress_constraint": false,
+    "stress_exclude_keep_solid": true,
+    "stress_limit_MPa": 0.0,
+    "stress_p": 8.0,
+    "stress_q": 0.5,
     "tol_change": 0.01,
     "tol_objective": 0.0001,
     "volfrac": 0.4

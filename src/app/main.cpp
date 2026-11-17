@@ -59,7 +59,7 @@ double nowSeconds() { return std::chrono::duration<double>(std::chrono::steady_c
 
 // ---------------------------------------------------------------- optimizer thread
 
-struct IterRow { int iter; double objective, volume, change, penal, beta, seconds; int pcg; };
+struct IterRow { int iter; double objective, volume, change, penal, beta, seconds; int pcg; double stress; };
 
 // Per-load-case numbers shown in the results table (copied out of gpu::Analysis so the UI
 // code does not depend on the GPU headers).
@@ -76,7 +76,7 @@ struct Runner {
     std::vector<IterRow> hist;
     std::vector<float> rho;                 // density for the live preview
     bool rhoDirty = false, finished = false;
-    std::string error, stopReason, phase;
+    std::string error, stopReason, phase, note;
     double gpuMB = 0;
     int previewEvery = 5;
     Problem prob;
@@ -118,7 +118,7 @@ struct Runner {
     void startOptimize(Problem p, OptSettings o, int every) {
         {
             std::lock_guard<std::mutex> lk(mu);
-            hist.clear(); rho.clear(); rhoDirty = false; finished = false; error.clear(); stopReason.clear();
+            hist.clear(); rho.clear(); rhoDirty = false; finished = false; error.clear(); stopReason.clear(); note.clear();
             previewEvery = std::max(1, every);
             prob = std::move(p); set = o;
             phase = "Optimizing";
@@ -151,6 +151,21 @@ struct Runner {
         std::vector<float> phys, filt;
         double pen = 3, bet = 0;
         std::string reason;
+        if (o.stressConstraint) {
+            // Is the limit attainable at all? The fully solid part is (nearly) the best case.
+            { std::lock_guard<std::mutex> lk(mu); phase = "Checking the stress limit"; }
+            const std::vector<double> peak = gpu::solidPartPeakStress(p, o);
+            std::string msg;
+            for (size_t i = 0; i < peak.size(); ++i)
+                if (peak[i] > o.stressLimit) {
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf), "'%s': the fully solid part already peaks at %.3g MPa, above the %.3g MPa limit. The limit cannot be met; the run will get as close as it can.\n", p.cases[i].name.c_str(), peak[i], o.stressLimit);
+                    msg += buf;
+                }
+            std::lock_guard<std::mutex> lk(mu);
+            note = msg;
+            phase = "Optimizing";
+        }
         {
             gpu::Optimizer opt(p, o); // scoped: its GPU buffers are released before the analysis allocates
             { std::lock_guard<std::mutex> lk(mu); gpuMB = gpu::deviceBytesAllocated() / 1048576.0; }
@@ -164,7 +179,7 @@ struct Runner {
                 std::vector<gpu::real> d;
                 if (preview) d = opt.pipeline().physicalDensity();
                 std::lock_guard<std::mutex> lk(mu);
-                hist.push_back(IterRow{info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters});
+                hist.push_back(IterRow{info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters, info.stressMax});
                 if (preview) { rho.assign(d.begin(), d.end()); rhoDirty = true; }
             }
             opt.evaluateCurrent(); // refresh filtered / physical density of the final design
@@ -267,7 +282,7 @@ struct App {
     std::vector<std::string> warnings;
     double runGpuMB = 0;
     char projectPath[1024] = "";
-    std::string phase;
+    std::string phase, runNote;
     // results
     std::vector<float> rhoPhys, rhoFilt;
     double resultPenal = 3.0, resultBeta = 0.0;
@@ -720,6 +735,7 @@ void pollRunner(App& app) {
         app.runError = r.error.empty() ? app.runError : r.error;
         app.runFinished = r.finished;
         app.phase = r.phase;
+        app.runNote = r.note;
         if (!r.stopReason.empty()) app.runMessage = "Finished: " + r.stopReason;
         app.runGpuMB = r.gpuMB;
         if (r.analysisVersion != app.analysisVersion) {
@@ -1032,6 +1048,15 @@ void drawRunWindow(App& app, float width, float height) {
             app.opt.optimizer = optIdx == 0 ? OptimizerKind::MMA : OptimizerKind::OC;
             app.opt.betaMax = optIdx == 0 ? 32.0 : 0.0; // OC does not settle with sharp projection
         }
+        ImGui::Checkbox("stress constraint", &app.opt.stressConstraint);
+        if (app.opt.stressConstraint) {
+            if (!(app.opt.stressLimit > 0)) app.opt.stressLimit = app.material.yield > 0 ? app.material.yield / std::max(app.minSFLimit, 1.0) : 10.0;
+            ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+            ImGui::InputDouble("limit [MPa]", &app.opt.stressLimit, 0, 0, "%.3g");
+            app.opt.stressLimit = std::max(app.opt.stressLimit, 1e-9);
+            if (app.opt.optimizer != OptimizerKind::MMA) { app.opt.optimizer = OptimizerKind::MMA; app.opt.betaMax = 32.0; }
+            ImGui::TextDisabled("Holds the von Mises stress below the limit during\noptimization (MMA; keep-solid voxels are not\nincluded). Costs one extra solve per load case.");
+        }
         ImGui::SetNextItemWidth(120);
         ImGui::InputInt("max iterations", &app.opt.maxIter);
         app.opt.maxIter = std::clamp(app.opt.maxIter, 1, 5000);
@@ -1052,6 +1077,7 @@ void drawRunWindow(App& app, float width, float height) {
         }
         if (!app.runError.empty()) ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "%s", app.runError.c_str()), ImGui::Spacing();
         for (const auto& w : app.warnings) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "%s", w.c_str());
+        if (!app.runNote.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.75f, 0.2f, 1)); ImGui::TextWrapped("%s", app.runNote.c_str()); ImGui::PopStyleColor(); }
 
         if (!app.hist.empty()) {
             const IterRow& r = app.hist.back();
@@ -1061,6 +1087,11 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::Text("Volume fraction: %.4f", r.volume);
             ImGui::Text("Change: %.4f   p = %.2f   beta = %.0f", r.change, r.penal, r.beta);
             ImGui::Text("PCG iterations: %d   GPU buffers: %.0f MB", r.pcg, app.runGpuMB);
+            if (app.opt.stressConstraint) {
+                const bool over = r.stress > 1.02 * app.opt.stressLimit;
+                ImGui::TextColored(over ? ImVec4(1, 0.35f, 0.35f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1), "Peak stress: %.4g MPa (limit %.4g)%s", r.stress, app.opt.stressLimit,
+                                   over && app.runFinished ? "\nSTRESS LIMIT NOT MET" : "");
+            }
             if (app.runFinished) ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "%s", app.runMessage.c_str());
             else if (!app.phase.empty()) ImGui::TextDisabled("%s...", app.phase.c_str());
             std::vector<float> obj(app.hist.size()), vol(app.hist.size());

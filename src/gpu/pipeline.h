@@ -14,7 +14,11 @@ struct EvalResult {
     double volume = 0;               // mean xPhys over in-part voxels [-]
     std::vector<double> compliance;  // per load case (0 for disabled cases)
     std::vector<SolveStats> stats;   // per load case
-    int pcgIters = 0;                // total over load cases
+    int pcgIters = 0;                // total over load cases (including adjoint solves)
+    // Stress constraint (settings.stressConstraint), per load case: p-norm and maximum of the
+    // relaxed von Mises stress [MPa]; with wantGrad also d(p-norm)/dx on the host.
+    std::vector<double> stressPN, stressMax;
+    std::vector<std::vector<real>> dStress;
 };
 
 class Pipeline {
@@ -60,6 +64,10 @@ private:
     DeviceBuffer<uint8_t> cls_;
     DeviceBuffer<real> x_, xNew_, xTilde_, xPhys_, dc_, dv_, invW_, tmp_;
     std::vector<DeviceBuffer<double>> f_, u_; // per load case, double
+    // stress constraint only
+    DeviceBuffer<real> sig_, gS_;
+    std::vector<DeviceBuffer<double>> lam_;   // adjoint per load case (warm start)
+    DeviceBuffer<double> rhs_;
     std::vector<int> bcGroup_; // load cases with identical supports share a group
     int currentGroup_ = -1;
     std::unique_ptr<GpuSolver> solver_;

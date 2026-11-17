@@ -71,6 +71,20 @@ void elementEnergy(Dims d, const double* u, real* w);
 // displacement magnitude [mm]. Both are 0 for voxels below the threshold.
 void elementStress(Dims d, double h, double lambda, double mu, real threshold, const double* u, const real* rho, real* vm, real* dmag);
 
+// ---- stress constraint (docs/THEORY.md section 11) ----
+// sigma[e] = rho^q * solid von Mises at the centroid; 0 for voxels left out of the
+// constraint (outside, rho == 0, and keep-solid voxels if excludeSolid).
+void stressRelaxed(Dims d, double h, double lambda, double mu, double q, const uint8_t* cls, bool excludeSolid,
+                   const double* u, const real* rho, real* sigma);
+// Adjoint load r = d(p-norm)/du, gathered per node (double), for p-norm value PN and exponent P.
+void stressAdjointLoad(Dims d, double h, double lambda, double mu, double q, double P, double PN, const double* u,
+                       const real* rho, const real* sigma, double* r);
+// w[e] = a_e^T KE0 b_e  (bilinear form of two nodal fields on each element).
+void elementBilinear(Dims d, const double* a, const double* b, real* w);
+// out[e] = (sigma/PN)^(P-1) * q * sigma / rho  -  dEh/drho * w[e]      (d p-norm / d physical density)
+void stressSensitivity(size_t n, const uint8_t* cls, const real* rho, const real* sigma, const real* w, double PN, double P,
+                       double q, real E0H, real EminH, real penal, real* out);
+
 // ---------------------------------------------------------------- design-field kernels (milestone 2)
 // Element classes (uint8 per voxel), see core/problem.h: 0 Outside, 1 Design, 2 Solid, 3 Void.
 

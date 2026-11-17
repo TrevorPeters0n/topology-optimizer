@@ -247,6 +247,104 @@ __global__ void kElementStress(Dims d, double h, double lambda, double mu, real 
     dmag[e] = real(dm / 8.0);
 }
 
+// ---------------------------------------------------------------- stress constraint
+// Solid-material stress (Voigt: xx, yy, zz, xy, yz, zx) at the centroid of element (ei,ej,ek).
+__device__ inline void centroidStress(Dims d, int ei, int ej, int ek, double fq, double lambda, double mu, const double* u, double sg[6]) {
+    const int npx = d.nx + 1, npy = d.ny + 1;
+    double exx = 0, eyy = 0, ezz = 0, gxy = 0, gyz = 0, gzx = 0;
+    for (int c = 0; c < 8; ++c) {
+        const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+        const double ux = u[3 * nb], uy = u[3 * nb + 1], uz = u[3 * nb + 2];
+        const double sx = (c & 1) ? 1.0 : -1.0, sy = ((c >> 1) & 1) ? 1.0 : -1.0, sz = (c >> 2) ? 1.0 : -1.0;
+        exx += sx * ux; eyy += sy * uy; ezz += sz * uz;
+        gxy += sy * ux + sx * uy; gyz += sz * uy + sy * uz; gzx += sx * uz + sz * ux;
+    }
+    exx *= fq; eyy *= fq; ezz *= fq; gxy *= fq; gyz *= fq; gzx *= fq;
+    const double tr = exx + eyy + ezz;
+    sg[0] = lambda * tr + 2 * mu * exx; sg[1] = lambda * tr + 2 * mu * eyy; sg[2] = lambda * tr + 2 * mu * ezz;
+    sg[3] = mu * gxy; sg[4] = mu * gyz; sg[5] = mu * gzx;
+}
+__device__ inline double vonMisesOf(const double sg[6]) {
+    return sqrt(0.5 * ((sg[0] - sg[1]) * (sg[0] - sg[1]) + (sg[1] - sg[2]) * (sg[1] - sg[2]) + (sg[2] - sg[0]) * (sg[2] - sg[0])) +
+                3.0 * (sg[3] * sg[3] + sg[4] * sg[4] + sg[5] * sg[5]));
+}
+
+__global__ void kStressRelaxed(Dims d, double h, double lambda, double mu, double q, const uint8_t* __restrict__ cls, int excludeSolid,
+                               const double* __restrict__ u, const real* __restrict__ rho, real* __restrict__ sigma) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (long long)d.nx * d.ny * d.nz) return;
+    const uint8_t c = cls[e];
+    if (c == 0 || (excludeSolid && c == 2) || !(rho[e] > real(0))) { sigma[e] = 0; return; }
+    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    double sg[6];
+    centroidStress(d, ei, ej, ek, 0.25 / h, lambda, mu, u, sg);
+    sigma[e] = real(pow(double(rho[e]), q) * vonMisesOf(sg));
+}
+
+__global__ void kStressAdjointLoad(Dims d, double h, double lambda, double mu, double q, double P, double PN,
+                                   const double* __restrict__ u, const real* __restrict__ rho, const real* __restrict__ sigma,
+                                   double* __restrict__ r) {
+    const int npx = d.nx + 1, npy = d.ny + 1, npz = d.nz + 1;
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= (long long)npx * npy * npz) return;
+    const int i = int(n % npx), j = int((n / npx) % npy), k = int(n / ((long long)npx * npy));
+    const double fq = 0.25 / h;
+    double acc[3] = {0, 0, 0};
+    for (int o = 0; o < 8; ++o) {
+        const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - (o >> 2);
+        if (ei < 0 || ej < 0 || ek < 0 || ei >= d.nx || ej >= d.ny || ek >= d.nz) continue;
+        const long long e = ei + (long long)d.nx * (ej + (long long)d.ny * ek);
+        const double se = double(sigma[e]);
+        if (!(se > 0.0)) continue;
+        double sg[6];
+        centroidStress(d, ei, ej, ek, fq, lambda, mu, u, sg);
+        const double s1 = vonMisesOf(sg);
+        if (!(s1 > 0.0)) continue;
+        // d(p-norm)/d(sigma_e) * rho^q, then d(von Mises)/d(stress) mapped back through Hooke's law.
+        const double cPN = pow(se / PN, P - 1.0) * pow(double(rho[e]), q);
+        const double zxx = cPN * mu * (2 * sg[0] - sg[1] - sg[2]) / s1, zyy = cPN * mu * (2 * sg[1] - sg[0] - sg[2]) / s1,
+                     zzz = cPN * mu * (2 * sg[2] - sg[0] - sg[1]) / s1;
+        const double zxy = cPN * mu * 3 * sg[3] / s1, zyz = cPN * mu * 3 * sg[4] / s1, zzx = cPN * mu * 3 * sg[5] / s1;
+        // This node is local corner o of the element.
+        const double sx = (o & 1) ? 1.0 : -1.0, sy = ((o >> 1) & 1) ? 1.0 : -1.0, sz = (o >> 2) ? 1.0 : -1.0;
+        acc[0] += fq * (sx * zxx + sy * zxy + sz * zzx);
+        acc[1] += fq * (sy * zyy + sx * zxy + sz * zyz);
+        acc[2] += fq * (sz * zzz + sy * zyz + sx * zzx);
+    }
+    r[3 * n] = acc[0]; r[3 * n + 1] = acc[1]; r[3 * n + 2] = acc[2];
+}
+
+__global__ void kElementBilinear(Dims d, const double* __restrict__ a, const double* __restrict__ b, real* __restrict__ w) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (long long)d.nx * d.ny * d.nz) return;
+    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    const int npx = d.nx + 1, npy = d.ny + 1;
+    double ae[24], be[24];
+    for (int c = 0; c < 8; ++c) {
+        const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+        for (int q = 0; q < 3; ++q) { ae[3 * c + q] = a[3 * nb + q]; be[3 * c + q] = b[3 * nb + q]; }
+    }
+    double s = 0;
+    for (int r = 0; r < 24; ++r) {
+        double t = 0;
+        for (int c = 0; c < 24; ++c) t += cKEd[r * 24 + c] * be[c];
+        s += t * ae[r];
+    }
+    w[e] = real(s);
+}
+
+__global__ void kStressSens(long long n, const uint8_t* __restrict__ cls, const real* __restrict__ rho, const real* __restrict__ sigma,
+                            const real* __restrict__ w, double PN, double P, double q, real E0H, real EminH, real penal, real* __restrict__ out) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    if (cls[e] == 0) { out[e] = 0; return; }
+    const double se = double(sigma[e]);
+    double expl = 0;
+    if (se > 0.0) expl = pow(se / PN, P - 1.0) * q * se / double(rho[e]);
+    const double dE = double((penal == real(1) ? real(1) : penal * pow(rho[e], penal - real(1))) * (E0H - EminH));
+    out[e] = real(expl - dE * double(w[e]));
+}
+
 // ---------------------------------------------------------------- design-field kernels
 // mode 0: forward (out_e = invW_e * sum w in_f); mode 1: transpose; mode 2: weights (out = 1/sum w)
 __global__ void kFilter(Dims d, real R, const uint8_t* __restrict__ cls, const real* __restrict__ invW,
@@ -463,6 +561,22 @@ void elementEnergy(Dims d, const double* u, real* w) {
 void elementStress(Dims d, double h, double lambda, double mu, real threshold, const double* u, const real* rho, real* vm, real* dmag) {
     kElementStress<<<blocksFor(d.elems()), kThreads>>>(d, h, lambda, mu, threshold, u, rho, vm, dmag);
     checkLaunch("elementStress");
+}
+void stressRelaxed(Dims d, double h, double lambda, double mu, double q, const uint8_t* cls, bool excludeSolid, const double* u, const real* rho, real* sigma) {
+    kStressRelaxed<<<blocksFor(d.elems()), kThreads>>>(d, h, lambda, mu, q, cls, excludeSolid ? 1 : 0, u, rho, sigma);
+    checkLaunch("stressRelaxed");
+}
+void stressAdjointLoad(Dims d, double h, double lambda, double mu, double q, double P, double PN, const double* u, const real* rho, const real* sigma, double* r) {
+    kStressAdjointLoad<<<blocksFor(d.nodes()), kThreads>>>(d, h, lambda, mu, q, P, PN, u, rho, sigma, r);
+    checkLaunch("stressAdjointLoad");
+}
+void elementBilinear(Dims d, const double* a, const double* b, real* w) {
+    kElementBilinear<<<blocksFor(d.elems()), kThreads>>>(d, a, b, w);
+    checkLaunch("elementBilinear");
+}
+void stressSensitivity(size_t n, const uint8_t* cls, const real* rho, const real* sigma, const real* w, double PN, double P, double q, real E0H, real EminH, real penal, real* out) {
+    kStressSens<<<blocksFor(n), kThreads>>>((long long)n, cls, rho, sigma, w, PN, P, q, E0H, EminH, penal, out);
+    checkLaunch("stressSensitivity");
 }
 void filterWeights(Dims d, real R, const uint8_t* cls, real* invW) {
     kFilter<<<blocksFor(d.elems()), kThreads>>>(d, R, cls, nullptr, nullptr, invW, 2);

@@ -64,6 +64,23 @@ Analysis analyzeDensity(const Problem& problem, const OptSettings& settings, con
     return a;
 }
 
+std::vector<double> solidPartPeakStress(const Problem& problem, const OptSettings& settings) {
+    std::vector<float> rho(problem.grid.numElems(), 0.0f);
+    for (size_t e = 0; e < rho.size(); ++e) if (problem.cls[e] != Outside) rho[e] = 1.0f;
+    OptSettings s = settings;
+    s.stressConstraint = false;
+    const Analysis a = analyzeDensity(problem, s, rho, 1.0);
+    std::vector<double> peak(problem.cases.size(), 0.0);
+    for (size_t i = 0; i < peak.size(); ++i) {
+        if (!a.cases[i].enabled) continue;
+        for (size_t e = 0; e < rho.size(); ++e) {
+            if (problem.cls[e] == Outside || (settings.stressExcludeSolid && problem.cls[e] == Solid)) continue;
+            peak[i] = std::max(peak[i], double(a.vonMises[i][e]));
+        }
+    }
+    return peak;
+}
+
 VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, const TriMesh& mesh, const Analysis& field) {
     VerifyReport r;
     const Grid& g = problem.grid;

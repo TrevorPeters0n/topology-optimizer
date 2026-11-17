@@ -39,6 +39,11 @@ struct Analysis {
 // centroid, reported for voxels with density >= threshold.
 Analysis analyzeDensity(const Problem& problem, const OptSettings& settings, const std::vector<float>& rhoPhys, double penal, double threshold = 0.5);
 
+// Peak von Mises stress [MPa] per load case of the FULLY SOLID part, over the voxels a stress
+// constraint would cover (keep-solid voxels left out if settings.stressExcludeSolid). No design
+// can do much better, so a stress limit below this is unattainable. 0 for disabled cases.
+std::vector<double> solidPartPeakStress(const Problem& problem, const OptSettings& settings);
+
 struct VerifyReport {
     size_t openEdges = 0;        // of the exported mesh (0 = watertight)
     size_t triangles = 0;

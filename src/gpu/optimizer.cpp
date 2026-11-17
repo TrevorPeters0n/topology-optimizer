@@ -40,7 +40,15 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
     penal_ = set_.penalStart;
     // Projection is off (identity) until the SIMP continuation has finished.
     beta_ = (set_.betaMax > 0 && penal_ >= set_.penalEnd) ? set_.betaStart : 0.0;
-    if (set_.optimizer == OptimizerKind::MMA) mma_.reset(new MMA(int(designIdx_.size()), 1));
+    if (set_.stressConstraint) {
+        if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("The stress constraint needs the MMA optimizer.");
+        if (!(set_.stressLimit > 0)) throw std::runtime_error("The stress constraint needs a positive stress limit [MPa].");
+        for (size_t i = 0; i < problem.cases.size(); ++i)
+            if (problem.cases[i].enabled && problem.cases[i].weight != 0.0) stressCases_.push_back(int(i));
+        if (stressCases_.size() > 15) throw std::runtime_error("The stress constraint supports at most 15 load cases.");
+        stressNorm_.assign(stressCases_.size(), 0.0);
+    }
+    if (set_.optimizer == OptimizerKind::MMA) mma_.reset(new MMA(int(designIdx_.size()), 1 + int(stressCases_.size())));
 }
 
 bool Optimizer::continuationDone() const {
@@ -72,15 +80,35 @@ void Optimizer::updateMMA(const EvalResult& r) {
     deviceDownload(dc.data(), p.dc(), ne * sizeof(real));
     deviceDownload(dv.data(), p.dv(), ne * sizeof(real));
     if (objScale_ == 0) objScale_ = r.objective > 0 ? r.objective : 1.0;
+    const int m = 1 + int(stressCases_.size());
     std::vector<double> x(n), df0(n), xmin(n, 0.0), xmax(n, 1.0);
-    std::vector<std::vector<double>> dg(1, std::vector<double>(n));
+    std::vector<std::vector<double>> dg(m, std::vector<double>(n));
     for (int j = 0; j < n; ++j) {
         const uint32_t e = designIdx_[j];
         x[j] = xHost_[e];
         df0[j] = double(dc[e]) / objScale_;
         dg[0][j] = double(dv[e]) / set_.volfrac;
     }
-    const std::vector<double> g = {r.volume / set_.volfrac - 1.0};
+    std::vector<double> g(m);
+    g[0] = r.volume / set_.volfrac - 1.0;
+    for (size_t k = 0; k < stressCases_.size(); ++k) {
+        const int i = stressCases_[k];
+        const double PN = r.stressPN[i], smax = r.stressMax[i];
+        // Adaptive normalization: the p-norm over-estimates the maximum by a factor that depends
+        // on the design; c tracks max/PN from the previous iterations (damped), and is treated
+        // as a constant when differentiating.
+        const double ratio = PN > 0 ? smax / PN : 1.0;
+        // Once continuation has finished the update is damped harmonically, alpha_k = alpha * 10 / (10 + k):
+        // with a constant alpha the constraint itself keeps moving and MMA settles into a small limit
+        // cycle (measured on the L-bracket: period 5, 0.05 % in compliance) instead of converging.
+        const double alpha = set_.stressAlpha * (continuationDone() ? 10.0 / (10.0 + itersAtFinal_) : 1.0);
+        stressNorm_[k] = stressNorm_[k] == 0 ? ratio : alpha * ratio + (1 - alpha) * stressNorm_[k];
+        g[1 + k] = stressNorm_[k] * PN / set_.stressLimit - 1.0;
+        const std::vector<real>& ds = r.dStress[i];
+        const double sc = stressNorm_[k] / set_.stressLimit;
+        if (ds.size() == ne)
+            for (int j = 0; j < n; ++j) dg[1 + k][j] = sc * double(ds[designIdx_[j]]);
+    }
     mma_->update(x, df0, g, dg, xmin, xmax, set_.move);
     std::vector<real> xn = xHost_;
     for (int j = 0; j < n; ++j) xn[designIdx_[j]] = real(x[j]);
@@ -100,11 +128,13 @@ bool Optimizer::step(IterInfo& info) {
     info.beta = beta_;
     info.pcgIters = r.pcgIters;
     info.compliance = r.compliance;
+    for (size_t k = 0; k < stressCases_.size(); ++k) info.stressMax = std::max(info.stressMax, r.stressMax[stressCases_[k]]);
 
     std::vector<real> physOld;
     if (set_.changeOnPhysical) physOld = pipe_->physicalDensity(); // of the design just analysed
 
     if (set_.optimizer == OptimizerKind::OC) updateOC(); else updateMMA(r);
+    for (size_t k = 0; k < stressCases_.size(); ++k) info.stressPN = std::max(info.stressPN, stressNorm_[k] * r.stressPN[stressCases_[k]]);
 
     const std::vector<real> xn = pipe_->design();
     double change = 0;
@@ -120,6 +150,7 @@ bool Optimizer::step(IterInfo& info) {
 
     // --- stopping criteria (only once all continuation has finished)
     const bool contDone = continuationDone();
+    if (contDone) ++itersAtFinal_;
     if (contDone && change < set_.tolChange) info.stopReason = "design change below tolerance";
     if (contDone && set_.tolObjective > 0 && info.stopReason.empty() && history_.size() >= 5) {
         // Plateau: objective varied by less than tolObjective (relative) over the last 5

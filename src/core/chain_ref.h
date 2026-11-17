@@ -14,6 +14,10 @@ struct RefEval {
     std::vector<double> compliance;   // per load case
     std::vector<double> xPhys;
     std::vector<double> dc, dv;       // d objective / dx, d volume / dx (per element)
+    // Stress constraint quantities (filled when settings.stressConstraint), per load case:
+    // p-norm of the relaxed von Mises stress, its maximum, and d(p-norm)/dx.
+    std::vector<double> stressPN, stressMax;
+    std::vector<std::vector<double>> dStress;
 };
 
 RefEval evaluateRef(const Problem& problem, const OptSettings& settings, const std::vector<double>& x,

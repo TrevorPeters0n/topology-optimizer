@@ -18,6 +18,8 @@ struct IterInfo {
     int pcgIters = 0;
     double seconds = 0;     // wall time of this iteration
     std::vector<double> compliance;
+    double stressMax = 0;   // largest relaxed von Mises over the constrained voxels and load cases [MPa] (stress constraint only)
+    double stressPN = 0;    // largest normalized p-norm c * PN [MPa]; this is what is held below the limit
     std::string stopReason; // non-empty on the last iteration
 };
 
@@ -48,6 +50,9 @@ private:
     double penal_ = 1, beta_ = 0;
     int iter_ = 0, sincePenal_ = 0, sinceBeta_ = 0;
     double objScale_ = 0;
+    std::vector<int> stressCases_;      // load cases that carry a stress constraint
+    std::vector<double> stressNorm_;    // adaptive normalization c per constraint (0 = not initialised)
+    int itersAtFinal_ = 0;              // iterations done since continuation finished
     bool finished_ = false;
     std::vector<IterInfo> history_;
 };

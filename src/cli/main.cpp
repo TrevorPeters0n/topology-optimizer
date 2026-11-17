@@ -9,6 +9,8 @@
 //   --export <file.stl>   write the smoothed isosurface and run the verification step
 //   --min-sf <x>          warn when a safety factor is below x (default 2)
 //   --smooth <n>          Taubin iterations for the export (default 10)
+//   --stress-limit <MPa>  add the stress constraint (one per load case; uses MMA)
+// bench also accepts "lbracket" (n t n voxels; leg width 0.4 n).
 //   topopt_cli voxelize <part.stl|.step> --h <mm> [--out <dir>]   import + voxelize report
 #include "core/benchmarks.h"
 #include "core/project_io.h"
@@ -69,17 +71,32 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
     std::printf("Volume fraction limit %.3f, filter radius %.4g mm, optimizer %s, device %s\n", set.volfrac, set.rmin,
                 set.optimizer == OptimizerKind::OC ? "OC" : "MMA", gpu::deviceName());
+    if (set.stressConstraint) {
+        // Is the limit attainable at all? The fully solid part is (nearly) the best case.
+        const std::vector<double> solidPeak = gpu::solidPartPeakStress(prob, set);
+        for (size_t i = 0; i < prob.cases.size(); ++i) {
+            if (!prob.cases[i].enabled || prob.cases[i].weight == 0) continue;
+            std::printf("  fully solid part, '%s': peak von Mises %.4g MPa%s\n", prob.cases[i].name.c_str(), solidPeak[i],
+                        solidPeak[i] > set.stressLimit ? "   <-- above the limit: UNATTAINABLE, expect the constraint to be violated" : "");
+        }
+    }
     const double t0 = now();
     gpu::Optimizer opt(prob, set);
     std::printf("Multigrid levels: %d\n", opt.pipeline().solver().numLevels());
     printMemory();
-    std::printf("%5s %14s %8s %8s %6s %6s %8s %8s\n", "iter", "obj [N mm]", "volume", "change", "p", "beta", "PCG its", "time [s]");
+    if (set.stressConstraint)
+        std::printf("Stress constraint: relaxed von Mises p-norm (P = %.3g, q = %.3g) <= %.4g MPa per load case%s\n", set.stressP, set.stressQ,
+                    set.stressLimit, set.stressExcludeSolid ? ", keep-solid voxels excluded" : "");
+    std::printf("%5s %14s %8s %8s %6s %6s %8s %8s%s\n", "iter", "obj [N mm]", "volume", "change", "p", "beta", "PCG its", "time [s]",
+                set.stressConstraint ? "  peak vM [MPa]" : "");
     gpu::IterInfo info;
     bool more = true;
     while (more) {
         more = opt.step(info);
-        std::printf("%5d %14.6e %8.4f %8.4f %6.2f %6.1f %8d %8.3f\n", info.iter, info.objective, info.volume, info.change,
+        std::printf("%5d %14.6e %8.4f %8.4f %6.2f %6.1f %8d %8.3f", info.iter, info.objective, info.volume, info.change,
                     info.penal, info.beta, info.pcgIters, info.seconds);
+        if (set.stressConstraint) std::printf("  %13.5g", info.stressMax);
+        std::printf("\n");
         std::fflush(stdout);
     }
     std::printf("Stopped: %s\n", info.stopReason.c_str());
@@ -97,6 +114,16 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
                     fin.compliance[i], fin.stats[i].iters, fin.stats[i].trueRelRes);
     std::printf("Total time %.1f s for %d iterations (%.3f s / iteration)\n", total, info.iter, total / info.iter);
     printMemory();
+    if (set.stressConstraint) {
+        double peak = 0;
+        for (double v : fin.stressMax) peak = std::max(peak, v);
+        if (peak > 1.02 * set.stressLimit)
+            std::printf("STRESS LIMIT NOT MET: peak relaxed von Mises in the constrained voxels is %.4g MPa, limit %.4g MPa (%+.1f %%).\n"
+                        "  The limit may be unattainable for this load and volume fraction; raise one of them or reduce the load.\n",
+                        peak, set.stressLimit, 100 * (peak / set.stressLimit - 1));
+        else
+            std::printf("Stress limit met: peak relaxed von Mises in the constrained voxels %.4g MPa, limit %.4g MPa.\n", peak, set.stressLimit);
+    }
 
     // Post-optimization stress check, on the same physical density and SIMP exponent the optimizer ended with.
     const std::vector<gpu::real> filt = opt.pipeline().filteredDensity();
@@ -107,6 +134,10 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     if (!exportPath.empty()) {
         const double te = now();
         const TriMesh mesh = exportSurface(prob, filtF, 0.5f, smoothIters);
+        {
+            const std::filesystem::path parent = std::filesystem::path(exportPath).parent_path();
+            if (!parent.empty()) std::filesystem::create_directories(parent);
+        }
         saveSTLBinary(exportPath, mesh);
         const gpu::VerifyReport v = gpu::verifyExport(prob, set, mesh, analysis);
         std::printf("Export: %s, %zu triangles, %s, enclosed volume %.5g mm^3 (%.1f s incl. verification)\n", exportPath.c_str(), v.triangles,
@@ -187,6 +218,11 @@ int main(int argc, char** argv) {
                 if (args[i] == name) return args[i + 1];
             return def;
         };
+        // --stress-limit switches the stress constraint on (and MMA, which it needs).
+        auto applyStress = [&](OptSettings& o) {
+            const double lim = std::stod(option("--stress-limit", "0"));
+            if (lim > 0) { o.stressConstraint = true; o.stressLimit = lim; o.optimizer = OptimizerKind::MMA; }
+        };
         auto flag = [&](const char* name) {
             for (const auto& a : args) if (a == name) return true;
             return false;
@@ -207,12 +243,13 @@ int main(int argc, char** argv) {
         if (args[0] == "run" && args.size() >= 2) {
             OptSettings set;
             const Problem p = loadProject(args[1], set);
+            applyStress(set);
             return runOptimization(p, set, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")));
         }
         if (args[0] == "bench" && args.size() >= 2) {
             int nx = 60, ny = 4, nz = 20;
             if (args.size() >= 5 && args[2][0] != '-') { nx = std::stoi(args[2]); ny = std::stoi(args[3]); nz = std::stoi(args[4]); }
-            Problem p = args[1] == "mbb" ? bench::mbb(nx, ny, nz) : bench::cantilever(nx, ny, nz);
+            Problem p = args[1] == "mbb" ? bench::mbb(nx, ny, nz) : args[1] == "lbracket" ? bench::lBracket(nx, ny, int(0.4 * nx), 60.0) : bench::cantilever(nx, ny, nz);
             const double volfrac = std::stod(option("--volfrac", "0.3")), rmin = std::stod(option("--rmin", "1.5"));
             OptSettings set;
             if (flag("--top3d")) set = bench::top3dSettings(volfrac, rmin);
@@ -222,6 +259,7 @@ int main(int argc, char** argv) {
             if (optName == "mma") set.optimizer = OptimizerKind::MMA;
             else if (optName == "oc") set.optimizer = OptimizerKind::OC;
             set.maxIter = std::stoi(option("--max-iter", std::to_string(set.maxIter).c_str()));
+            applyStress(set);
             return runOptimization(p, set, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")));
         }
         if (args[0] == "run-setup" && args.size() >= 2) {
@@ -235,6 +273,7 @@ int main(int argc, char** argv) {
             const FaceVoxelMap map(mesh, vox);
             BuildReport rep;
             const Problem p = buildProblem(mesh, vox, map, s, &rep);
+            applyStress(s.settings);
             std::printf("%s: %zu triangles, %u faces; %zu part voxels of %.4g mm\n", s.geometryPath.c_str(), mesh.tris.size(), mesh.numFaces, vox.inside, vo.h);
             for (const auto& w : rep.warnings) std::printf("warning: %s\n", w.c_str());
             return runOptimization(p, s.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")));

@@ -429,7 +429,9 @@ void saveSetup(const std::string& path, const Setup& s) {
     const OptSettings& o = s.settings;
     j["settings"] = {{"volfrac", o.volfrac}, {"rmin_mm", o.rmin}, {"optimizer", o.optimizer == OptimizerKind::MMA ? "mma" : "oc"},
                      {"max_iter", o.maxIter}, {"penal_end", o.penalEnd}, {"beta_max", o.betaMax}, {"move", o.move},
-                     {"tol_change", o.tolChange}, {"tol_objective", o.tolObjective}, {"solver_rtol", o.solverRtol}};
+                     {"tol_change", o.tolChange}, {"tol_objective", o.tolObjective}, {"solver_rtol", o.solverRtol},
+                     {"stress_constraint", o.stressConstraint}, {"stress_limit_MPa", o.stressLimit}, {"stress_p", o.stressP},
+                     {"stress_q", o.stressQ}, {"stress_exclude_keep_solid", o.stressExcludeSolid}};
     std::ofstream f(path);
     if (!f) throw std::runtime_error("cannot write " + path);
     f << j.dump(2) << '\n';
@@ -476,6 +478,11 @@ Setup loadSetup(const std::string& path) {
     o.tolChange = jo.value("tol_change", o.tolChange);
     o.tolObjective = jo.value("tol_objective", o.tolObjective);
     o.solverRtol = jo.value("solver_rtol", o.solverRtol);
+    o.stressConstraint = jo.value("stress_constraint", o.stressConstraint);
+    o.stressLimit = jo.value("stress_limit_MPa", o.stressLimit);
+    o.stressP = jo.value("stress_p", o.stressP);
+    o.stressQ = jo.value("stress_q", o.stressQ);
+    o.stressExcludeSolid = jo.value("stress_exclude_keep_solid", o.stressExcludeSolid);
     return s;
 }
 

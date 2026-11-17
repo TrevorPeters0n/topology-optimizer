@@ -152,6 +152,10 @@ Problem loadProject(const std::string& path, OptSettings& s) {
     s.ocBisectTol = js.value("oc_bisect_tol", s.ocBisectTol);
     s.solverRtol = js.value("solver_rtol", s.solverRtol);
     s.solverMaxIter = js.value("solver_max_iter", s.solverMaxIter);
+    s.stressLimit = js.value("stress_limit", s.stressLimit);
+    s.stressConstraint = js.value("stress_constraint", s.stressLimit > 0);
+    s.stressP = js.value("stress_p", s.stressP);
+    s.stressQ = js.value("stress_q", s.stressQ);
     const std::string opt = js.value("optimizer", std::string(s.optimizer == OptimizerKind::MMA ? "mma" : "oc"));
     if (opt == "oc") s.optimizer = OptimizerKind::OC;
     else if (opt == "mma") s.optimizer = OptimizerKind::MMA;

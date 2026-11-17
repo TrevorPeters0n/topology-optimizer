@@ -629,3 +629,109 @@ analysis on a body-fitted mesh, or a test.
   show that a result is a global optimum; SIMP problems are non-convex.
 - Not covered: staircase boundaries of imported curved geometry, and anything
   about real printed-part behaviour (anisotropy, layer adhesion).
+
+---
+
+## 11. Stress-constrained optimization (`src/gpu/pipeline.cpp`, `optimizer.cpp`, kernels)
+
+The problem solved when the stress constraint is on:
+
+    minimize   Σ w_i f_iᵀu_i                       (weighted compliance, as before)
+    subject to V(ρ)/V₀ ≤ v*
+               c_i · σ_PN,i(ρ) ≤ σ_lim             for every enabled load case i
+
+### 11.1 Why local stress constraints need relaxing ("singularity")
+
+Requiring `σ_e ≤ σ_lim` in every voxel has a pathology: as a member is thinned
+toward nothing, its strain (and so its solid-material stress) stays finite or
+grows, so the constraint stays active right up to ρ = 0, yet at ρ = 0 the
+voxel is void and should carry no constraint at all. The true optimum sits at
+the end of such a degenerate branch, where gradient methods cannot go. The
+standard cure is to define the stress of intermediate material so that it
+vanishes continuously with density:
+
+    σ_e = ρ_e^q · σ̂_e,      σ̂_e = von Mises of D(E₀) ε_e      (q = 0.5)
+
+`σ̂_e` is the solid-material stress of section 8. With `q < p` (stiffness goes
+like ρᵖ, p = 3) gray material is penalised in stress terms too: it carries a
+high stress relative to the stiffness it provides.
+
+### 11.2 Aggregation: the p-norm
+
+Millions of local constraints are replaced by one smooth function per load
+case,
+
+    σ_PN = ( Σ_e σ_e^P )^(1/P)      (P = 8)
+
+which tends to `max_e σ_e` as `P → ∞` and always over-estimates it:
+`max ≤ σ_PN ≤ N^(1/P) max`. A large `P` tracks the maximum better but makes
+the function nearly non-smooth (one voxel dominates and the optimizer
+oscillates between hot spots); a small `P` is smooth but only loosely related
+to the peak. (Numerically the sum is formed as `max · (Σ (σ_e/max)^P)^(1/P)`
+so that large exponents cannot overflow.)
+
+### 11.3 Adaptive normalization
+
+Because `σ_PN` over-estimates by a design-dependent factor, constraining it
+directly would be far too conservative. Following Le et al. (2010), the
+constraint is `c · σ_PN ≤ σ_lim` with
+
+    c_k = α · (max_e σ_e / σ_PN)_k + (1 − α) · c_{k−1}
+
+so that `c σ_PN` equals the true maximum when the design stops changing. `c`
+is treated as a constant when differentiating. With a fixed `α` the constraint
+function itself changes every iteration; on the L-bracket this produced a
+small limit cycle (period 5, 0.05 % in compliance) that never met the stopping
+criteria. Once continuation has finished the update is therefore damped,
+`α_k = α · 10/(10 + k)`, which makes the constraint stationary and let the same
+run converge in 219 iterations.
+
+### 11.4 Sensitivity by the adjoint method
+
+`σ_PN` depends on the physical density directly (through `ρ^q`) and through
+the displacements. Write `g(ρ, u(ρ))` with `K(ρ) u = f`. Then
+
+    dg/dρ_e = ∂g/∂ρ_e + (∂g/∂u)ᵀ du/dρ_e,     and from K u = f:   du/dρ_e = −K⁻¹ (∂K/∂ρ_e) u
+
+Computing `du/dρ_e` for every voxel would need a solve per voxel. Instead
+solve one *adjoint* system per load case,
+
+    K λ = ∂g/∂u
+
+and use the symmetry of K:
+
+    dg/dρ_e = ∂g/∂ρ_e − λ_eᵀ (∂K_e/∂ρ_e) u_e = ∂g/∂ρ_e − p ρ_e^(p−1)(E₀ − E_min) h · λ_eᵀ KE0 u_e
+
+(Compliance is the special case `∂g/∂u = f`, so `λ = u` and no extra solve.)
+The pieces:
+
+    ∂σ_PN/∂σ_e = (σ_e / σ_PN)^(P−1)
+    ∂g/∂ρ_e    = (σ_e / σ_PN)^(P−1) · q σ_e / ρ_e
+    ∂σ̂/∂σ      = a = (1/σ̂) [ (2σ_xx−σ_yy−σ_zz)/2, …, 3τ_xy, 3τ_yz, 3τ_zx ]
+    ∂g/∂u_e    = (σ_e/σ_PN)^(P−1) ρ_e^q · Bᵀ D a
+
+where `B` is the centroid strain matrix of section 8.1. Since the normal part
+of `a` has zero trace, `D a = (2μ a_normal, μ a_shear)`. The adjoint load is
+assembled by a per-node gather over the 8 surrounding voxels, exactly like the
+stiffness operator, and the adjoint system is solved with the same multigrid
+PCG (warm-started from the previous iteration's `λ`). Cost: one extra solve
+per load case per iteration. The result is then chained through the projection
+and the filter transpose as in section 5.2.
+
+The finite-difference test checks this whole chain in double precision
+(agreement 3e-7 to 7e-7) and the GPU result against it (1e-7).
+
+### 11.5 What is and is not constrained
+
+- **Keep-solid voxels are excluded.** Loads and supports act there and the
+  stress is singular (section 8.3); including them would make any limit
+  unattainable. The post-check of section 8 still reports them, so its maximum
+  can exceed the limit even when the constraint is satisfied.
+- **Attainability.** A limit below the peak stress of the fully solid part
+  cannot be met by removing material. The solid part is analysed first and the
+  tool says so; MMA then returns the least-violating design it finds.
+- **Voxel-centre stresses on a staircase surface** are what is constrained, with
+  all the caveats of section 8.3. The constraint shapes the design (it removes
+  sharp re-entrant corners); it does not certify the printed part.
+- The problem is non-convex and more so than plain compliance; different
+  starting points or parameters give different local optima.
