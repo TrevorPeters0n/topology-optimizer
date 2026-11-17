@@ -119,12 +119,22 @@ void taubinSmooth(TriMesh& m, int iterations, double lambda, double mu, const st
     for (int it = 0; it < iterations; ++it) { step(lambda); step(mu); }
 }
 
-TriMesh exportSurface(const Problem& p, const std::vector<float>& filtered, float iso, int taubinIterations) {
+TriMesh exportSurface(const Problem& p, const std::vector<float>& filtered, float iso, int taubinIterations, const std::vector<float>* partRamp) {
     if (filtered.size() != p.grid.numElems()) throw std::runtime_error("exportSurface: field size does not match the grid");
+    const bool clip = partRamp && partRamp->size() == filtered.size();
     std::vector<float> f(filtered.size());
     for (size_t e = 0; e < f.size(); ++e) {
         const uint8_t c = p.cls[e];
-        f[e] = c == Design ? filtered[e] : (c == Solid ? 1.0f : 0.0f);
+        if (clip) {
+            // Material indicator ignoring the voxelized part boundary (1 where the part model has
+            // no say), then the true part surface from the ramp. A voxel just outside the voxel
+            // model but partly inside the true part belongs to whatever its inside neighbours are;
+            // the ramp alone decides there, which is right next to solid material.
+            const float m = c == Design ? filtered[e] : (c == Void ? 0.0f : 1.0f);
+            f[e] = std::min(m, (*partRamp)[e]);
+        } else {
+            f[e] = c == Design ? filtered[e] : (c == Solid ? 1.0f : 0.0f);
+        }
     }
     TriMesh m = extractIsosurface(p.grid, f, iso);
     taubinSmooth(m, taubinIterations);

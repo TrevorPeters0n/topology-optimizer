@@ -42,6 +42,12 @@ The text below is the plan as written before coding. What changed, and why:
     alternative "minimise mass subject to stress" is not implemented). The
     normalization update is damped after continuation, and keep-solid voxels
     are excluded from the constraint (THEORY.md 11.3, 11.5).
+12. **Final-part analysis (after milestone 6).** The safety factor shown is no
+    longer the raw voxel maximum but the surface peak of a partial-volume model
+    of the exported part, and the export follows the original CAD surfaces
+    (THEORY.md section 12). Not in the prompt; added because the raw voxel
+    stress at a hole was measured to be wrong by -25 % to +14 % with no
+    convergence.
 10. **Stress reporting.** Besides the maximum von Mises stress the 99.9th
     percentile is reported, because the maximum usually sits on one voxel at a
     singular point. The safety factor uses the maximum (conservative).

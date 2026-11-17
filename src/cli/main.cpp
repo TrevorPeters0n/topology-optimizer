@@ -17,6 +17,7 @@
 #include "core/setup.h"
 #include "core/voxelize.h"
 #include "core/isosurface.h"
+#include "core/mesh_query.h"
 #include "gpu/analysis.h"
 #include "gpu/optimizer.h"
 #include <nlohmann/json.hpp>
@@ -43,7 +44,7 @@ void printMemory() {
 }
 
 void printAnalysis(const Problem& prob, const gpu::Analysis& a, double minSF) {
-    std::printf("Stress check (solid-material von Mises at voxel centroids, voxels with density >= 0.5):\n");
+    std::printf("Optimized field, all-or-nothing voxel model (von Mises at voxel centres, density >= 0.5; peaks at curved or stepped surfaces are unreliable here):\n");
     std::printf("  %-20s %14s %12s %12s %10s %12s\n", "load case", "compl. [N mm]", "max vM [MPa]", "p99.9 [MPa]", "safety f.", "max |u| [mm]");
     for (const auto& c : a.cases) {
         if (!c.enabled) continue;
@@ -65,7 +66,8 @@ void printAnalysis(const Problem& prob, const gpu::Analysis& a, double minSF) {
     std::printf("\n");
 }
 
-int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10) {
+int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10,
+                    const TriMesh* partMesh = nullptr) {
     const Grid& g = prob.grid;
     std::printf("Grid %d x %d x %d voxels of %.4g mm (%zu elements, %zu dofs)\n", g.nx, g.ny, g.nz, g.h, g.numElems(), g.numDofs());
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
@@ -131,27 +133,44 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     const gpu::Analysis analysis = gpu::analyzeDensity(prob, set, rhoF, opt.penal());
     printAnalysis(prob, analysis, minSF);
 
-    if (!exportPath.empty()) {
+    // Final part: the smooth surface that would be exported (clipped by the true CAD surface when
+    // the geometry is known), analysed with partial-volume voxels, peak stress extrapolated to the
+    // surface. These are the numbers to act on (docs/THEORY.md section 12).
+    {
         const double te = now();
-        const TriMesh mesh = exportSurface(prob, filtF, 0.5f, smoothIters);
-        {
+        std::vector<float> ramp;
+        if (partMesh) ramp = insideRamp(*partMesh, g);
+        const TriMesh mesh = exportSurface(prob, filtF, 0.5f, smoothIters, ramp.empty() ? nullptr : &ramp);
+        if (!exportPath.empty()) {
             const std::filesystem::path parent = std::filesystem::path(exportPath).parent_path();
             if (!parent.empty()) std::filesystem::create_directories(parent);
+            saveSTLBinary(exportPath, mesh);
         }
-        saveSTLBinary(exportPath, mesh);
         const gpu::VerifyReport v = gpu::verifyExport(prob, set, mesh, analysis);
-        std::printf("Export: %s, %zu triangles, %s, enclosed volume %.5g mm^3 (%.1f s incl. verification)\n", exportPath.c_str(), v.triangles,
-                    v.openEdges == 0 ? "watertight" : "NOT watertight", v.meshVolume, now() - te);
-        std::printf("Verification (exported mesh re-voxelized at %.4g mm and re-analysed) vs the optimized field:\n", g.h);
-        std::printf("  mass / volume: %+.2f %%\n", v.massChangePct);
+        std::printf("Final part (%s; partial-volume voxels at %.4g mm; %.1f s):\n", partMesh ? "smooth surface clipped by the CAD geometry" : "smooth surface", g.h, now() - te);
+        std::printf("  surface: %zu triangles, %s, enclosed volume %.5g mm^3 (%+.2f %% vs the optimized field)", v.triangles, v.openEdges == 0 ? "watertight" : "NOT watertight",
+                    v.meshVolume, v.massChangePct);
+        if (prob.material.density > 0) std::printf(", mass %.4g g", v.meshVolume * prob.material.density / 1000.0);
+        std::printf("\n");
+        if (!exportPath.empty()) std::printf("  written to %s\n", exportPath.c_str());
+        std::printf("  %-20s %14s %10s %16s %10s   %-26s %s\n", "load case", "compl. [N mm]", "(vs field)", "surface vM [MPa]", "safety f.", "at x, y, z [mm]", "outside keep-solid [MPa]");
         for (size_t i = 0; i < prob.cases.size(); ++i) {
             if (!analysis.cases[i].enabled) continue;
-            std::printf("  '%s': compliance %+.2f %% (%.5e -> %.5e N mm), max von Mises %+.2f %% (%.4g -> %.4g MPa), p99.9 %+.2f %%\n",
-                        prob.cases[i].name.c_str(), v.complianceChangePct[i], v.complianceField[i], v.complianceMesh[i], v.stressChangePct[i],
-                        v.stressField[i], v.stressMesh[i], v.stressP999ChangePct[i]);
+            char sf[32];
+            if (prob.material.yield > 0 && v.surfaceStress[i] > 0) std::snprintf(sf, sizeof(sf), "%.2f", prob.material.yield / v.surfaceStress[i]);
+            else std::snprintf(sf, sizeof(sf), "n/a");
+            std::printf("  %-20s %14.5e %+9.2f%% %16.4g %10s   (%6.2f, %6.2f, %6.2f)   %.4g\n", prob.cases[i].name.c_str(), v.complianceMesh[i], v.complianceChangePct[i],
+                        v.surfaceStress[i], sf, v.surfaceStressAt[i][0], v.surfaceStressAt[i][1], v.surfaceStressAt[i][2], v.surfaceStressFree[i]);
         }
-        if (prob.material.yield > 0 && v.meshAnalysis.minSafetyFactor < minSF)
-            std::printf("  WARNING: lowest safety factor of the exported part is %.2f (limit %.2f).\n", v.meshAnalysis.minSafetyFactor, minSF);
+        std::printf("  Surface stress is read slightly low on curved features: about -11 %% / -7 %% / -3 %% for a hole 12 / 16 / 24 voxels across.\n");
+        std::printf("  A peak on a supported or loaded surface (inside a keep-solid region) is a modelling singularity, not a material stress:\n"
+                    "  compare with the last column, which leaves keep-solid voxels out.\n");
+        if (prob.material.yield > 0) {
+            if (v.surfaceMinSafetyFactor < minSF)
+                std::printf("  WARNING: lowest safety factor of the final part is %.2f, below %.2f (yield %.4g MPa).\n", v.surfaceMinSafetyFactor, minSF, prob.material.yield);
+            else
+                std::printf("  Lowest safety factor of the final part %.2f (limit %.2f).\n", v.surfaceMinSafetyFactor, minSF);
+        }
     }
 
     if (!outDir.empty()) {
@@ -276,7 +295,7 @@ int main(int argc, char** argv) {
             applyStress(s.settings);
             std::printf("%s: %zu triangles, %u faces; %zu part voxels of %.4g mm\n", s.geometryPath.c_str(), mesh.tris.size(), mesh.numFaces, vox.inside, vo.h);
             for (const auto& w : rep.warnings) std::printf("warning: %s\n", w.c_str());
-            return runOptimization(p, s.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")));
+            return runOptimization(p, s.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")), &mesh);
         }
         if (args[0] == "isosurface" && args.size() >= 2) {
             // topopt_cli isosurface <density.bin> [--iso 0.5] [--smooth n] [--out file.stl]

@@ -25,7 +25,11 @@ void taubinSmooth(TriMesh& mesh, int iterations, double lambda = 0.5, double mu 
 // The surface that is exported: isosurface of the FILTERED density on design
 // voxels (it is smooth, unlike the projected density), with keep-solid voxels
 // forced to 1 and keep-void / outside voxels to 0, followed by Taubin smoothing.
-TriMesh exportSurface(const Problem& problem, const std::vector<float>& filteredDensity, float iso = 0.5f, int taubinIterations = 10);
+// If `partRamp` (insideRamp() of the original part mesh on this grid) is given,
+// the field is clipped by it, so original CAD surfaces such as holes are
+// reproduced by the true surface instead of a smoothed voxel staircase.
+TriMesh exportSurface(const Problem& problem, const std::vector<float>& filteredDensity, float iso = 0.5f, int taubinIterations = 10,
+                      const std::vector<float>* partRamp = nullptr);
 
 // Area-weighted vertex normals (for smooth shading).
 std::vector<std::array<float, 3>> vertexNormals(const TriMesh& mesh);

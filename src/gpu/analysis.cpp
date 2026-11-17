@@ -1,4 +1,5 @@
 #include "analysis.h"
+#include "../core/mesh_query.h"
 #include "../core/voxelize.h"
 #include "pipeline.h"
 #include <algorithm>
@@ -81,6 +82,66 @@ std::vector<double> solidPartPeakStress(const Problem& problem, const OptSetting
     return peak;
 }
 
+double surfacePeakStress(const Grid& g, const TriMesh& surface, const std::vector<float>& vm, const SurfaceExtrapolation& opt, double where[3],
+                         const std::vector<uint8_t>* skip) {
+    if (vm.size() != g.numElems()) throw std::runtime_error("surfacePeakStress: field does not match the grid");
+    const MeshDistance md(surface, std::max(2.0, opt.dMax + 0.5) * g.h);
+    const int n[3] = {g.nx, g.ny, g.nz};
+    // Trilinear interpolation of vm at a point, over solid voxel centres only; wsum is the total
+    // weight of the solid voxels used (1 = all eight neighbours solid).
+    auto sample = [&](const double p[3], double& wsum) {
+        double f[3]; int i0[3];
+        for (int a = 0; a < 3; ++a) { f[a] = (p[a] - g.origin[a]) / g.h - 0.5; i0[a] = int(std::floor(f[a])); f[a] -= i0[a]; }
+        double v = 0;
+        wsum = 0;
+        for (int c = 0; c < 8; ++c) {
+            const int idx[3] = {i0[0] + (c & 1), i0[1] + ((c >> 1) & 1), i0[2] + (c >> 2)};
+            if (idx[0] < 0 || idx[1] < 0 || idx[2] < 0 || idx[0] >= n[0] || idx[1] >= n[1] || idx[2] >= n[2]) continue;
+            const float val = vm[g.elem(idx[0], idx[1], idx[2])];
+            if (!(val > 0)) continue;
+            const double w = ((c & 1) ? f[0] : 1 - f[0]) * (((c >> 1) & 1) ? f[1] : 1 - f[1]) * ((c >> 2) ? f[2] : 1 - f[2]);
+            v += w * val; wsum += w;
+        }
+        return wsum > 0 ? v / wsum : 0.0;
+    };
+    double peak = 0;
+    for (int k = 0; k < g.nz; ++k)
+        for (int j = 0; j < g.ny; ++j)
+            for (int i = 0; i < g.nx; ++i) {
+                const double v0 = vm[g.elem(i, j, k)];
+                if (!(v0 > 0)) continue;
+                if (skip && (*skip)[g.elem(i, j, k)]) continue;
+                const double c[3] = {g.origin[0] + (i + 0.5) * g.h, g.origin[1] + (j + 0.5) * g.h, g.origin[2] + (k + 0.5) * g.h};
+                if (v0 > peak) { peak = v0; if (where) { where[0] = c[0]; where[1] = c[1]; where[2] = c[2]; } }
+                double q[3], d;
+                if (!md.closest(c, opt.dMax * g.h, q, &d) || d < 1e-9 * g.h || d < opt.dMin * g.h) continue;
+                // Unit vector from the surface point to the voxel centre. It points into the material
+                // when the centre is inside; decide by which side has more solid voxels one step away.
+                const double nv[3] = {(c[0] - q[0]) / d, (c[1] - q[1]) / d, (c[2] - q[2]) / d};
+                const double pin[3] = {c[0] + nv[0] * g.h, c[1] + nv[1] * g.h, c[2] + nv[2] * g.h};
+                const double pout[3] = {c[0] - nv[0] * g.h, c[1] - nv[1] * g.h, c[2] - nv[2] * g.h};
+                double wIn, wOut;
+                const double vIn = sample(pin, wIn), vOut = sample(pout, wOut);
+                double v1, dist, sgn;
+                if (wIn >= wOut) { v1 = vIn; dist = d; sgn = 1; if (wIn < 0.5) continue; }
+                else { v1 = vOut; dist = -d; sgn = -1; if (wOut < 0.5) continue; } // centre lies just outside the surface
+                const double x0 = dist / g.h; // signed distance of the voxel centre from the surface, in voxels
+                double vs = v0 + (v0 - v1) * x0; // linear, from x0 and x0 + 1
+                if (opt.order >= 2) {
+                    const double p2[3] = {c[0] + 2 * sgn * nv[0] * g.h, c[1] + 2 * sgn * nv[1] * g.h, c[2] + 2 * sgn * nv[2] * g.h};
+                    double w2;
+                    const double v2 = sample(p2, w2);
+                    // Lagrange weights at 0 for nodes x0, x0 + 1, x0 + 2.
+                    if (w2 >= 0.5) vs = 0.5 * (x0 + 1) * (x0 + 2) * v0 - x0 * (x0 + 2) * v1 + 0.5 * x0 * (x0 + 1) * v2;
+                }
+                // Limited to twice the voxel value so that a singular point (load, sharp corner)
+                // cannot be blown up arbitrarily.
+                vs = std::clamp(vs, 0.0, 2.0 * v0);
+                if (vs > peak) { peak = vs; if (where) { where[0] = q[0]; where[1] = q[1]; where[2] = q[2]; } }
+            }
+    return peak;
+}
+
 VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, const TriMesh& mesh, const Analysis& field) {
     VerifyReport r;
     const Grid& g = problem.grid;
@@ -90,16 +151,28 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
     r.fieldVolume = field.materialVolume;
     r.massChangePct = 100.0 * (r.meshVolume - r.fieldVolume) / r.fieldVolume;
 
-    const VoxelizeResult v = voxelizeOnGrid(mesh, g);
-    std::vector<float> rho(g.numElems(), 0.0f);
-    for (size_t e = 0; e < rho.size(); ++e)
-        if (v.cls[e] != Outside && problem.cls[e] != Outside) { rho[e] = 1.0f; ++r.voxelsMesh; }
+    // Partial-volume model of the final part: stiffness proportional to the fraction of each
+    // voxel inside the mesh. Voxels of the original model stay in the system (as void where the
+    // mesh has no material) so that every support and load node keeps its meaning.
+    const std::vector<float> fill = voxelFill(mesh, g);
+    Problem p = problem;
+    for (size_t e = 0; e < fill.size(); ++e) {
+        if (fill[e] > 0 || problem.cls[e] != Outside) p.cls[e] = Design;
+        if (fill[e] >= 0.5f) ++r.voxelsMesh;
+    }
     if (r.voxelsMesh == 0) throw std::runtime_error("verifyExport: the exported mesh encloses no voxel of the part");
-    // 0/1 field: the SIMP exponent is irrelevant (1^p = 1, 0^p = 0); use the final one.
-    r.meshAnalysis = analyzeDensity(problem, settings, rho, settings.penalEnd, 0.5);
+    OptSettings s = settings;
+    s.stressConstraint = false;
+    // SIMP exponent 1: the modulus is linear in the fill fraction.
+    r.meshAnalysis = analyzeDensity(p, s, fill, 1.0, 0.5);
 
     const size_t nc = problem.cases.size();
     auto pct = [](double a, double b) { return b != 0 ? 100.0 * (a - b) / b : 0.0; };
+    r.surfaceStress.assign(nc, 0.0);
+    r.surfaceStressFree.assign(nc, 0.0);
+    r.surfaceStressAt.assign(nc, {0.0, 0.0, 0.0});
+    std::vector<uint8_t> keepSolid(problem.cls.size());
+    for (size_t e = 0; e < keepSolid.size(); ++e) keepSolid[e] = problem.cls[e] == Solid;
     for (size_t i = 0; i < nc; ++i) {
         const CaseAnalysis& f = field.cases[i];
         const CaseAnalysis& m = r.meshAnalysis.cases[i];
@@ -109,6 +182,13 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
         r.stressChangePct.push_back(pct(m.maxVonMises, f.maxVonMises));
         r.stressP999Field.push_back(f.p999VonMises); r.stressP999Mesh.push_back(m.p999VonMises);
         r.stressP999ChangePct.push_back(pct(m.p999VonMises, f.p999VonMises));
+        if (!m.enabled) continue;
+        r.surfaceStress[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, r.surfaceStressAt[i].data());
+        r.surfaceStressFree[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, nullptr, &keepSolid);
+        if (problem.material.yield > 0 && r.surfaceStress[i] > 0) {
+            const double sf = problem.material.yield / r.surfaceStress[i];
+            r.surfaceMinSafetyFactor = r.surfaceMinSafetyFactor == 0 ? sf : std::min(r.surfaceMinSafetyFactor, sf);
+        }
     }
     return r;
 }

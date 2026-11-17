@@ -735,3 +735,115 @@ The finite-difference test checks this whole chain in double precision
   sharp re-entrant corners); it does not certify the printed part.
 - The problem is non-convex and more so than plain compliance; different
   starting points or parameters give different local optima.
+
+---
+
+## 12. Stresses at curved surfaces: the final-part analysis (`src/core/mesh_query.cpp`, `src/gpu/analysis.cpp`)
+
+Sections 8 and 9.4 described a stress check on an all-or-nothing voxel model
+and warned that staircase surfaces make peak stresses unreliable. This section
+measures how unreliable, and describes what replaced it as the number to act
+on. Everything here was driven by measurements against an exact solution.
+
+### 12.1 The reference problem and what the plain voxel model does
+
+A plate with a circular hole under remote tension `S` has the exact (Kirsch)
+solution: hoop stress `σ_θθ = S(1 − 2cos 2θ)` on the hole edge, so 3S at the
+sides of the hole; on the ligament `σ_xx = S(1 + a²/2r² + 3a⁴/2r⁴)`. A plate 10
+diameters wide raises the peak to 3.03 S. The stress falls away from the edge
+very steeply: at the edge `dσ_vM/dr ≈ −8.5 S/a`, i.e. the stress drops by
+about a third within one eighth of the radius.
+
+Maximum von Mises stress of the all-or-nothing voxel model, 2D plane stress
+(`tests/diag_stress_hole.cpp`), hole 8, 16, 32, 64 voxels across:
+
+    −25 %,  −11 %,  +2 %,  +14 %
+
+It does not converge. Each step of the staircase is a small re-entrant corner,
+where the elastic stress is singular, so refining the mesh makes the
+largest voxel value grow without limit; it passes through the right answer by
+accident. In the first voxel layer individual stresses are wrong by up to 45 %
+of the peak. Averaging stresses over a few voxels restores convergence but
+from far below (−28 % at 16 voxels across), which would overstate the safety
+factor. Neither is usable for a stress concentration.
+
+### 12.2 Partial-volume voxels
+
+The defect is in the model, not in the stress formula: a boundary voxel is
+either fully stiff or absent. Giving each voxel the stiffness
+`E₀ × (fraction of the voxel inside the part)` removes the staircase from the
+mechanics: a surface cutting through a row of voxels now changes the stiffness
+smoothly along the row. (This is the SIMP interpolation with exponent 1 used as
+a geometric device.) The fractions come from classifying 8³ sample points per
+voxel with the voxelizer of section 7 (`voxelFill`). With this model the errors
+at voxel centres against the exact solution drop to 5–7 % of the peak in the
+first layer and 1–3 % beyond it, and the peak converges monotonically.
+
+Sampling matters: with 4³ samples the fractions are quantised to 1/64 and the
+peak moves by several percent either way from one resolution to the next. That
+noise made an early version of the test look better than the method is.
+
+### 12.3 Extrapolation to the surface
+
+With an accurate field the remaining error is where it is sampled: the nearest
+solid voxel centre lies up to about a voxel inside the surface, and the field
+is steep. For each solid voxel within 1.5 voxels of the surface, let `x₀` be
+its distance from the surface (in voxels, along the surface normal through the
+closest surface point) and take the values `v₀, v₁, v₂` at `x₀, x₀+1, x₀+2`
+along that normal (trilinear interpolation between voxel centres). The value
+at the surface is the quadratic through the three points evaluated at 0:
+
+    v(0) = ½(x₀+1)(x₀+2) v₀ − x₀(x₀+2) v₁ + ½ x₀(x₀+1) v₂
+
+capped at `2 v₀` so that a singular point cannot be amplified without bound.
+Why quadratic: the curvature of the field is large. For the hole
+`σ''/σ ≈ 11/a²` at the edge, so a straight line through two points one voxel
+apart reads low by roughly `11/a²` (voxel units): 17 % for a hole 16 voxels
+across. Measured (`tests/diag_surface_variants.cpp`, plane strain, exact peak
+26.93 MPa), error of the surface peak:
+
+| hole diameter in voxels | 8 | 12 | 16 | 24 | 32 |
+|---|---:|---:|---:|---:|---:|
+| partial volume, no extrapolation | −31.5 % | −23.5 % | −18.3 % | −13.4 % | −10.7 % |
+| linear extrapolation | −27.1 % | −16.8 % | −11.4 % | −6.4 % | −4.1 % |
+| quadratic extrapolation (used) | −28.2 % | −10.7 % | −6.5 % | −2.7 % | −0.4 % |
+
+Two things to take from the table. The error is always an *under*-estimate, so
+the safety factor is slightly optimistic: allow for it. And a feature needs
+about 12 voxels across its diameter (radius of curvature ≥ 6 voxels) before the
+number means much; 8 voxels across is under-resolved whatever is done.
+
+Extrapolating on the all-or-nothing model makes things worse (+14 % to +44 %),
+as it should: it amplifies the staircase noise. The two steps only work
+together.
+
+### 12.4 True CAD surfaces in the exported part
+
+The exported surface used to be the isosurface of the density field alone, so
+an original surface such as a bolt hole came out as a smoothed staircase of the
+voxel model: for a hole of radius 8 voxels, radius 8.16 ± 0.21 voxels. The
+export field is now the minimum of the density field and a ramp
+`clamp(0.5 + d/(2h), 0, 1)` of the signed distance `d` to the original part
+surface (`insideRamp`), two voxels wide, which section 9.2 showed is wide
+enough for an accurate isosurface. The same hole now comes out at
+8.002 ± 0.009 voxels. This is also what makes 12.2 and 12.3 meaningful at
+original surfaces: the final-part model is built from this exported surface.
+
+### 12.5 What is reported, and its limits
+
+After every optimization the tool builds the final surface, fills voxels by
+volume fraction, re-solves every load case with the original supports and
+loads, and reports per load case the surface peak stress, its location, the
+safety factor from it, and the same peak with keep-solid voxels left out.
+
+- **Supports and loads.** A rigidly fixed surface or a load applied to nodes is
+  a stress singularity of the *model*; the extrapolation exaggerates it. If the
+  peak drops sharply when keep-solid voxels are left out, it was sitting on a
+  support or load and says more about the idealisation than about the part.
+- **Sharp corners** in the geometry are true singularities; no method gives a
+  finite, mesh-independent peak there. Fillet them in CAD.
+- **Under-resolved features** read low (table above).
+- **The optimizer itself still uses the all-or-nothing model** at the part's
+  boundary, including in the stress constraint of section 11. The constraint
+  shapes the design; the final-part analysis judges it.
+- Everything in section 8.3 about the material model still applies.

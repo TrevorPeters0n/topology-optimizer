@@ -44,7 +44,7 @@ with `C:\vcpkg` (set `TOPOPT_VCPKG` to use another clone).
 test.bat
 ```
 
-runs all thirteen through ctest (about 12 minutes; `test.bat -R test_patch` runs
+runs all fourteen through ctest (about 14 minutes; `test.bat -R test_patch` runs
 one). `ctest` itself is only on PATH inside the Visual Studio environment,
 which `test.bat` sets up. A single test executable can also be run directly,
 e.g. `build\test_cantilever.exe`; each prints what it compared, the reference,
@@ -67,6 +67,7 @@ in CMake). On a different GPU generation pass e.g. `build.bat -DTOPOPT_CUDA_ARCH
 | `test_import_solve` | imported shape -> voxels -> GPU solve vs direct solve |
 | `test_isosurface` | isosurface: closed, oriented, volume/area, Taubin smoothing, round trip (CPU only) |
 | `test_stress` | von Mises vs uniaxial and beam theory, analysis, optimize -> export -> verify |
+| `test_surface_stress` | plate with hole vs the exact solution: partial-volume model + surface extrapolation; export reproduces a round hole |
 | `test_stress_opt` | stress-constraint gradient vs finite differences, GPU vs CPU, L-bracket benchmark |
 | `test_setup` | face grouping, picking, face selections -> supports/forces/regions on voxels, project file, optimization from selections |
 

@@ -644,3 +644,110 @@ All thirteen test programs pass.
   final "STRESS LIMIT NOT MET" all appear. Ticking the checkbox and typing the
   limit by hand were not exercised by me.
 - Stress-constrained optimization at 1–2 M voxels has not been run.
+
+---
+
+## After milestone 6 — stresses at curved surfaces, final-part analysis, true CAD surfaces in the export
+
+Not a milestone from the prompt. The stress evaluation had only been validated
+on axis-aligned beams, and the safety factor is the output that gets acted on,
+so it was tested against an exact solution with a curved boundary.
+
+### What was found
+
+Plate with a hole (exact peak 3.03 × remote stress). Peak von Mises stress of
+the all-or-nothing voxel model, holes 8 / 16 / 32 / 64 voxels across:
+**−25 %, −11 %, +2 %, +14 %, with no convergence**: every step of the staircase
+is a small stress singularity. The caveat in milestone 5 ("mesh-dependent at
+staircase surfaces") understated this.
+
+### What changed
+
+1. **Final-part analysis** after every optimization: the exported surface is
+   turned into a partial-volume voxel model (stiffness in proportion to the
+   fraction of each voxel inside the part), all load cases are re-solved, and
+   the peak is extrapolated quadratically to the surface. Its safety factor is
+   now the headline in the CLI and the app; the raw voxel table is still shown
+   and labelled as unreliable at curved or stepped surfaces. The app's colour
+   views show the final-part field.
+2. **The export follows the original CAD surfaces.** The density field is
+   clipped by a signed-distance ramp of the part. Before, a bolt hole came out
+   as a smoothed staircase.
+3. The peak's **location** and the peak **outside keep-solid regions** are
+   reported, to tell a real stress concentration from a support or load
+   singularity.
+
+### Test results (`test_surface_stress`)
+
+| Hole diameter in voxels | 8 | 12 | 16 | 24 | 32 |
+|---|---:|---:|---:|---:|---:|
+| Surface peak, error vs exact | −28.2 % | −10.7 % | −6.5 % | −2.7 % | −0.4 % |
+| Threshold | reported | 15 % | 10 % | 5 % | 3 % |
+| All-or-nothing raw maximum (same 3D plane-strain model) | −30.5 % | −21.0 % | −16.7 % | −8.1 % | −3.6 % |
+
+Also asserted: the error shrinks with every refinement and is always an
+under-estimate. Exported hole of radius 8 voxels: 8.002 ± 0.009 voxels with the
+part ramp (thresholds 0.05), against 8.16 ± 0.21 without.
+
+**How the thresholds were set.** Not a priori. The first version of the test
+used linear extrapolation and coarse fill sampling with tolerances borrowed
+from a 2D diagnostic, and failed one of them by a hair (10.1 % against 10 %).
+Chasing that instead of loosening it showed that the coarse sampling had been
+flattering the numbers by noise, and that linear extrapolation reads low on a
+field this curved; quadratic extrapolation with fine sampling is what the
+table shows. The thresholds are regression guards set from those measurements
+with margin, and the test file says so.
+
+### Effect on the sample bracket (1 mm voxels, PLA, 40 % volume, no stress constraint)
+
+| | pull +x (200 N) | side +y (100 N) |
+|---|---:|---:|
+| Raw voxel maximum (milestone 5) | 41.0 MPa | 21.7 MPa |
+| Final part, surface peak | 51.9 MPa | 28.8 MPa |
+| … with keep-solid regions left out | 49.0 MPa | 23.4 MPa |
+| Safety factor, before → now (yield 50 MPa) | 1.22 → **0.96** | 2.31 → 1.74 |
+
+The peak for the pull case is on the top face of the base plate at the edge of
+a bolt boss (41.5, 27.5, 6.0 mm), where the plate bends. A hand estimate
+(200 N on a ~29 mm lever, 6 mm plate, full 40 mm width solid) gives 24 MPa, so
+about 50 MPa at 40 % material beside a hole is plausible. The earlier safety
+factor of 1.22 was optimistic. The bolt holes here are only 6 voxels across,
+well under the ~12 needed, so the part was also run at 0.5 mm voxels (holes 12
+across; 213 iterations, 1.9 s per iteration, 300 MB of GPU buffers):
+
+| pull +x, final part | 1 mm voxels | 0.5 mm voxels |
+|---|---:|---:|
+| Surface peak, keep-solid regions left out | 49.0 MPa | 54.6 MPa |
+| Surface peak, everything | 51.9 MPa | 61.8 MPa |
+| … located at | plate face beside a bolt boss | rim of a fixed bolt hole |
+| Safety factor from the overall peak | 0.96 | 0.81 |
+
+Away from the supports the peak rose 11 %, which is the size of under-reading
+the hole test predicts for 1 mm voxels on this part (the two runs are also two
+different optimized designs, so this is indicative, not a convergence study).
+The overall peak rose 19 % and moved onto the rim of a rigidly fixed hole: that
+is the support singularity, which grows without limit under refinement. **For
+parts held by rigidly fixed surfaces, read the "keep-solid left out" figure as
+the material stress and the overall figure as an upper bound that depends on
+the mesh.** The headline safety factor uses the overall peak, so it errs on the
+safe side.
+
+Export: compliance of the final part within 0.5 % / 3.8 % of the optimized
+field, volume +0.8 % (it was −3.7 % with the staircase export), 12.1 g.
+
+All fourteen test programs pass.
+
+### Known limitations
+
+- **Always an under-estimate on curved features**, by the amounts in the
+  table; nothing corrects for it automatically.
+- **The optimizer still uses the all-or-nothing model** at the part boundary,
+  including in the stress constraint. Only the final check is improved.
+- **Fill fractions cost memory and time**: 8³ samples per voxel, reduced
+  automatically above 3e8 samples (so about 5³ at 2 M voxels, which is back in
+  the noisy range). Sampling only the boundary voxels finely would fix that.
+- The quadratic extrapolation is capped at twice the voxel value; at true
+  singularities (sharp corners, supports, loads) the number is not meaningful
+  either way.
+- Validated on one geometry (a cylindrical hole) in plane strain. Fillets,
+  3D-curved surfaces and thin walls were not tested separately.

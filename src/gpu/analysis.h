@@ -4,6 +4,7 @@
 #include "../core/mesh.h"
 #include "../core/problem.h"
 #include "solver.h"
+#include <array>
 #include <string>
 #include <vector>
 
@@ -54,12 +55,39 @@ struct VerifyReport {
     std::vector<double> complianceField, complianceMesh, complianceChangePct;
     std::vector<double> stressField, stressMesh, stressChangePct;      // max von Mises
     std::vector<double> stressP999Field, stressP999Mesh, stressP999ChangePct;
+    // Peak von Mises stress of the final part extrapolated to its surface, per load case [MPa],
+    // and the safety factor based on it (0 without a yield strength). These are the numbers to
+    // act on: THEORY.md section 12.
+    std::vector<double> surfaceStress;
+    std::vector<std::array<double, 3>> surfaceStressAt;   // where that peak is [mm]
+    double surfaceMinSafetyFactor = 0;
+    // The same peak with keep-solid voxels left out. Supports and loads act on keep-solid
+    // regions, and a rigidly held or point-loaded surface is a stress singularity that the
+    // extrapolation exaggerates; if the two numbers differ a lot, the peak is at a support or load.
+    std::vector<double> surfaceStressFree;
     Analysis meshAnalysis;
 };
 
-// Re-voxelizes the exported mesh on the problem's grid (solid inside, void
-// elsewhere), re-runs the FE analysis for every load case with the original
-// supports and loads, and compares with the analysis of the optimized field.
+// Analysis of the final part as described by the exported mesh, on the problem's grid, with
+// partial-volume voxels: every voxel gets stiffness E0 * (fraction of it inside the mesh), which
+// removes the staircase that makes surface stresses of an all-or-nothing voxel model unreliable.
+// All load cases are re-solved with the original supports and loads and compared with the
+// analysis of the optimized field; the peak stress is extrapolated to the surface.
 VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, const TriMesh& exported, const Analysis& fieldAnalysis);
+
+// Largest von Mises stress extrapolated to the surface: for every solid voxel whose centre is
+// within 1.5 voxels of `surface`, the value there and the values one and two voxels further
+// inside along the surface normal are extrapolated (quadratically) to the surface.
+// `vonMises` is per voxel, 0 where not solid.
+// Only meaningful on a partial-volume model (on an all-or-nothing voxel model the near-surface
+// stresses are too noisy to extrapolate).
+struct SurfaceExtrapolation {
+    int order = 2;        // 1: linear from two points; 2: quadratic from three points one voxel apart
+                          // (measured in tests/diag_surface_variants.cpp: quadratic roughly halves the error)
+    double dMin = 0.0;    // use voxels whose centre is between dMin and dMax voxels from the surface
+    double dMax = 1.5;
+};
+double surfacePeakStress(const Grid& grid, const TriMesh& surface, const std::vector<float>& vonMises, const SurfaceExtrapolation& opt = {},
+                         double where[3] = nullptr, const std::vector<uint8_t>* skip = nullptr);
 
 } // namespace topopt::gpu

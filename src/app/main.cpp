@@ -14,6 +14,7 @@
 // Used to check the app without a person in front of it.
 #include "core/isosurface.h"
 #include "core/mesh.h"
+#include "core/mesh_query.h"
 #include "core/project_io.h"
 #include "core/setup.h"
 #include "core/voxelize.h"
@@ -64,7 +65,7 @@ struct IterRow { int iter; double objective, volume, change, penal, beta, second
 // Per-load-case numbers shown in the results table (copied out of gpu::Analysis so the UI
 // code does not depend on the GPU headers).
 struct CaseRow { std::string name; bool enabled = false; double compliance = 0, maxVM = 0, p999 = 0, maxDisp = 0, sf = 0; bool converged = true; };
-struct VerifyRow { std::string name; double compliancePct = 0, stressPct = 0, p999Pct = 0; };
+struct VerifyRow { std::string name; double compliancePct = 0, stressPct = 0, p999Pct = 0, surface = 0, sf = 0, surfaceFree = 0; };
 
 // Runs GPU work (optimization, stress analysis, export + verification) on its own thread;
 // the UI thread only reads the fields guarded by `mu` and sets the atomic flags.
@@ -83,6 +84,8 @@ struct Runner {
     OptSettings set;
     double penal = 3.0, beta = 0.0;
     std::vector<float> rhoPhys, rhoFilt;    // final fields
+    TriMesh partMesh;                       // original geometry (empty if unknown)
+    std::vector<float> partRamp;            // insideRamp(partMesh) on the problem grid
     int analysisVersion = 0, verifyVersion = 0;
     // analysis results
     std::vector<CaseRow> cases;
@@ -93,11 +96,20 @@ struct Runner {
     size_t exportTriangles = 0, exportOpenEdges = 0;
     double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
     std::vector<VerifyRow> verifyRows;
+    std::vector<std::vector<float>> finalVonMises, finalDispMag; // fields of the final-part model, for the views
 #ifdef TOPOPT_APP_GPU
     gpu::Analysis analysis;
 #endif
 
     ~Runner() { stop = true; if (th.joinable()) th.join(); }
+
+    // The original geometry, so the final surface can follow the true CAD surface. Call before start*.
+    void setPartMesh(const TriMesh& m) {
+        if (th.joinable()) { stop = true; th.join(); }
+        std::lock_guard<std::mutex> lk(mu);
+        partMesh = m;
+        partRamp.clear();
+    }
 
     template <class Fn> void launch(Fn&& body) {
         if (th.joinable()) { stop = true; th.join(); }
@@ -136,7 +148,13 @@ struct Runner {
             stopReason = "loaded from the result file";
             phase = "Analysing stresses";
         }
-        launch([this] { analyze(); std::lock_guard<std::mutex> lk(mu); finished = true; });
+        launch([this] {
+            analyze();
+            { std::lock_guard<std::mutex> lk(mu); phase = "Analysing the final part"; }
+            exportAndVerify("", 10);
+            std::lock_guard<std::mutex> lk(mu);
+            finished = true;
+        });
     }
 
     void startExport(std::string path, int smooth) {
@@ -197,6 +215,8 @@ struct Runner {
             phase = "Analysing stresses";
         }
         analyze();
+        { std::lock_guard<std::mutex> lk(mu); phase = "Analysing the final part"; }
+        exportAndVerify("", 10);
         std::lock_guard<std::mutex> lk(mu);
         finished = true;
     }
@@ -214,19 +234,28 @@ struct Runner {
         ++analysisVersion;
     }
 
+    // Builds the final surface (clipped by the CAD geometry when known), writes it if a path is
+    // given, and analyses the final part with partial-volume voxels.
     void exportAndVerify(const std::string& path, int smooth) {
-        Problem p; OptSettings o; std::vector<float> filt; gpu::Analysis a;
-        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; filt = rhoFilt; a = analysis; }
-        const TriMesh mesh = exportSurface(p, filt, 0.5f, smooth);
-        saveSTLBinary(path, mesh);
+        Problem p; OptSettings o; std::vector<float> filt, ramp; gpu::Analysis a; TriMesh pm;
+        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; filt = rhoFilt; a = analysis; ramp = partRamp; pm = partMesh; }
+        if (ramp.size() != p.grid.numElems()) ramp.clear();
+        if (ramp.empty() && !pm.tris.empty()) ramp = insideRamp(pm, p.grid);
+        const TriMesh mesh = exportSurface(p, filt, 0.5f, smooth, ramp.empty() ? nullptr : &ramp);
+        if (!path.empty()) saveSTLBinary(path, mesh);
         const gpu::VerifyReport v = gpu::verifyExport(p, o, mesh, a);
         std::lock_guard<std::mutex> lk(mu);
-        exportedPath = path;
+        partRamp = ramp;
+        if (!path.empty()) exportedPath = path;
         exportTriangles = v.triangles; exportOpenEdges = v.openEdges; exportVolume = v.meshVolume; exportMassPct = v.massChangePct;
-        exportMinSF = v.meshAnalysis.minSafetyFactor;
+        exportMinSF = v.surfaceMinSafetyFactor;
         verifyRows.clear();
         for (size_t i = 0; i < p.cases.size(); ++i)
-            if (a.cases[i].enabled) verifyRows.push_back(VerifyRow{p.cases[i].name, v.complianceChangePct[i], v.stressChangePct[i], v.stressP999ChangePct[i]});
+            if (a.cases[i].enabled)
+                verifyRows.push_back(VerifyRow{p.cases[i].name, v.complianceChangePct[i], v.stressChangePct[i], v.stressP999ChangePct[i], v.surfaceStress[i],
+                                               p.material.yield > 0 && v.surfaceStress[i] > 0 ? p.material.yield / v.surfaceStress[i] : 0.0, v.surfaceStressFree[i]});
+        finalVonMises = v.meshAnalysis.vonMises;
+        finalDispMag = v.meshAnalysis.dispMag;
         ++verifyVersion;
     }
 #else
@@ -284,7 +313,7 @@ struct App {
     char projectPath[1024] = "";
     std::string phase, runNote;
     // results
-    std::vector<float> rhoPhys, rhoFilt;
+    std::vector<float> rhoPhys, rhoFilt, partRamp;
     double resultPenal = 3.0, resultBeta = 0.0;
     bool haveAnalysis = false, haveVerify = false;
     int analysisVersion = 0, verifyVersion = 0;
@@ -544,7 +573,7 @@ void buildResultBuffer(App& app) {
         Problem tmp;
         tmp.grid = g;
         tmp.cls = app.resultCls;
-        app.resultMesh = exportSurface(tmp, app.rhoFilt, app.isoLevel, app.smoothIters);
+        app.resultMesh = exportSurface(tmp, app.rhoFilt, app.isoLevel, app.smoothIters, app.partRamp.size() == g.numElems() ? &app.partRamp : nullptr);
     } else if (app.rho.size() == g.numElems()) {
         app.resultMesh = extractIsosurface(g, app.rho, app.isoLevel);
     } else {
@@ -694,6 +723,8 @@ void startRun(App& app) {
     app.haveVerify = false;
     app.runFinished = false;
     app.runMessage.clear();
+    app.partRamp.clear();
+    app.runner->setPartMesh(app.mesh);
     app.runner->startOptimize(std::move(p), app.opt, app.previewEvery);
 }
 
@@ -717,6 +748,8 @@ void loadSavedResult(App& app, const std::string& projectFile) {
         app.haveAnalysis = false;
         app.haveVerify = false;
         app.runFinished = false;
+        app.partRamp.clear();
+        app.runner->setPartMesh(app.mesh);
         app.runner->startAnalyze(std::move(p), app.opt, std::move(r.physical), std::move(r.filtered), r.penal, r.beta);
         app.status = "Loaded project and saved result " + file;
     } catch (const std::exception& e) {
@@ -754,6 +787,10 @@ void pollRunner(App& app) {
             app.exportVolume = r.exportVolume; app.exportMassPct = r.exportMassPct; app.exportMinSF = r.exportMinSF;
             app.verifyRows = r.verifyRows;
             app.haveVerify = true;
+            if (app.partRamp.size() != r.partRamp.size()) app.partRamp = r.partRamp; // surface now follows the CAD geometry
+            // The views show the final-part model from here on.
+            app.vonMises = r.finalVonMises; app.dispMag = r.finalDispMag;
+            dirty = dirty || app.haveAnalysis;
         }
     }
     if (newAnalysis) {
@@ -1131,16 +1168,44 @@ void drawRunWindow(App& app, float width, float height) {
         for (const CaseRow& c : app.caseRows) unconverged = unconverged || (c.enabled && !c.converged);
         if (unconverged) ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "A solve did not converge: numbers above are unreliable.");
         if (app.material.yield > 0) {
-            if (app.minSF < app.minSFLimit)
-                ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "WARNING: safety factor %.2f is below %.2f.\nThe part is predicted to yield or has too little\nmargin (yield %.3g MPa).", app.minSF, app.minSFLimit, app.material.yield);
+            // Headline from the final-part analysis when it is in; the table above is the raw voxel model.
+            const bool fin = app.haveVerify && app.exportMinSF > 0;
+            const double sfShown = fin ? app.exportMinSF : app.minSF;
+            if (sfShown < app.minSFLimit)
+                ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "WARNING: safety factor %.2f is below %.2f\n(%s). The part is predicted to yield\nor has too little margin (yield %.3g MPa).", sfShown, app.minSFLimit, fin ? "final part" : "voxel model", app.material.yield);
             else
-                ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "Lowest safety factor %.2f (limit %.2f).", app.minSF, app.minSFLimit);
+                ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "Lowest safety factor %.2f (limit %.2f)%s.", sfShown, app.minSFLimit, fin ? ", final part" : ", voxel model");
         } else {
             ImGui::TextDisabled("Set a yield strength to get safety factors.");
         }
         if (app.massGrams > 0) ImGui::Text("Material: %.4g mm^3, %.3g g", app.materialVolume, app.massGrams);
         else ImGui::Text("Material: %.4g mm^3", app.materialVolume);
-        ImGui::TextDisabled("Solid-material von Mises stress at voxel centres.\nThe maximum often sits on a single voxel at a load\npoint or staircase corner; p99.9 is the 99.9th\npercentile.");
+        ImGui::TextDisabled("Table above: all-or-nothing voxel model, stress at\nvoxel centres. Peaks at curved or stepped surfaces\nare unreliable there (p99.9 = 99.9th percentile).");
+        if (app.haveVerify) {
+            ImGui::SeparatorText("Final part (smooth surface)");
+            if (ImGui::BeginTable("final", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("load case");
+                ImGui::TableSetupColumn("surface vM\n[MPa]");
+                ImGui::TableSetupColumn("safety\nfactor");
+                ImGui::TableSetupColumn("outside\nkeep-solid");
+                ImGui::TableHeadersRow();
+                for (const VerifyRow& v : app.verifyRows) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextUnformatted(v.name.c_str());
+                    ImGui::TableNextColumn(); ImGui::Text("%.3g", v.surface);
+                    ImGui::TableNextColumn();
+                    if (v.sf > 0) ImGui::TextColored(v.sf < app.minSFLimit ? ImVec4(1, 0.35f, 0.35f, 1) : ImVec4(0.5f, 0.9f, 0.5f, 1), "%.2f", v.sf);
+                    else ImGui::TextDisabled("n/a");
+                    ImGui::TableNextColumn(); ImGui::Text("%.3g", v.surfaceFree);
+                }
+                ImGui::EndTable();
+            }
+            ImGui::TextColored(app.exportOpenEdges == 0 ? ImVec4(0.75f, 0.75f, 0.75f, 1) : ImVec4(1, 0.35f, 0.35f, 1), "%zu triangles, %s, %.4g mm^3", app.exportTriangles,
+                               app.exportOpenEdges == 0 ? "watertight" : "NOT watertight", app.exportVolume);
+            ImGui::TextDisabled("Boundary voxels weighted by how much of them is\ninside the part; peak extrapolated to the surface.\nReads about 11 / 7 / 3 %% low on a hole 12 / 16 / 24\nvoxels across. Last column: peak with keep-solid\nregions left out; if it is much lower, the peak is\nat a support or load (a modelling singularity).\nThe colour views show this model.");
+        } else {
+            ImGui::TextDisabled("Analysing the final part...");
+        }
 
         bool recolour = false;
         ImGui::SetNextItemWidth(150);
@@ -1180,19 +1245,9 @@ void drawRunWindow(App& app, float width, float height) {
         ImGui::SetNextItemWidth(90);
         if (ImGui::InputInt("smoothing passes", &app.smoothIters)) { app.smoothIters = std::clamp(app.smoothIters, 0, 200); buildResultBuffer(app); }
         ImGui::BeginDisabled(running);
-        if (ImGui::Button("Export STL and verify") && app.exportPath[0]) { app.haveVerify = false; app.runner->startExport(app.exportPath, app.smoothIters); }
+        if (ImGui::Button("Export STL") && app.exportPath[0]) { app.haveVerify = false; app.runner->startExport(app.exportPath, app.smoothIters); }
         ImGui::EndDisabled();
-        if (app.haveVerify) {
-            ImGui::TextWrapped("Wrote %s", app.exportedPath.c_str());
-            ImGui::TextColored(app.exportOpenEdges == 0 ? ImVec4(0.5f, 0.9f, 0.5f, 1) : ImVec4(1, 0.35f, 0.35f, 1), "%zu triangles, %s", app.exportTriangles,
-                               app.exportOpenEdges == 0 ? "watertight" : "NOT watertight");
-            ImGui::Text("Volume %.4g mm^3 (%+.2f %% vs the field)", app.exportVolume, app.exportMassPct);
-            ImGui::TextDisabled("Re-voxelized and re-analysed, change vs the\noptimized field:");
-            for (const VerifyRow& v : app.verifyRows)
-                ImGui::Text("%s: compliance %+.2f %%,\n  max stress %+.2f %%, p99.9 %+.2f %%", v.name.c_str(), v.compliancePct, v.stressPct, v.p999Pct);
-            if (app.material.yield > 0)
-                ImGui::TextColored(app.exportMinSF < app.minSFLimit ? ImVec4(1, 0.35f, 0.35f, 1) : ImVec4(0.5f, 0.9f, 0.5f, 1), "Exported part: lowest safety factor %.2f", app.exportMinSF);
-        }
+        if (!app.exportedPath.empty()) ImGui::TextWrapped("Wrote %s", app.exportedPath.c_str());
     }
 
     if (ImGui::CollapsingHeader("View", ImGuiTreeNodeFlags_DefaultOpen)) {
