@@ -26,6 +26,18 @@ Problem loadProject(const std::string& jsonPath, OptSettings& settings);
 void saveDensity(const std::string& path, const Grid& g, const std::vector<float>& rho);
 std::vector<float> loadDensity(const std::string& path, Grid& g);
 
+// Result file saved next to a project: magic "TOPR", int32 version(1), int32 nx,ny,nz,
+// float64 h, float64 origin[3], float64 penal, float64 beta, then the physical density and
+// the filtered density (each nx*ny*nz float32). Enough to re-analyse and re-export a design
+// without re-running the optimization.
+struct ResultFields {
+    Grid grid;
+    double penal = 3.0, beta = 0.0;
+    std::vector<float> physical, filtered;
+};
+void saveResult(const std::string& path, const ResultFields& r);
+ResultFields loadResult(const std::string& path);
+
 const std::vector<Material>& materialLibrary();
 
 } // namespace topopt

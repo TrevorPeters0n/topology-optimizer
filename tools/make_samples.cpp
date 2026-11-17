@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
 
         // A ready-made project on the STL: bolted through the two base holes, pulled at the upright hole.
         topopt::Setup s;
-        s.geometryPath = "l_bracket.stl";
+        s.geometryPath = dir + "/l_bracket.stl";
         s.voxelSize = 1.0;
         s.material = topopt::materialLibrary()[0];
         s.cases.push_back(topopt::LoadCaseDef{"pull +x", 1.0, true});

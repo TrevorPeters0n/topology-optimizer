@@ -55,8 +55,17 @@ struct Crossing {
 } // namespace
 
 VoxelizeResult voxelize(const TriMesh& mesh, const VoxelizeOptions& opt) {
+    int pad = 0;
+    const Grid grid = voxelGridFor(mesh, opt, &pad);
+    VoxelizeResult res = voxelizeOnGrid(mesh, grid);
+    res.padPower = pad;
+    if (res.inside == 0) throw std::runtime_error("voxelize: no voxel centre lies inside the part; decrease the voxel size");
+    return res;
+}
+
+VoxelizeResult voxelizeOnGrid(const TriMesh& mesh, const Grid& grid) {
     VoxelizeResult res;
-    res.grid = voxelGridFor(mesh, opt, &res.padPower);
+    res.grid = grid;
     const Grid& g = res.grid;
     const int n[3] = {g.nx, g.ny, g.nz};
     const size_t ne = g.numElems();
@@ -127,7 +136,6 @@ VoxelizeResult voxelize(const TriMesh& mesh, const VoxelizeOptions& opt) {
     }
     res.meshVolume = mesh.signedVolume();
     res.voxelVolume = double(res.inside) * g.h * g.h * g.h;
-    if (res.inside == 0) throw std::runtime_error("voxelize: no voxel centre lies inside the part; decrease the voxel size");
     return res;
 }
 

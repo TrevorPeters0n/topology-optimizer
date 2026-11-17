@@ -471,7 +471,152 @@ stresses on curved or inclined faces are mesh-dependent; volume converges with
 
 ---
 
-## 8. What the validation does and does not establish
+## 8. Stress check (`kElementStress` in `src/gpu/kernels.cu`, `src/gpu/analysis.cpp`)
+
+### 8.1 Stress at the voxel centre
+
+Strain is `ε = B u_e` (section 1.2). At the centroid `ξ = (½,½,½)` every shape
+function derivative is `∂N_m/∂x_a = ±1/(4h)`, positive for the four nodes on
+the far side in direction `a`, negative for the four on the near side. So, for
+example,
+
+    ε_xx = (1/4h) Σ_m s_x(m) u_x(m),      γ_xy = (1/4h) Σ_m [ s_y(m) u_x(m) + s_x(m) u_y(m) ]
+
+with `s = ±1`: the strain is the difference between the average displacement of
+opposite faces divided by `h`. The centroid is where the trilinear element's
+strain is most accurate (it is the 1-point Gauss point; strains at the corners
+are polluted by the parasitic shear discussed in section 1.4).
+
+Stress follows from Hooke's law with the Lamé constants,
+
+    σ = λ tr(ε) I + 2 μ ε,     τ_xy = μ γ_xy, ...
+
+and the von Mises equivalent stress is
+
+    σ_vM = sqrt( ½[(σ_xx−σ_yy)² + (σ_yy−σ_zz)² + (σ_zz−σ_xx)²] + 3(τ_xy² + τ_yz² + τ_zx²) )
+
+which equals the uniaxial stress in a tension test and is compared with the
+yield strength: safety factor `= σ_yield / max σ_vM`.
+
+### 8.2 Which modulus
+
+`λ, μ` are those of the *solid* material (`E₀`), not the SIMP-interpolated
+ones: a voxel with density 0.6 is, physically, either material or not. For a
+near-0/1 design this distinction hardly matters; the stress is evaluated only
+for voxels with density ≥ 0.5 and those are treated as fully solid. The
+displacements still come from the SIMP model the optimizer used, so for a gray
+design the stresses are those of solid material undergoing the gray model's
+strains, which over-estimates. The verification step (section 9.4) re-analyses
+a strictly 0/1 model and is the cleaner number.
+
+### 8.3 How far to trust it
+
+Measured against beam theory (`tests/test_stress.cpp`): 0.19 % error in both
+the bending-dominated outer rows and the shear-dominated rows at the neutral
+axis, at 16 voxels through the thickness.
+
+Limits that no refinement of this code removes:
+
+- **Singular points.** At a re-entrant corner, a point load, or the edge of a
+  clamped face the exact elastic stress is infinite; the computed peak grows
+  without bound as voxels shrink. The reported *maximum* is therefore often a
+  single voxel at such a point. The 99.9th percentile is printed next to it as
+  a less mesh-dependent indicator; it is not a substitute for judgement.
+- **Staircase surfaces.** On inclined or curved boundaries the voxel model has
+  steps; surface stresses there oscillate and converge slowly.
+- **Voxel-centre values under-read surface peaks**: the highest bending stress
+  is at the surface, half a voxel beyond the outermost centre.
+- **Material model.** Isotropic, linear elastic, no layer-adhesion weakness, no
+  creep, no fatigue. For FDM parts the strength across layers is typically well
+  below the in-plane strength; use the weaker value as the yield strength.
+
+---
+
+## 9. Export (`src/core/isosurface.cpp`) and verification
+
+### 9.1 Isosurface by marching tetrahedra
+
+The exported surface is the set where the density field equals 0.5. Samples
+are the voxel-centre values; each cube between 8 neighbouring samples is split
+into the 6 tetrahedra that share its main diagonal (one per ordering of the
+axes: start at corner 0, step along the three axes in that order, end at
+corner 7). Inside a tetrahedron the field is taken as linear, so its level set
+is a plane: one triangle if 1 or 3 corners are inside, a quadrilateral if 2
+are. Surface vertices lie on tetrahedron edges at the linearly interpolated
+crossing, and each edge crossing is created once and shared.
+
+Why not classic marching cubes: its 256-case table has ambiguous
+configurations (two diagonally opposite corners inside) that can leave holes
+unless resolved consistently, and a hand-typed table is an easy place for a
+silent error. With tetrahedra there are no ambiguous cases, and because every
+cube uses the same subdivision the diagonals on shared faces coincide, so the
+surface is a closed manifold by construction. The cost is roughly twice the
+triangle count. One layer of zeros around the grid closes the surface at the
+grid boundary. Orientation is fixed per triangle so the normal points from
+the inside corners to the outside corners.
+
+### 9.2 Which field
+
+The *filtered* density `x̃` on design voxels, 1 on keep-solid voxels, 0 on
+keep-void and outside voxels. `x̃` varies smoothly over about `2 r_min`, so the
+linear interpolation places the surface accurately; the projected density `x̄`
+is almost a step and would give a staircase. Since the projection threshold is
+`η = 0.5`, `x̃ = 0.5` and `x̄ = 0.5` are the same surface. Measured on a sphere
+(`tests/diag_isosurface.cpp`), surface-area error against the exact sphere:
+
+| density ramp across the surface | area error | radius scatter |
+|---|---:|---:|
+| binary (0/1) | +27.8 % | 0.141 mm |
+| 1 voxel  | +4.7 %  | 0.045 mm |
+| 2 voxels | +0.11 % | 0.006 mm |
+| 3 voxels | −0.06 % | 0.002 mm |
+
+(h = 0.5 mm, R = 10 mm.) This is one more reason to keep `r_min` at 1.5 voxels
+or more. Where the field *is* a step, at the part's own boundary and at the
+edge of keep-solid regions, the surface is a chamfered staircase.
+
+### 9.3 Taubin smoothing
+
+Laplacian smoothing moves each vertex toward the average of its neighbours,
+`p ← p + λ (mean(neighbours) − p)`. Repeated, it removes noise but also
+shrinks the body (a sphere contracts). In terms of surface frequencies `k`
+(eigenvalues of the umbrella operator, `0 ≤ k ≤ 2`) one step multiplies a
+component by `(1 − λk)`. Taubin's method alternates a shrinking step `λ > 0`
+with an inflating step `μ < −λ`; a pair multiplies by
+
+    f(k) = (1 − λk)(1 − μk)
+
+which is ≈ 1 for small `k` (large-scale shape is kept), equals 1 exactly at
+`k_PB = 1/λ + 1/μ`, and is < 1 above it (fine noise is removed). With the
+defaults `λ = 0.5`, `μ = −0.53`, `k_PB ≈ 0.11`.
+
+It is "volume preserving" only approximately, and it cannot repair a staircase
+whose steps are wide compared with the mesh (those are low-frequency shape,
+which it preserves by design). Measured: on a binary sphere 20 passes reduce
+the radius scatter from 0.141 to 0.089 mm and 100 passes only to 0.070 mm while
+the volume drifts by +0.45 %; on a box 20 passes change the volume by +0.13 %,
+where plain Laplacian smoothing with the same `λ` loses 3.2 %. Hence a small
+default (10 passes): enough to soften the chamfered staircases, too few to
+drift.
+
+### 9.4 Verification
+
+The exported mesh is voxelized again on the same grid (section 7), giving a
+strictly 0/1 model: solid inside the mesh, `E_min` elsewhere in the part. All
+load cases are solved again with the original supports and loads and compared
+with the analysis of the optimized field: compliance, maximum and 99.9th
+percentile von Mises stress per load case, and mass (enclosed mesh volume
+against `Σ ρ h³`).
+
+What it shows: thresholding and smoothing did not disconnect a member or
+change the stiffness. What it does not show: it uses the same voxel size, so
+it is not a mesh-convergence check, and a surface feature thinner than a voxel
+is invisible to it. A real check of the printed part needs an independent FE
+analysis on a body-fitted mesh, or a test.
+
+---
+
+## 10. What the validation does and does not establish
 
 - Element and assembly: patch test and comparison with an independent direct
   solve establish that `K u = f` is solved correctly for the *voxel model*.

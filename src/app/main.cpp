@@ -1,20 +1,25 @@
-// Desktop app (milestones 3-4): import STL/STEP, click faces, assign supports,
+// Desktop app (milestones 3-5): import STL/STEP, click faces, assign supports,
 // forces and keep-solid / keep-void regions per load case, choose the voxel
-// size with voxel-count and VRAM estimates, run the optimizer with live preview.
+// size with voxel-count and VRAM estimates, run the optimizer with live preview,
+// inspect stresses / displacements / safety factors, export a verified STL.
 //
 //   topopt_app [--open <geometry>] [--project <file.topopt.json>] [--voxel <h mm>]
 //              [--view iso|x|y|z] [--select-near x y z] [--click px py] [--ctrl-click px py] [--run]
+//              [--result-view density|stress|disp|sf] [--export <out.stl>]
+//              [--save-project <file.topopt.json>] [--size <w> <h>]
 //              [--screenshot <out.ppm>] [--shot-iter <n>]
 // --screenshot renders, writes the image and exits; with --run it waits until
 // <n> iterations are done (or the run has finished). --click / --ctrl-click
 // feed framebuffer pixel positions through the same picking code as the mouse.
 // Used to check the app without a person in front of it.
+#include "core/isosurface.h"
 #include "core/mesh.h"
 #include "core/project_io.h"
 #include "core/setup.h"
 #include "core/voxelize.h"
 #include "gfx.h"
 #ifdef TOPOPT_APP_GPU
+#include "gpu/analysis.h"
 #include "gpu/optimizer.h"
 #endif
 
@@ -31,9 +36,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -54,43 +61,99 @@ double nowSeconds() { return std::chrono::duration<double>(std::chrono::steady_c
 
 struct IterRow { int iter; double objective, volume, change, penal, beta, seconds; int pcg; };
 
-// Runs the optimizer on its own thread; the UI thread only reads the fields
-// guarded by `mu` and sets the atomic flags.
+// Per-load-case numbers shown in the results table (copied out of gpu::Analysis so the UI
+// code does not depend on the GPU headers).
+struct CaseRow { std::string name; bool enabled = false; double compliance = 0, maxVM = 0, p999 = 0, maxDisp = 0, sf = 0; bool converged = true; };
+struct VerifyRow { std::string name; double compliancePct = 0, stressPct = 0, p999Pct = 0; };
+
+// Runs GPU work (optimization, stress analysis, export + verification) on its own thread;
+// the UI thread only reads the fields guarded by `mu` and sets the atomic flags.
 struct Runner {
     std::thread th;
     std::mutex mu;
     std::atomic<bool> active{false}, pause{false}, stop{false};
     // guarded by mu
     std::vector<IterRow> hist;
-    std::vector<float> rho;
+    std::vector<float> rho;                 // density for the live preview
     bool rhoDirty = false, finished = false;
-    std::string error, stopReason;
+    std::string error, stopReason, phase;
     double gpuMB = 0;
-    int levels = 0;
     int previewEvery = 5;
+    Problem prob;
+    OptSettings set;
+    double penal = 3.0, beta = 0.0;
+    std::vector<float> rhoPhys, rhoFilt;    // final fields
+    int analysisVersion = 0, verifyVersion = 0;
+    // analysis results
+    std::vector<CaseRow> cases;
+    std::vector<std::vector<float>> vonMises, dispMag;
+    double materialVolume = 0, massGrams = 0, minSF = 0;
+    // export / verification results
+    std::string exportedPath;
+    size_t exportTriangles = 0, exportOpenEdges = 0;
+    double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
+    std::vector<VerifyRow> verifyRows;
+#ifdef TOPOPT_APP_GPU
+    gpu::Analysis analysis;
+#endif
 
     ~Runner() { stop = true; if (th.joinable()) th.join(); }
 
-    void start(Problem p, OptSettings o, int every) {
+    template <class Fn> void launch(Fn&& body) {
         if (th.joinable()) { stop = true; th.join(); }
+        stop = false; pause = false; active = true;
+        th = std::thread([this, body = std::forward<Fn>(body)]() mutable {
+            try {
+                body();
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(mu);
+                error = e.what();
+                finished = true;
+            }
+            { std::lock_guard<std::mutex> lk(mu); phase.clear(); }
+            active = false;
+        });
+    }
+
+    void startOptimize(Problem p, OptSettings o, int every) {
         {
             std::lock_guard<std::mutex> lk(mu);
             hist.clear(); rho.clear(); rhoDirty = false; finished = false; error.clear(); stopReason.clear();
             previewEvery = std::max(1, every);
+            prob = std::move(p); set = o;
+            phase = "Optimizing";
         }
-        stop = false; pause = false; active = true;
-        th = std::thread([this, p = std::move(p), o]() mutable { work(p, o); });
+        launch([this] { optimize(); });
     }
 
-    void work(const Problem& p, const OptSettings& o) {
+    // Stress analysis of fields loaded from a result file.
+    void startAnalyze(Problem p, OptSettings o, std::vector<float> phys, std::vector<float> filt, double pen, double bet) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            hist.clear(); finished = false; error.clear();
+            prob = std::move(p); set = o; penal = pen; beta = bet;
+            rhoPhys = phys; rhoFilt = std::move(filt); rho = std::move(phys); rhoDirty = true;
+            stopReason = "loaded from the result file";
+            phase = "Analysing stresses";
+        }
+        launch([this] { analyze(); std::lock_guard<std::mutex> lk(mu); finished = true; });
+    }
+
+    void startExport(std::string path, int smooth) {
+        { std::lock_guard<std::mutex> lk(mu); error.clear(); phase = "Exporting and verifying"; }
+        launch([this, path, smooth] { exportAndVerify(path, smooth); });
+    }
+
 #ifdef TOPOPT_APP_GPU
-        try {
-            gpu::Optimizer opt(p, o);
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                gpuMB = gpu::deviceBytesAllocated() / 1048576.0;
-                levels = opt.pipeline().solver().numLevels();
-            }
+    void optimize() {
+        Problem p; OptSettings o;
+        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; }
+        std::vector<float> phys, filt;
+        double pen = 3, bet = 0;
+        std::string reason;
+        {
+            gpu::Optimizer opt(p, o); // scoped: its GPU buffers are released before the analysis allocates
+            { std::lock_guard<std::mutex> lk(mu); gpuMB = gpu::deviceBytesAllocated() / 1048576.0; }
             gpu::IterInfo info;
             bool more = true;
             while (more && !stop) {
@@ -104,25 +167,58 @@ struct Runner {
                 hist.push_back(IterRow{info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters});
                 if (preview) { rho.assign(d.begin(), d.end()); rhoDirty = true; }
             }
-            const std::vector<gpu::real> d = opt.pipeline().physicalDensity();
-            std::lock_guard<std::mutex> lk(mu);
-            rho.assign(d.begin(), d.end());
-            rhoDirty = true;
-            finished = true;
-            stopReason = more ? "stopped by user" : info.stopReason;
-        } catch (const std::exception& e) {
-            std::lock_guard<std::mutex> lk(mu);
-            error = e.what();
-            finished = true;
+            opt.evaluateCurrent(); // refresh filtered / physical density of the final design
+            const std::vector<gpu::real> d = opt.pipeline().physicalDensity(), f = opt.pipeline().filteredDensity();
+            phys.assign(d.begin(), d.end());
+            filt.assign(f.begin(), f.end());
+            pen = opt.penal(); bet = opt.beta();
+            reason = more ? "stopped by user" : info.stopReason;
         }
-#else
-        (void)p; (void)o;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            rho = phys; rhoDirty = true;
+            rhoPhys = phys; rhoFilt = filt; penal = pen; beta = bet;
+            stopReason = reason;
+            phase = "Analysing stresses";
+        }
+        analyze();
         std::lock_guard<std::mutex> lk(mu);
-        error = "This build has no GPU solver (CUDA was not found when it was built).";
         finished = true;
-#endif
-        active = false;
     }
+
+    void analyze() {
+        Problem p; OptSettings o; std::vector<float> phys; double pen;
+        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; phys = rhoPhys; pen = penal; }
+        gpu::Analysis a = gpu::analyzeDensity(p, o, phys, pen);
+        std::lock_guard<std::mutex> lk(mu);
+        cases.clear();
+        for (const auto& c : a.cases) cases.push_back(CaseRow{c.name, c.enabled, c.compliance, c.maxVonMises, c.p999VonMises, c.maxDisp, c.safetyFactor, c.converged});
+        vonMises = a.vonMises; dispMag = a.dispMag;
+        materialVolume = a.materialVolume; massGrams = a.massGrams; minSF = a.minSafetyFactor;
+        analysis = std::move(a);
+        ++analysisVersion;
+    }
+
+    void exportAndVerify(const std::string& path, int smooth) {
+        Problem p; OptSettings o; std::vector<float> filt; gpu::Analysis a;
+        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; filt = rhoFilt; a = analysis; }
+        const TriMesh mesh = exportSurface(p, filt, 0.5f, smooth);
+        saveSTLBinary(path, mesh);
+        const gpu::VerifyReport v = gpu::verifyExport(p, o, mesh, a);
+        std::lock_guard<std::mutex> lk(mu);
+        exportedPath = path;
+        exportTriangles = v.triangles; exportOpenEdges = v.openEdges; exportVolume = v.meshVolume; exportMassPct = v.massChangePct;
+        exportMinSF = v.meshAnalysis.minSafetyFactor;
+        verifyRows.clear();
+        for (size_t i = 0; i < p.cases.size(); ++i)
+            if (a.cases[i].enabled) verifyRows.push_back(VerifyRow{p.cases[i].name, v.complianceChangePct[i], v.stressChangePct[i], v.stressP999ChangePct[i]});
+        ++verifyVersion;
+    }
+#else
+    void optimize() { throw std::runtime_error("This build has no GPU solver (CUDA was not found when it was built)."); }
+    void analyze() { throw std::runtime_error("This build has no GPU solver (CUDA was not found when it was built)."); }
+    void exportAndVerify(const std::string&, int) { throw std::runtime_error("This build has no GPU solver (CUDA was not found when it was built)."); }
+#endif
 };
 
 // ---------------------------------------------------------------- application state
@@ -171,6 +267,27 @@ struct App {
     std::vector<std::string> warnings;
     double runGpuMB = 0;
     char projectPath[1024] = "";
+    std::string phase;
+    // results
+    std::vector<float> rhoPhys, rhoFilt;
+    double resultPenal = 3.0, resultBeta = 0.0;
+    bool haveAnalysis = false, haveVerify = false;
+    int analysisVersion = 0, verifyVersion = 0;
+    std::vector<CaseRow> caseRows;
+    std::vector<std::vector<float>> vonMises, dispMag;
+    double materialVolume = 0, massGrams = 0, minSF = 0;
+    double minSFLimit = 2.0;
+    int viewMode = 0;                   // 0 density, 1 von Mises, 2 displacement, 3 safety factor
+    int viewCase = 0;
+    float stressScale = 0;              // colour-scale maximum for von Mises [MPa]; 0 = automatic
+    TriMesh resultMesh;
+    std::vector<std::array<float, 3>> resultNormals;
+    int smoothIters = 10;
+    char exportPath[1024] = "";
+    std::string exportedPath;
+    size_t exportTriangles = 0, exportOpenEdges = 0;
+    double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
+    std::vector<VerifyRow> verifyRows;
     // view
     gfx::Camera cam;
     gfx::Buffer meshBuf, edgeBuf, voxBuf, boxBuf, axisBuf, glyphBuf, resultBuf;
@@ -338,11 +455,88 @@ void buildVoxelBuffer(App& app) {
     buildVoxelSurface(app.vox.grid, [&](size_t e) { return cls[e] != Outside; }, [&](size_t) { return kColVoxel; }, app.voxBuf);
 }
 
+// Blue - cyan - green - yellow - red for t in [0, 1].
+void heat(float t, float c[3]) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float stops[5][3] = {{0.10f, 0.25f, 0.85f}, {0.10f, 0.75f, 0.85f}, {0.20f, 0.80f, 0.25f}, {0.95f, 0.85f, 0.15f}, {0.90f, 0.15f, 0.12f}};
+    const float x = t * 4.0f;
+    const int i = std::min(3, int(x));
+    const float f = x - float(i);
+    for (int a = 0; a < 3; ++a) c[a] = stops[i][a] + f * (stops[i + 1][a] - stops[i][a]);
+}
+
+// Upper end of the colour scale for the current view mode (and its unit).
+float viewScale(const App& app, const char** unit) {
+    const CaseRow* row = app.viewCase < int(app.caseRows.size()) ? &app.caseRows[app.viewCase] : nullptr;
+    if (app.viewMode == 1) { *unit = "MPa"; return app.stressScale > 0 ? app.stressScale : float(row ? row->p999 : 1.0); }
+    if (app.viewMode == 2) { *unit = "mm"; return float(row ? row->maxDisp : 1.0); }
+    if (app.viewMode == 3) { *unit = "MPa"; return float(app.material.yield > 0 ? app.material.yield : 1.0); }
+    *unit = "";
+    return 1.0f;
+}
+
+// Colours the result surface for the current view mode and uploads it.
+void colourResult(App& app) {
+    const TriMesh& m = app.resultMesh;
+    const Grid& g = app.resultGrid;
+    const std::vector<float>* field = nullptr;
+    if (app.haveAnalysis && app.viewMode != 0 && app.viewCase < int(app.vonMises.size())) {
+        const auto& f = app.viewMode == 2 ? app.dispMag[app.viewCase] : app.vonMises[app.viewCase];
+        if (f.size() == g.numElems()) field = &f;
+    }
+    const char* unit;
+    const float scale = std::max(viewScale(app, &unit), 1e-30f);
+    // Value at a surface vertex: the voxel it lies in and its six neighbours, whichever is
+    // largest (voxels below the density threshold carry 0, so this picks the solid side).
+    auto sample = [&](const std::array<double, 3>& p) {
+        int idx[3];
+        const int n[3] = {g.nx, g.ny, g.nz};
+        for (int a = 0; a < 3; ++a) idx[a] = std::clamp(int(std::floor((p[a] - g.origin[a]) / g.h)), 0, n[a] - 1);
+        float best = (*field)[g.elem(idx[0], idx[1], idx[2])];
+        for (int a = 0; a < 3; ++a)
+            for (int d = -1; d <= 1; d += 2) {
+                int q[3] = {idx[0], idx[1], idx[2]};
+                q[a] += d;
+                if (q[a] < 0 || q[a] >= n[a]) continue;
+                best = std::max(best, (*field)[g.elem(q[0], q[1], q[2])]);
+            }
+        return best;
+    };
+    std::vector<float> vcol(m.verts.size() * 3);
+    for (size_t v = 0; v < m.verts.size(); ++v) {
+        float c[3] = {kColResult[0], kColResult[1], kColResult[2]};
+        if (field) heat(sample(m.verts[v]) / scale, c);
+        vcol[3 * v] = c[0]; vcol[3 * v + 1] = c[1]; vcol[3 * v + 2] = c[2];
+    }
+    std::vector<gfx::Vertex> out;
+    out.reserve(m.tris.size() * 3);
+    for (const auto& t : m.tris)
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t v = t[k];
+            const auto& p = m.verts[v];
+            const auto& nn = app.resultNormals[v];
+            out.push_back(gfx::Vertex{{float(p[0]), float(p[1]), float(p[2])}, {nn[0], nn[1], nn[2]}, {vcol[3 * v], vcol[3 * v + 1], vcol[3 * v + 2]}});
+        }
+    app.resultBuf.upload(out, GL_TRIANGLES);
+}
+
+// Extracts the result surface. While a run is in progress it is the isosurface of the
+// physical density; once the final fields exist it is exactly the surface that Export writes
+// (filtered density, keep-solid forced solid, Taubin smoothing).
 void buildResultBuffer(App& app) {
-    if (app.rho.size() != app.resultGrid.numElems()) return;
-    const float iso = app.isoLevel;
-    buildVoxelSurface(app.resultGrid, [&](size_t e) { return app.rho[e] >= iso; },
-                      [&](size_t e) { return app.resultCls[e] == Solid ? kColResultSolid : kColResult; }, app.resultBuf);
+    const Grid& g = app.resultGrid;
+    if (app.haveAnalysis && app.rhoFilt.size() == g.numElems()) {
+        Problem tmp;
+        tmp.grid = g;
+        tmp.cls = app.resultCls;
+        app.resultMesh = exportSurface(tmp, app.rhoFilt, app.isoLevel, app.smoothIters);
+    } else if (app.rho.size() == g.numElems()) {
+        app.resultMesh = extractIsosurface(g, app.rho, app.isoLevel);
+    } else {
+        return;
+    }
+    app.resultNormals = vertexNormals(app.resultMesh);
+    colourResult(app);
 }
 
 void refreshFaces(App& app) {
@@ -376,6 +570,8 @@ void loadFile(App& app, const std::string& path, bool keepItems = false) {
             app.keepDepth = 3.0 * app.voxelSize;
         }
         std::snprintf(app.projectPath, sizeof(app.projectPath), "%s.topopt.json", path.c_str());
+        std::snprintf(app.exportPath, sizeof(app.exportPath), "%s.optimized.stl", path.c_str());
+        app.haveAnalysis = false; app.haveVerify = false;
         buildMeshBuffers(app);
         app.cam.fit(app.lo, app.hi);
         app.status = "Loaded " + path;
@@ -383,6 +579,9 @@ void loadFile(App& app, const std::string& path, bool keepItems = false) {
         app.status = std::string("Error: ") + e.what();
     }
 }
+
+void loadSavedResult(App& app, const std::string& projectFile);
+void saveProjectFiles(App& app, const std::string& file);
 
 void loadProject(App& app, const std::string& file) {
     try {
@@ -399,6 +598,7 @@ void loadProject(App& app, const std::string& file) {
         std::snprintf(app.projectPath, sizeof(app.projectPath), "%s", file.c_str());
         buildMeshBuffers(app);
         app.status = "Loaded project " + file;
+        loadSavedResult(app, file);
     } catch (const std::exception& e) {
         app.status = std::string("Error: ") + e.what();
     }
@@ -433,40 +633,120 @@ bool doVoxelize(App& app) {
     }
 }
 
-void startRun(App& app) {
-    app.runError.clear();
-    app.warnings.clear();
-    if (!app.haveVoxels || app.vox.grid.h != app.voxelSize)
-        if (!doVoxelize(app)) { app.runError = app.status; return; }
+// Voxelizes if needed and turns the current setup into a voxel problem.
+// Writes the project file and, if there is a result, the density fields next to it.
+void saveProjectFiles(App& app, const std::string& file) {
     try {
-        const FaceVoxelMap map(app.mesh, app.vox);
-        BuildReport rep;
-        Problem p = buildProblem(app.mesh, app.vox, map, currentSetup(app), &rep);
-        app.warnings = rep.warnings;
-        app.resultGrid = p.grid;
-        app.resultCls = p.cls;
-        app.hist.clear();
-        app.haveResult = false;
-        app.runFinished = false;
-        app.runMessage = "Starting...";
-        app.runner->start(std::move(p), app.opt, app.previewEvery);
+        saveSetup(file, currentSetup(app));
+        app.status = "Saved " + file;
+        if (app.haveAnalysis && app.rhoPhys.size() == app.resultGrid.numElems()) {
+            ResultFields rf;
+            rf.grid = app.resultGrid; rf.penal = app.resultPenal; rf.beta = app.resultBeta;
+            rf.physical = app.rhoPhys; rf.filtered = app.rhoFilt;
+            saveResult(file + ".result.bin", rf);
+            app.status += " and the result (density fields)";
+        }
     } catch (const std::exception& e) {
-        app.runError = e.what();
+        app.status = std::string("Error: ") + e.what();
     }
 }
 
-// Pull new iterations / preview density from the worker thread.
+bool prepareProblem(App& app, Problem& p) {
+    app.runError.clear();
+    app.warnings.clear();
+    if (!app.haveVoxels || app.vox.grid.h != app.voxelSize)
+        if (!doVoxelize(app)) { app.runError = app.status; return false; }
+    try {
+        const FaceVoxelMap map(app.mesh, app.vox);
+        BuildReport rep;
+        p = buildProblem(app.mesh, app.vox, map, currentSetup(app), &rep);
+        app.warnings = rep.warnings;
+        return true;
+    } catch (const std::exception& e) {
+        app.runError = e.what();
+        return false;
+    }
+}
+
+void startRun(App& app) {
+    Problem p;
+    if (!prepareProblem(app, p)) return;
+    app.resultGrid = p.grid;
+    app.resultCls = p.cls;
+    app.hist.clear();
+    app.haveResult = false;
+    app.haveAnalysis = false;
+    app.haveVerify = false;
+    app.runFinished = false;
+    app.runMessage.clear();
+    app.runner->startOptimize(std::move(p), app.opt, app.previewEvery);
+}
+
+std::string resultPathFor(const std::string& projectFile) { return projectFile + ".result.bin"; }
+
+// A saved result next to the project: show it and analyse its stresses.
+void loadSavedResult(App& app, const std::string& projectFile) {
+    const std::string file = resultPathFor(projectFile);
+    if (!std::filesystem::exists(file)) return;
+    try {
+        ResultFields r = loadResult(file);
+        Problem p;
+        if (!prepareProblem(app, p)) return;
+        if (r.grid.nx != p.grid.nx || r.grid.ny != p.grid.ny || r.grid.nz != p.grid.nz || std::abs(r.grid.h - p.grid.h) > 1e-9 * p.grid.h) {
+            app.status = "The saved result does not match the current voxel grid and was ignored.";
+            return;
+        }
+        app.resultGrid = p.grid;
+        app.resultCls = p.cls;
+        app.hist.clear();
+        app.haveAnalysis = false;
+        app.haveVerify = false;
+        app.runFinished = false;
+        app.runner->startAnalyze(std::move(p), app.opt, std::move(r.physical), std::move(r.filtered), r.penal, r.beta);
+        app.status = "Loaded project and saved result " + file;
+    } catch (const std::exception& e) {
+        app.status = std::string("Could not load the saved result: ") + e.what();
+    }
+}
+
+// Pull new iterations, preview density and results from the worker thread.
 void pollRunner(App& app) {
     Runner& r = *app.runner;
-    bool dirty = false;
+    bool dirty = false, newAnalysis = false;
     {
         std::lock_guard<std::mutex> lk(r.mu);
         if (r.hist.size() != app.hist.size()) app.hist = r.hist;
         if (r.rhoDirty) { app.rho = r.rho; r.rhoDirty = false; dirty = true; }
-        if (!r.error.empty()) app.runError = r.error;
+        app.runError = r.error.empty() ? app.runError : r.error;
         app.runFinished = r.finished;
-        if (r.finished && !r.stopReason.empty()) app.runMessage = "Finished: " + r.stopReason;
+        app.phase = r.phase;
+        if (!r.stopReason.empty()) app.runMessage = "Finished: " + r.stopReason;
         app.runGpuMB = r.gpuMB;
+        if (r.analysisVersion != app.analysisVersion) {
+            app.analysisVersion = r.analysisVersion;
+            app.caseRows = r.cases;
+            app.vonMises = r.vonMises; app.dispMag = r.dispMag;
+            app.materialVolume = r.materialVolume; app.massGrams = r.massGrams; app.minSF = r.minSF;
+            app.rhoPhys = r.rhoPhys; app.rhoFilt = r.rhoFilt;
+            app.resultPenal = r.penal; app.resultBeta = r.beta;
+            newAnalysis = true;
+        }
+        if (r.verifyVersion != app.verifyVersion) {
+            app.verifyVersion = r.verifyVersion;
+            app.exportedPath = r.exportedPath;
+            app.exportTriangles = r.exportTriangles; app.exportOpenEdges = r.exportOpenEdges;
+            app.exportVolume = r.exportVolume; app.exportMassPct = r.exportMassPct; app.exportMinSF = r.exportMinSF;
+            app.verifyRows = r.verifyRows;
+            app.haveVerify = true;
+        }
+    }
+    if (newAnalysis) {
+        app.haveAnalysis = true;
+        app.haveVerify = false;
+        app.stressScale = 0;
+        app.viewCase = 0;
+        for (int c = 0; c < int(app.caseRows.size()); ++c) if (app.caseRows[c].enabled) { app.viewCase = c; break; }
+        dirty = true;
     }
     if (dirty) {
         const bool first = !app.haveResult;
@@ -548,7 +828,8 @@ void drawSetupWindow(App& app, float height) {
         }
         ImGui::SetNextItemWidth(110); ImGui::InputDouble("E [MPa]", &app.material.E, 0, 0, "%.0f"); ImGui::SameLine();
         ImGui::SetNextItemWidth(70); ImGui::InputDouble("nu [-]", &app.material.nu, 0, 0, "%.2f");
-        ImGui::SetNextItemWidth(110); ImGui::InputDouble("yield [MPa]", &app.material.yield, 0, 0, "%.0f");
+        ImGui::SetNextItemWidth(110); ImGui::InputDouble("yield [MPa]", &app.material.yield, 0, 0, "%.0f"); ImGui::SameLine();
+        ImGui::SetNextItemWidth(70); ImGui::InputDouble("g/cm^3", &app.material.density, 0, 0, "%.2f");
         app.material.E = std::max(app.material.E, 1e-6);
         app.material.nu = std::clamp(app.material.nu, 0.0, 0.49);
         ImGui::TextDisabled("Isotropic, 100 %% infill assumed. Values are editable.");
@@ -693,8 +974,7 @@ void drawSetupWindow(App& app, float height) {
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##proj", app.projectPath, sizeof(app.projectPath));
         if (ImGui::Button("Save project") && app.projectPath[0]) {
-            try { saveSetup(app.projectPath, currentSetup(app)); app.status = std::string("Saved ") + app.projectPath; }
-            catch (const std::exception& e) { app.status = std::string("Error: ") + e.what(); }
+            saveProjectFiles(app, app.projectPath);
         }
         ImGui::SameLine();
         if (ImGui::Button("Open project...") && browseFile(app.projectPath, sizeof(app.projectPath), "Project (*.json)\0*.json\0All files\0*.*\0"))
@@ -768,7 +1048,7 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::SameLine();
             if (ImGui::Button("Stop", ImVec2(90, 0))) app.runner->stop = true;
             ImGui::SameLine();
-            ImGui::TextUnformatted(paused ? "paused" : "running");
+            ImGui::TextUnformatted(paused ? "paused" : (app.phase.empty() ? "working" : app.phase.c_str()));
         }
         if (!app.runError.empty()) ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "%s", app.runError.c_str()), ImGui::Spacing();
         for (const auto& w : app.warnings) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "%s", w.c_str());
@@ -782,6 +1062,7 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::Text("Change: %.4f   p = %.2f   beta = %.0f", r.change, r.penal, r.beta);
             ImGui::Text("PCG iterations: %d   GPU buffers: %.0f MB", r.pcg, app.runGpuMB);
             if (app.runFinished) ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "%s", app.runMessage.c_str());
+            else if (!app.phase.empty()) ImGui::TextDisabled("%s...", app.phase.c_str());
             std::vector<float> obj(app.hist.size()), vol(app.hist.size());
             for (size_t q = 0; q < app.hist.size(); ++q) { obj[q] = float(app.hist[q].objective); vol[q] = float(app.hist[q].volume); }
             ImGui::TextDisabled("Compliance [N mm] vs iteration");
@@ -789,6 +1070,97 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::TextDisabled("Volume fraction vs iteration");
             ImGui::PlotLines("##vol", vol.data(), int(vol.size()), 0, nullptr, 0.0f, 1.0f, ImVec2(-1, 60));
             ImGui::TextDisabled("Compliance rises while p and beta are being\nincreased (continuation). Compare designs only\nat equal p and beta.");
+        }
+    }
+
+    if (app.haveAnalysis && ImGui::CollapsingHeader("7. Results", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputDouble("minimum safety factor", &app.minSFLimit, 0, 0, "%.2f");
+        if (ImGui::BeginTable("cases", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("load case");
+            ImGui::TableSetupColumn("max vM\n[MPa]");
+            ImGui::TableSetupColumn("p99.9\n[MPa]");
+            ImGui::TableSetupColumn("safety\nfactor");
+            ImGui::TableSetupColumn("max |u|\n[mm]");
+            ImGui::TableHeadersRow();
+            for (const CaseRow& c : app.caseRows) {
+                if (!c.enabled) continue;
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(c.name.c_str());
+                ImGui::TableNextColumn(); ImGui::Text("%.3g", c.maxVM);
+                ImGui::TableNextColumn(); ImGui::Text("%.3g", c.p999);
+                ImGui::TableNextColumn();
+                if (c.sf > 0) ImGui::TextColored(c.sf < app.minSFLimit ? ImVec4(1, 0.35f, 0.35f, 1) : ImVec4(0.5f, 0.9f, 0.5f, 1), "%.2f", c.sf);
+                else ImGui::TextDisabled("n/a");
+                ImGui::TableNextColumn(); ImGui::Text("%.3g", c.maxDisp);
+            }
+            ImGui::EndTable();
+        }
+        bool unconverged = false;
+        for (const CaseRow& c : app.caseRows) unconverged = unconverged || (c.enabled && !c.converged);
+        if (unconverged) ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "A solve did not converge: numbers above are unreliable.");
+        if (app.material.yield > 0) {
+            if (app.minSF < app.minSFLimit)
+                ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "WARNING: safety factor %.2f is below %.2f.\nThe part is predicted to yield or has too little\nmargin (yield %.3g MPa).", app.minSF, app.minSFLimit, app.material.yield);
+            else
+                ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "Lowest safety factor %.2f (limit %.2f).", app.minSF, app.minSFLimit);
+        } else {
+            ImGui::TextDisabled("Set a yield strength to get safety factors.");
+        }
+        if (app.massGrams > 0) ImGui::Text("Material: %.4g mm^3, %.3g g", app.materialVolume, app.massGrams);
+        else ImGui::Text("Material: %.4g mm^3", app.materialVolume);
+        ImGui::TextDisabled("Solid-material von Mises stress at voxel centres.\nThe maximum often sits on a single voxel at a load\npoint or staircase corner; p99.9 is the 99.9th\npercentile.");
+
+        bool recolour = false;
+        ImGui::SetNextItemWidth(150);
+        recolour |= ImGui::Combo("show", &app.viewMode, "density\0von Mises stress\0displacement\0safety factor\0");
+        if (app.viewMode != 0) {
+            ImGui::SetNextItemWidth(150);
+            if (ImGui::BeginCombo("load case", app.viewCase < int(app.caseRows.size()) ? app.caseRows[app.viewCase].name.c_str() : "")) {
+                for (int c = 0; c < int(app.caseRows.size()); ++c)
+                    if (app.caseRows[c].enabled && ImGui::Selectable(app.caseRows[c].name.c_str(), c == app.viewCase)) { app.viewCase = c; app.stressScale = 0; recolour = true; }
+                ImGui::EndCombo();
+            }
+            const char* unit;
+            const float scale = viewScale(app, &unit);
+            if (app.viewMode == 1) {
+                float sc = scale;
+                ImGui::SetNextItemWidth(150);
+                if (ImGui::InputFloat("scale max [MPa]", &sc, 0, 0, "%.3g") && sc > 0) { app.stressScale = sc; recolour = true; }
+            }
+            // Colour legend.
+            const ImVec2 p0 = ImGui::GetCursorScreenPos();
+            const float w = 300, h = 14;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            for (int q = 0; q < 32; ++q) {
+                float c[3];
+                heat((q + 0.5f) / 32.0f, c);
+                dl->AddRectFilled(ImVec2(p0.x + w * q / 32.0f, p0.y), ImVec2(p0.x + w * (q + 1) / 32.0f, p0.y + h), IM_COL32(int(c[0] * 255), int(c[1] * 255), int(c[2] * 255), 255));
+            }
+            ImGui::Dummy(ImVec2(w, h));
+            if (app.viewMode == 3) ImGui::Text("SF > 4 (blue)   SF = 2 (green)   SF <= 1 (red)");
+            else ImGui::Text("0 %s (blue)  ...  %.3g %s (red, and above)", unit, scale, unit);
+        }
+        if (recolour) colourResult(app);
+
+        ImGui::SeparatorText("Export");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##export", app.exportPath, sizeof(app.exportPath));
+        ImGui::SetNextItemWidth(90);
+        if (ImGui::InputInt("smoothing passes", &app.smoothIters)) { app.smoothIters = std::clamp(app.smoothIters, 0, 200); buildResultBuffer(app); }
+        ImGui::BeginDisabled(running);
+        if (ImGui::Button("Export STL and verify") && app.exportPath[0]) { app.haveVerify = false; app.runner->startExport(app.exportPath, app.smoothIters); }
+        ImGui::EndDisabled();
+        if (app.haveVerify) {
+            ImGui::TextWrapped("Wrote %s", app.exportedPath.c_str());
+            ImGui::TextColored(app.exportOpenEdges == 0 ? ImVec4(0.5f, 0.9f, 0.5f, 1) : ImVec4(1, 0.35f, 0.35f, 1), "%zu triangles, %s", app.exportTriangles,
+                               app.exportOpenEdges == 0 ? "watertight" : "NOT watertight");
+            ImGui::Text("Volume %.4g mm^3 (%+.2f %% vs the field)", app.exportVolume, app.exportMassPct);
+            ImGui::TextDisabled("Re-voxelized and re-analysed, change vs the\noptimized field:");
+            for (const VerifyRow& v : app.verifyRows)
+                ImGui::Text("%s: compliance %+.2f %%,\n  max stress %+.2f %%, p99.9 %+.2f %%", v.name.c_str(), v.compliancePct, v.stressPct, v.p999Pct);
+            if (app.material.yield > 0)
+                ImGui::TextColored(app.exportMinSF < app.minSFLimit ? ImVec4(1, 0.35f, 0.35f, 1) : ImVec4(0.5f, 0.9f, 0.5f, 1), "Exported part: lowest safety factor %.2f", app.exportMinSF);
         }
     }
 
@@ -802,7 +1174,7 @@ void drawRunWindow(App& app, float width, float height) {
         if (app.haveResult) {
             ImGui::SetNextItemWidth(160);
             if (ImGui::SliderFloat("density threshold", &app.isoLevel, 0.05f, 0.95f, "%.2f")) buildResultBuffer(app);
-            ImGui::TextDisabled("Result = voxels above the threshold (blocky\npreview; the smooth surface comes with STL export).");
+            ImGui::TextDisabled("Result = isosurface of the density at this level.\nExport always uses 0.50.");
         }
         if (ImGui::Button("Fit")) app.cam.fit(app.lo, app.hi);
         ImGui::SameLine(); if (ImGui::Button("Iso")) { app.cam.yaw = -0.9f; app.cam.pitch = 0.45f; }
@@ -845,7 +1217,8 @@ bool writePPM(const std::string& path, int w, int h) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string openPath, projectArg, shotPath, view = "iso";
+    std::string openPath, projectArg, shotPath, view = "iso", resultView, exportArg, saveArg;
+    int winW = 1600, winH = 950;
     double voxelArg = 0, selectNear[3] = {0, 0, 0};
     bool haveSelect = false, autoRun = false;
     struct Click { float x, y; bool ctrl; };
@@ -858,6 +1231,10 @@ int main(int argc, char** argv) {
         else if (a == "--project" && i + 1 < argc) projectArg = argv[++i];
         else if (a == "--screenshot" && i + 1 < argc) shotPath = argv[++i];
         else if (a == "--voxel" && i + 1 < argc) voxelArg = std::atof(argv[++i]);
+        else if (a == "--result-view" && i + 1 < argc) resultView = argv[++i];
+        else if (a == "--export" && i + 1 < argc) exportArg = argv[++i];
+        else if (a == "--save-project" && i + 1 < argc) saveArg = argv[++i];
+        else if (a == "--size" && i + 2 < argc) { winW = std::atoi(argv[++i]); winH = std::atoi(argv[++i]); }
         else if (a == "--view" && i + 1 < argc) view = argv[++i];
         else if (a == "--shot-iter" && i + 1 < argc) shotIter = std::atoi(argv[++i]);
         else if ((a == "--click" || a == "--ctrl-click") && i + 2 < argc) { const float x = float(std::atof(argv[++i])), y = float(std::atof(argv[++i])); clicks.push_back(Click{x, y, a == "--ctrl-click"}); }
@@ -869,7 +1246,7 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_SAMPLES, 4);
-    GLFWwindow* win = glfwCreateWindow(1600, 950, "Topology Optimizer", nullptr, nullptr);
+    GLFWwindow* win = glfwCreateWindow(winW, winH, "Topology Optimizer", nullptr, nullptr);
     if (!win) { std::fprintf(stderr, "could not create an OpenGL 3.3 window\n"); glfwTerminate(); return 1; }
     glfwMakeContextCurrent(win);
     glfwSwapInterval(1);
@@ -979,7 +1356,24 @@ int main(int argc, char** argv) {
             ++frame;
             if (!shotPath.empty()) {
                 bool ready = frame >= 5;
-                if (autoRun) ready = app.runFinished || !app.runError.empty() || (shotIter > 0 && int(app.hist.size()) >= shotIter && app.haveResult);
+                // Scripted result view / export once the analysis is in.
+                if (app.haveAnalysis && !resultView.empty()) {
+                    app.viewMode = resultView == "stress" ? 1 : resultView == "disp" ? 2 : resultView == "sf" ? 3 : 0;
+                    resultView.clear();
+                    colourResult(app);
+                }
+                if (app.haveAnalysis && !exportArg.empty() && !app.runner->active) {
+                    std::snprintf(app.exportPath, sizeof(app.exportPath), "%s", exportArg.c_str());
+                    app.runner->startExport(app.exportPath, app.smoothIters);
+                    exportArg.clear();
+                    autoRun = true;
+                }
+                if (app.haveAnalysis && !saveArg.empty()) { saveProjectFiles(app, saveArg); saveArg.clear(); }
+                const bool working = app.runner->active;
+                const bool haveSaved = !app.hist.empty() || app.haveAnalysis;
+                if (autoRun || haveSaved || working)
+                    ready = !app.runError.empty() || (shotIter > 0 && int(app.hist.size()) >= shotIter && app.haveResult) ||
+                            (!working && app.haveAnalysis && exportArg.empty() && resultView.empty());
                 if (ready && frame >= 5) {
                     // Draw one more frame so the UI reflects the final state, then capture.
                     static bool armed = false;

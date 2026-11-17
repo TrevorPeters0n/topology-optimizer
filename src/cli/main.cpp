@@ -5,11 +5,17 @@
 //                    [--volfrac v] [--rmin r_mm] [--max-iter n] [--out <dir>]
 //   topopt_cli run-setup <file.topopt.json> [--out <dir>] [--h <mm>]   project made in the app (geometry + face selections)
 //   topopt_cli solve <nx> <ny> <nz> [--rtol r]     single FE solve (timing / VRAM)
+// Options for run / bench / run-setup:
+//   --export <file.stl>   write the smoothed isosurface and run the verification step
+//   --min-sf <x>          warn when a safety factor is below x (default 2)
+//   --smooth <n>          Taubin iterations for the export (default 10)
 //   topopt_cli voxelize <part.stl|.step> --h <mm> [--out <dir>]   import + voxelize report
 #include "core/benchmarks.h"
 #include "core/project_io.h"
 #include "core/setup.h"
 #include "core/voxelize.h"
+#include "core/isosurface.h"
+#include "gpu/analysis.h"
 #include "gpu/optimizer.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -34,7 +40,30 @@ void printMemory() {
                 (totalB - freeB) / 1048576.0);
 }
 
-int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir) {
+void printAnalysis(const Problem& prob, const gpu::Analysis& a, double minSF) {
+    std::printf("Stress check (solid-material von Mises at voxel centroids, voxels with density >= 0.5):\n");
+    std::printf("  %-20s %14s %12s %12s %10s %12s\n", "load case", "compl. [N mm]", "max vM [MPa]", "p99.9 [MPa]", "safety f.", "max |u| [mm]");
+    for (const auto& c : a.cases) {
+        if (!c.enabled) continue;
+        char sf[32];
+        if (c.safetyFactor > 0) std::snprintf(sf, sizeof(sf), "%.2f", c.safetyFactor); else std::snprintf(sf, sizeof(sf), "n/a");
+        std::printf("  %-20s %14.5e %12.4g %12.4g %10s %12.4g%s\n", c.name.c_str(), c.compliance, c.maxVonMises, c.p999VonMises, sf, c.maxDisp,
+                    c.converged ? "" : "   (solver did NOT converge)");
+    }
+    if (prob.material.yield > 0) {
+        if (a.minSafetyFactor < minSF)
+            std::printf("  WARNING: lowest safety factor %.2f is below %.2f (yield %.4g MPa). The part is predicted to yield or has too little margin.\n", a.minSafetyFactor, minSF, prob.material.yield);
+        else
+            std::printf("  Lowest safety factor %.2f (limit %.2f, yield %.4g MPa).\n", a.minSafetyFactor, minSF, prob.material.yield);
+    } else {
+        std::printf("  No yield strength set: safety factors not available.\n");
+    }
+    std::printf("  Material volume %.5g mm^3", a.materialVolume);
+    if (a.massGrams > 0) std::printf(", mass %.4g g", a.massGrams);
+    std::printf("\n");
+}
+
+int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10) {
     const Grid& g = prob.grid;
     std::printf("Grid %d x %d x %d voxels of %.4g mm (%zu elements, %zu dofs)\n", g.nx, g.ny, g.nz, g.h, g.numElems(), g.numDofs());
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
@@ -69,9 +98,37 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     std::printf("Total time %.1f s for %d iterations (%.3f s / iteration)\n", total, info.iter, total / info.iter);
     printMemory();
 
+    // Post-optimization stress check, on the same physical density and SIMP exponent the optimizer ended with.
+    const std::vector<gpu::real> filt = opt.pipeline().filteredDensity();
+    const std::vector<float> rhoF(rho.begin(), rho.end()), filtF(filt.begin(), filt.end());
+    const gpu::Analysis analysis = gpu::analyzeDensity(prob, set, rhoF, opt.penal());
+    printAnalysis(prob, analysis, minSF);
+
+    if (!exportPath.empty()) {
+        const double te = now();
+        const TriMesh mesh = exportSurface(prob, filtF, 0.5f, smoothIters);
+        saveSTLBinary(exportPath, mesh);
+        const gpu::VerifyReport v = gpu::verifyExport(prob, set, mesh, analysis);
+        std::printf("Export: %s, %zu triangles, %s, enclosed volume %.5g mm^3 (%.1f s incl. verification)\n", exportPath.c_str(), v.triangles,
+                    v.openEdges == 0 ? "watertight" : "NOT watertight", v.meshVolume, now() - te);
+        std::printf("Verification (exported mesh re-voxelized at %.4g mm and re-analysed) vs the optimized field:\n", g.h);
+        std::printf("  mass / volume: %+.2f %%\n", v.massChangePct);
+        for (size_t i = 0; i < prob.cases.size(); ++i) {
+            if (!analysis.cases[i].enabled) continue;
+            std::printf("  '%s': compliance %+.2f %% (%.5e -> %.5e N mm), max von Mises %+.2f %% (%.4g -> %.4g MPa), p99.9 %+.2f %%\n",
+                        prob.cases[i].name.c_str(), v.complianceChangePct[i], v.complianceField[i], v.complianceMesh[i], v.stressChangePct[i],
+                        v.stressField[i], v.stressMesh[i], v.stressP999ChangePct[i]);
+        }
+        if (prob.material.yield > 0 && v.meshAnalysis.minSafetyFactor < minSF)
+            std::printf("  WARNING: lowest safety factor of the exported part is %.2f (limit %.2f).\n", v.meshAnalysis.minSafetyFactor, minSF);
+    }
+
     if (!outDir.empty()) {
         std::filesystem::create_directories(outDir);
-        saveDensity(outDir + "/density.bin", g, std::vector<float>(rho.begin(), rho.end()));
+        saveDensity(outDir + "/density.bin", g, rhoF);
+        ResultFields rf;
+        rf.grid = g; rf.penal = opt.penal(); rf.beta = opt.beta(); rf.physical = rhoF; rf.filtered = filtF;
+        saveResult(outDir + "/result.bin", rf);
         std::ofstream csv(outDir + "/history.csv");
         csv << "iter,objective_Nmm,volume,change,penal,beta,pcg_iters,seconds\n";
         for (const auto& h : opt.history())
@@ -86,8 +143,14 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         js["compliance_Nmm"] = fin.compliance;
         js["seconds"] = total;
         js["gpu_buffer_bytes_peak"] = gpu::deviceBytesPeak();
+        js["material_volume_mm3"] = analysis.materialVolume;
+        js["mass_g"] = analysis.massGrams;
+        js["min_safety_factor"] = analysis.minSafetyFactor;
+        for (const auto& c : analysis.cases)
+            js["load_cases"].push_back({{"name", c.name}, {"enabled", c.enabled}, {"compliance_Nmm", c.compliance}, {"max_von_mises_MPa", c.maxVonMises},
+                                        {"p999_von_mises_MPa", c.p999VonMises}, {"safety_factor", c.safetyFactor}, {"max_displacement_mm", c.maxDisp}});
         std::ofstream(outDir + "/summary.json") << js.dump(2) << '\n';
-        std::printf("Wrote %s/{density.bin, history.csv, summary.json}\n", outDir.c_str());
+        std::printf("Wrote %s/{density.bin, result.bin, history.csv, summary.json}\n", outDir.c_str());
     }
     return 0;
 }
@@ -144,7 +207,7 @@ int main(int argc, char** argv) {
         if (args[0] == "run" && args.size() >= 2) {
             OptSettings set;
             const Problem p = loadProject(args[1], set);
-            return runOptimization(p, set, option("--out", ""));
+            return runOptimization(p, set, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")));
         }
         if (args[0] == "bench" && args.size() >= 2) {
             int nx = 60, ny = 4, nz = 20;
@@ -159,7 +222,7 @@ int main(int argc, char** argv) {
             if (optName == "mma") set.optimizer = OptimizerKind::MMA;
             else if (optName == "oc") set.optimizer = OptimizerKind::OC;
             set.maxIter = std::stoi(option("--max-iter", std::to_string(set.maxIter).c_str()));
-            return runOptimization(p, set, option("--out", ""));
+            return runOptimization(p, set, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")));
         }
         if (args[0] == "run-setup" && args.size() >= 2) {
             Setup s = loadSetup(args[1]);
@@ -174,7 +237,22 @@ int main(int argc, char** argv) {
             const Problem p = buildProblem(mesh, vox, map, s, &rep);
             std::printf("%s: %zu triangles, %u faces; %zu part voxels of %.4g mm\n", s.geometryPath.c_str(), mesh.tris.size(), mesh.numFaces, vox.inside, vo.h);
             for (const auto& w : rep.warnings) std::printf("warning: %s\n", w.c_str());
-            return runOptimization(p, s.settings, option("--out", ""));
+            return runOptimization(p, s.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")));
+        }
+        if (args[0] == "isosurface" && args.size() >= 2) {
+            // topopt_cli isosurface <density.bin> [--iso 0.5] [--smooth n] [--out file.stl]
+            Grid g;
+            const std::vector<float> rho = loadDensity(args[1], g);
+            const double t0 = now();
+            TriMesh m = extractIsosurface(g, rho, float(std::stod(option("--iso", "0.5"))));
+            const double t1 = now();
+            taubinSmooth(m, std::stoi(option("--smooth", "10")));
+            const double t2 = now();
+            std::printf("%d x %d x %d voxels: %zu triangles, %zu vertices, open edges %zu, volume %.6g mm^3\n", g.nx, g.ny, g.nz, m.tris.size(), m.verts.size(), m.countOpenEdges(), m.signedVolume());
+            std::printf("extraction %.3f s, smoothing %.3f s\n", t1 - t0, t2 - t1);
+            const std::string out = option("--out", "");
+            if (!out.empty()) { saveSTLBinary(out, m); std::printf("Wrote %s\n", out.c_str()); }
+            return 0;
         }
         if (args[0] == "voxelize" && args.size() >= 2) {
             const double t0 = now();

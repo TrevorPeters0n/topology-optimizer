@@ -28,6 +28,9 @@ Grid voxelGridFor(const TriMesh& mesh, const VoxelizeOptions& opt, int* padPower
 // Inside/outside classification at voxel centres by signed ray crossings along
 // x, y and z with a 2-of-3 majority vote.
 VoxelizeResult voxelize(const TriMesh& mesh, const VoxelizeOptions& opt);
+// Same classification on an existing grid (used to re-voxelize an exported
+// mesh onto the grid it came from). Does not throw if nothing is inside.
+VoxelizeResult voxelizeOnGrid(const TriMesh& mesh, const Grid& grid);
 
 // GPU buffer estimate [bytes] for an optimization on this grid (measured layout
 // of solver + pipeline buffers; excludes the CUDA context, ~300-450 MB).

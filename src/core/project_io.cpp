@@ -10,15 +10,15 @@ using nlohmann::json;
 namespace topopt {
 
 // Typical handbook values; printed parts vary a lot with process settings.
-// Edit to match your own material tests.  E [MPa], nu [-], yield [MPa].
+// Edit to match your own material tests.  E [MPa], nu [-], yield [MPa], density [g/cm^3].
 const std::vector<Material>& materialLibrary() {
     static const std::vector<Material> lib = {
-        {"PLA", 3500.0, 0.36, 50.0},
-        {"PETG", 2100.0, 0.38, 45.0},
-        {"ABS", 2200.0, 0.35, 40.0},
-        {"Standard resin", 2800.0, 0.35, 55.0},
-        {"Tough resin", 1600.0, 0.40, 35.0},
-        {"Aluminum 6061-T6", 68900.0, 0.33, 276.0},
+        {"PLA", 3500.0, 0.36, 50.0, 1.24},
+        {"PETG", 2100.0, 0.38, 45.0, 1.27},
+        {"ABS", 2200.0, 0.35, 40.0, 1.04},
+        {"Standard resin", 2800.0, 0.35, 55.0, 1.18},
+        {"Tough resin", 1600.0, 0.40, 35.0, 1.15},
+        {"Aluminum 6061-T6", 68900.0, 0.33, 276.0, 2.70},
     };
     return lib;
 }
@@ -68,6 +68,7 @@ Problem loadProject(const std::string& path, OptSettings& s) {
     else if (!fromLib) throw std::runtime_error("project: material needs \"E\" (or a library name)");
     if (jm.contains("nu")) p.material.nu = jm["nu"];
     if (jm.contains("yield")) p.material.yield = jm["yield"];
+    if (jm.contains("density")) p.material.density = jm["density"];
 
     p.cls.assign(g.numElems(), Design);
     for (const json& r : j.value("regions", json::array())) {
@@ -166,6 +167,43 @@ void saveDensity(const std::string& path, const Grid& g, const std::vector<float
     out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
     out.write(reinterpret_cast<const char*>(&g.h), sizeof(double));
     out.write(reinterpret_cast<const char*>(rho.data()), std::streamsize(rho.size() * sizeof(float)));
+}
+
+void saveResult(const std::string& path, const ResultFields& r) {
+    if (r.physical.size() != r.grid.numElems() || r.filtered.size() != r.grid.numElems()) throw std::runtime_error("saveResult: field size mismatch");
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("cannot write " + path);
+    const int32_t hdr[4] = {1, r.grid.nx, r.grid.ny, r.grid.nz};
+    const double dbl[6] = {r.grid.h, r.grid.origin[0], r.grid.origin[1], r.grid.origin[2], r.penal, r.beta};
+    out.write("TOPR", 4);
+    out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char*>(dbl), sizeof(dbl));
+    out.write(reinterpret_cast<const char*>(r.physical.data()), std::streamsize(r.physical.size() * sizeof(float)));
+    out.write(reinterpret_cast<const char*>(r.filtered.data()), std::streamsize(r.filtered.size() * sizeof(float)));
+    if (!out) throw std::runtime_error("error while writing " + path);
+}
+
+ResultFields loadResult(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + path);
+    char magic[4];
+    int32_t hdr[4];
+    double dbl[6];
+    in.read(magic, 4);
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    in.read(reinterpret_cast<char*>(dbl), sizeof(dbl));
+    if (!in || std::memcmp(magic, "TOPR", 4) != 0 || hdr[0] != 1) throw std::runtime_error("not a result file: " + path);
+    ResultFields r;
+    r.grid.nx = hdr[1]; r.grid.ny = hdr[2]; r.grid.nz = hdr[3];
+    r.grid.h = dbl[0];
+    for (int a = 0; a < 3; ++a) r.grid.origin[a] = dbl[1 + a];
+    r.penal = dbl[4]; r.beta = dbl[5];
+    r.physical.resize(r.grid.numElems());
+    r.filtered.resize(r.grid.numElems());
+    in.read(reinterpret_cast<char*>(r.physical.data()), std::streamsize(r.physical.size() * sizeof(float)));
+    in.read(reinterpret_cast<char*>(r.filtered.data()), std::streamsize(r.filtered.size() * sizeof(float)));
+    if (!in) throw std::runtime_error("truncated result file: " + path);
+    return r;
 }
 
 std::vector<float> loadDensity(const std::string& path, Grid& g) {

@@ -20,7 +20,8 @@ struct Material {
     std::string name = "generic";
     double E = 1.0;      // Young's modulus [MPa]
     double nu = 0.3;     // Poisson ratio [-]
-    double yield = 0.0;  // yield strength [MPa] (stress check, milestone 5)
+    double yield = 0.0;  // yield strength [MPa]
+    double density = 0.0; // [g/cm^3]; 0 = unknown (mass is then not reported)
 };
 
 struct LoadCase {

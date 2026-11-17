@@ -65,6 +65,12 @@ template <class T> void maskVector(size_t nNodes, const uint8_t* mask, T* x);   
 // w[e] = u_e^T KE0 u_e, evaluated in double (multiply by Eh for twice the strain energy).
 void elementEnergy(Dims d, const double* u, real* w);
 
+// Stress post-processing (docs/THEORY.md section 8). For every voxel with
+// rho >= threshold: vm[e] = von Mises stress [MPa] at the element centroid for
+// SOLID material (Lame constants lambda, mu of E0), dmag[e] = mean nodal
+// displacement magnitude [mm]. Both are 0 for voxels below the threshold.
+void elementStress(Dims d, double h, double lambda, double mu, real threshold, const double* u, const real* rho, real* vm, real* dmag);
+
 // ---------------------------------------------------------------- design-field kernels (milestone 2)
 // Element classes (uint8 per voxel), see core/problem.h: 0 Outside, 1 Design, 2 Solid, 3 Void.
 

@@ -60,6 +60,15 @@ void Pipeline::setDesign(const std::vector<real>& x) {
     x_.upload(v);
 }
 
+void Pipeline::stress(int loadCase, double threshold, std::vector<real>& vonMises, std::vector<real>& dispMag) {
+    if (loadCase < 0 || loadCase >= int(u_.size())) throw std::runtime_error("Pipeline::stress: load case out of range");
+    const Material& m = prob_.material;
+    const double lambda = m.E * m.nu / ((1 + m.nu) * (1 - 2 * m.nu)), mu = m.E / (2 * (1 + m.nu));
+    elementStress(dims_, prob_.grid.h, lambda, mu, real(threshold), u_[loadCase].data(), xPhys_.data(), tmp_.data(), dv_.data());
+    vonMises = tmp_.download();
+    dispMag = dv_.download();
+}
+
 double Pipeline::updatePhysical(double beta, const real* xDevice) {
     filterForward(dims_, R_, cls_.data(), invW_.data(), xDevice ? xDevice : x_.data(), xTilde_.data());
     projectDensity(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), xPhys_.data());

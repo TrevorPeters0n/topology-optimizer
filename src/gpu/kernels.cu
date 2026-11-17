@@ -220,6 +220,33 @@ __global__ void kElementEnergy(Dims d, const double* __restrict__ u, real* __res
     w[e] = real(s);
 }
 
+__global__ void kElementStress(Dims d, double h, double lambda, double mu, real threshold, const double* __restrict__ u,
+                               const real* __restrict__ rho, real* __restrict__ vm, real* __restrict__ dmag) {
+    const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (long long)d.nx * d.ny * d.nz) return;
+    if (!(rho[e] >= threshold)) { vm[e] = 0; dmag[e] = 0; return; }
+    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    const int npx = d.nx + 1, npy = d.ny + 1;
+    // Strain at the centroid: dN/dx there is +-1/(4h) for every node, sign by which side the node is on.
+    double exx = 0, eyy = 0, ezz = 0, gxy = 0, gyz = 0, gzx = 0, dm = 0;
+    for (int c = 0; c < 8; ++c) {
+        const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+        const double ux = u[3 * nb], uy = u[3 * nb + 1], uz = u[3 * nb + 2];
+        const double sx = (c & 1) ? 1.0 : -1.0, sy = ((c >> 1) & 1) ? 1.0 : -1.0, sz = (c >> 2) ? 1.0 : -1.0;
+        exx += sx * ux; eyy += sy * uy; ezz += sz * uz;
+        gxy += sy * ux + sx * uy; gyz += sz * uy + sy * uz; gzx += sx * uz + sz * ux;
+        dm += sqrt(ux * ux + uy * uy + uz * uz);
+    }
+    const double f = 0.25 / h;
+    exx *= f; eyy *= f; ezz *= f; gxy *= f; gyz *= f; gzx *= f;
+    const double tr = exx + eyy + ezz;
+    const double sxx = lambda * tr + 2 * mu * exx, syy = lambda * tr + 2 * mu * eyy, szz = lambda * tr + 2 * mu * ezz;
+    const double txy = mu * gxy, tyz = mu * gyz, tzx = mu * gzx;
+    const double v2 = 0.5 * ((sxx - syy) * (sxx - syy) + (syy - szz) * (syy - szz) + (szz - sxx) * (szz - sxx)) + 3.0 * (txy * txy + tyz * tyz + tzx * tzx);
+    vm[e] = real(sqrt(v2));
+    dmag[e] = real(dm / 8.0);
+}
+
 // ---------------------------------------------------------------- design-field kernels
 // mode 0: forward (out_e = invW_e * sum w in_f); mode 1: transpose; mode 2: weights (out = 1/sum w)
 __global__ void kFilter(Dims d, real R, const uint8_t* __restrict__ cls, const real* __restrict__ invW,
@@ -432,6 +459,10 @@ template void maskVector<double>(size_t, const uint8_t*, double*);
 void elementEnergy(Dims d, const double* u, real* w) {
     kElementEnergy<<<blocksFor(d.elems()), kThreads>>>(d, u, w);
     checkLaunch("elementEnergy");
+}
+void elementStress(Dims d, double h, double lambda, double mu, real threshold, const double* u, const real* rho, real* vm, real* dmag) {
+    kElementStress<<<blocksFor(d.elems()), kThreads>>>(d, h, lambda, mu, threshold, u, rho, vm, dmag);
+    checkLaunch("elementStress");
 }
 void filterWeights(Dims d, real R, const uint8_t* cls, real* invW) {
     kFilter<<<blocksFor(d.elems()), kThreads>>>(d, R, cls, nullptr, nullptr, invW, 2);

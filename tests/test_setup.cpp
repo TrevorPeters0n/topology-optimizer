@@ -23,6 +23,7 @@
 #include "gpu/optimizer.h"
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 
 using namespace topopt;
@@ -160,7 +161,7 @@ int main() {
         tt::checkTrue(threw, "a load case without supports is rejected with a message");
         saveSetup("test_setup_roundtrip.json", s);
         const Setup r = loadSetup("test_setup_roundtrip.json");
-        bool same = r.items.size() == s.items.size() && r.cases.size() == 1 && r.cases[0].name == "pull" && r.voxelSize == s.voxelSize && r.material.E == s.material.E && r.geometryPath == s.geometryPath;
+        bool same = r.items.size() == s.items.size() && r.cases.size() == 1 && r.cases[0].name == "pull" && r.voxelSize == s.voxelSize && r.material.E == s.material.E && std::filesystem::equivalent(r.geometryPath, s.geometryPath);
         for (size_t q = 0; same && q < s.items.size(); ++q)
             same = r.items[q].kind == s.items[q].kind && r.items[q].faces == s.items[q].faces && r.items[q].force[0] == s.items[q].force[0] && r.items[q].depth == s.items[q].depth && r.items[q].fix[1] == s.items[q].fix[1];
         tt::checkTrue(same, "project file round trip preserves the setup");

@@ -407,3 +407,124 @@ contrast are the hard case for this multigrid.
   triangles).
 - The STL face grouping can merge faces across fillets (everything joined by
   small angle steps becomes one face); lower the angle to split them.
+
+---
+
+## Milestone 5 — stress check, result views, export, verification, project files
+
+### What works
+
+- **Stress check** after every optimization (app and CLI): von Mises stress at
+  voxel centres per load case; maximum, 99.9th percentile, safety factor
+  against the yield strength, largest displacement; a clear warning when the
+  safety factor is below a user threshold (default 2). Material volume and
+  mass (library densities; editable).
+- **Result views** in the app: density, von Mises stress, displacement
+  magnitude or safety factor, per load case, on the smooth result surface,
+  with a colour legend and an adjustable stress scale.
+- **Export**: isosurface of the filtered density at 0.5 (marching tetrahedra),
+  Taubin smoothing (default 10 passes), binary STL, checked watertight.
+- **Verification**: the exported mesh is re-voxelized on the same grid and
+  every load case re-analysed; the report gives the change in compliance,
+  maximum and 99.9th-percentile stress, and mass against the optimized field.
+- **Project files**: `name.topopt.json` (geometry path relative to the file,
+  face angle, voxel size, material, load cases, assignments, settings) plus
+  `name.topopt.json.result.bin` (physical and filtered density, final p and
+  beta). Opening restores the result without re-running the optimization.
+- The live preview is an isosurface instead of blocks (chamfered while the
+  run is in progress, smooth once the final filtered density is available).
+
+### Test results
+
+Isosurface (`test_isosurface`, CPU):
+
+| Check | Result | Tolerance |
+|-------|--------|-----------|
+| Sphere, 3-voxel density ramp: closed manifold, outward | yes | required |
+| … volume vs exact sphere | 0.13 % | 1 % |
+| … area vs exact sphere | 0.06 % | 2 % |
+| … radius scatter, no smoothing | 0.0017 mm | 0.01 mm (set after measuring) |
+| Binary box: closed, volume | 0.22 % | 3 % |
+| Voxels touching only along an edge / at a corner | closed | closed |
+| Taubin ×20 on the box: volume change | +0.13 % | 1.5 % |
+| Laplacian ×20 for comparison | −3.2 % (shrinks more) | ordering |
+| Binary sphere smoothed, re-voxelized: inside count | identical | 2 % |
+
+Two expectations in this test were wrong on the first run and were revised
+with the reason recorded in the test file: surface area on a *one-voxel* ramp
+(+4.7 % against a 2 % tolerance) and "20 Taubin passes halve the staircase of
+a binary sphere" (measured: −37 %). The diagnostic `tests/diag_isosurface.cpp`
+showed both are properties of near-binary input, not of the extraction: with a
+ramp of 2 voxels or more the surface is essentially exact (THEORY.md 9.2). The
+area tolerance now applies to the representative 3-voxel ramp; the
+radius-scatter limit was chosen after seeing the numbers and says so.
+
+Stress, export and verification (`test_stress`, GPU):
+
+| Check | Result | Tolerance |
+|-------|--------|-----------|
+| Uniaxial tension, 10 MPa: von Mises in every voxel | exact | 1e-6 |
+| Cantilever, 16 voxels thick, outer rows vs beam theory (bending) | 0.19 % | 2 % |
+| … rows at the neutral axis (shear) | 0.19 % | 3 % |
+| Compliance / P vs milestone-1 tip deflection | 3e-7 | 1e-5 |
+| Safety factor = yield / max stress | exact | 1e-12 |
+| Optimized 48×16×24 cantilever, exported: watertight | 0 open edges | 0 |
+| … mass, mesh vs field | −2.6 % | 3 % |
+| … compliance, mesh vs field | −0.07 % | 10 % |
+| … max von Mises, mesh vs field | 0.00 % | reported |
+
+All twelve test programs pass.
+
+### Sample bracket end to end (1 mm voxels, PLA, two load cases)
+
+| | pull +x (200 N) | side +y (100 N) |
+|---|---:|---:|
+| Compliance | 1021.7 N·mm | 140.9 N·mm |
+| Max von Mises | 41.0 MPa | 21.7 MPa |
+| 99.9th percentile | 39.3 MPa | 19.6 MPa |
+| Safety factor (yield 50 MPa) | **1.22** | 2.31 |
+| Largest displacement | 6.84 mm | 1.69 mm |
+
+The tool warns that 1.22 is below the limit of 2: a 6 mm PLA bracket at 40 %
+material is too light for a 200 N pull. Material 9706 mm³, 12 g. Export:
+80 728 triangles, watertight, 0.9 s including verification; verification
+against the field: compliance −0.02 % / −0.03 %, max stress −0.02 % / +0.06 %,
+volume −3.7 %. Reopening the saved project reproduces the same table.
+
+The volume difference (−2.6 % and −3.7 % in the two cases) is systematic: the
+field's "material volume" counts partial densities and the full voxel volume
+at the part boundary, while the isosurface cuts corners where the field is a
+step. Mass from the exported mesh is the better number for the printed part.
+
+### How the app was checked
+
+Scripted runs with screenshots: stress view after a full run; safety-factor
+view with legend plus the export and verification read-out; project saved,
+closed and reopened in a new process, showing the restored result in the
+displacement view with identical numbers. **Not checked by me:** the view
+combo boxes, the stress-scale field, the smoothing-passes field and the
+Export / Save buttons as mouse actions (the script calls the same functions),
+and a full app session at 1–2 M voxels (only the surface extraction was timed
+at that size).
+
+### Known limitations
+
+- **Peak stress is mesh-dependent** at singular points and staircase surfaces
+  (THEORY.md 8.3); the safety factor uses the maximum and is therefore
+  conservative, sometimes very. Voxel-centre values under-read surface peaks
+  by half a voxel.
+- **The verification uses the same voxel size** as the optimization, so it
+  checks that export preserved the design, not that the mesh is fine enough.
+- **Part boundaries and keep-solid edges are chamfered staircases** in the
+  export: the original CAD surface is not re-used there.
+- The isosurface is rebuilt on the UI thread at every preview. Measured with
+  `topopt_cli isosurface`: 0.03 s for the bracket (143 k-voxel grid), 0.17 s at
+  512 k voxels, 0.60 s at 2.1 M voxels (1.29 M triangles), plus 0.84 s for the
+  10 smoothing passes on the final surface. At 2 M voxels the window therefore
+  freezes for about half a second at each preview; raise "preview every N".
+- Isotropic strength: FDM layer adhesion is not modelled. Enter the weaker
+  (across-layer) strength as the yield strength to stay on the safe side.
+- Closed internal cavities are exported as they are (an inner shell in the
+  STL); nothing checks for trapped resin or unsupported interior.
+- Result files are not checked against the geometry they were made for beyond
+  the grid dimensions.

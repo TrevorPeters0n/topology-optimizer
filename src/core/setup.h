@@ -97,6 +97,7 @@ private:
 // nothing.
 Problem buildProblem(const TriMesh& mesh, const VoxelizeResult& vox, const FaceVoxelMap& map, const Setup& setup, BuildReport* report = nullptr);
 
+// The geometry path is written relative to the project file's folder.
 void saveSetup(const std::string& path, const Setup& setup);
 // A relative geometry path in the file is resolved against the file's folder.
 Setup loadSetup(const std::string& path);

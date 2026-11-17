@@ -77,6 +77,7 @@
   ],
   "material": {
     "E_MPa": 3500.0,
+    "density_g_cm3": 1.24,
     "name": "PLA",
     "nu": 0.36,
     "yield_MPa": 50.0

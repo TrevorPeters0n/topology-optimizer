@@ -34,6 +34,12 @@ The text below is the plan as written before coding. What changed, and why:
    OpenCASCADE's build time and disk use down.
 8. **Voxelizer.** Signed ray crossings with a 3-direction majority vote (the
    prompt's "robust ray parity" option), not the generalized winding number.
+9. **Isosurface (milestone 5).** Marching *tetrahedra* (6 per cell) instead of
+   marching cubes: no ambiguous cases, watertight by construction, and no
+   256-entry table to get wrong; about twice the triangles (THEORY.md 9.1).
+10. **Stress reporting.** Besides the maximum von Mises stress the 99.9th
+    percentile is reported, because the maximum usually sits on one voxel at a
+    singular point. The safety factor uses the maximum (conservative).
 
 ## 0. Machine findings
 

@@ -28,6 +28,11 @@ public:
     void setDesign(const std::vector<real>& x);   // passive voxels are overwritten (1 / 0)
     std::vector<real> design() const { return x_.download(); }
     std::vector<real> physicalDensity() const { return xPhys_.download(); }
+    std::vector<real> filteredDensity() const { return xTilde_.download(); }
+    // Von Mises stress [MPa] and displacement magnitude [mm] per voxel for a load case, from the
+    // displacements of the last evaluate(). Voxels with physical density below `threshold` get 0.
+    // Uses the sensitivity buffers as scratch: call it between optimizer steps, not inside one.
+    void stress(int loadCase, double threshold, std::vector<real>& vonMises, std::vector<real>& dispMag);
     std::vector<double> displacement(int loadCase) const { return u_[loadCase].download(); }
 
     // xTilde, xPhys from the design buffer `x` (default: current design). Returns volume fraction.

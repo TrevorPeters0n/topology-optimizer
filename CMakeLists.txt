@@ -75,7 +75,7 @@ if(OpenCASCADE_FOUND)
 endif()
 
 enable_testing()
-set(CPU_TESTS test_mma test_voxelize test_step)
+set(CPU_TESTS test_mma test_voxelize test_step test_isosurface)
 
 if(TOPOPT_HAVE_CUDA)
   # ---- gpu (CUDA kernels + C++ drivers) ----
@@ -130,3 +130,8 @@ foreach(src ${TEST_SRC})
   target_compile_definitions(${name} PRIVATE TOPOPT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   add_test(NAME ${name} COMMAND ${name})
 endforeach()
+
+# Diagnostics (not registered as tests)
+add_executable(diag_isosurface tests/diag_isosurface.cpp)
+target_link_libraries(diag_isosurface PRIVATE topopt_core)
+target_include_directories(diag_isosurface PRIVATE src)

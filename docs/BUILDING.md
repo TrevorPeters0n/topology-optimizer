@@ -44,7 +44,7 @@ with `C:\vcpkg` (set `TOPOPT_VCPKG` to use another clone).
 test.bat
 ```
 
-runs all ten through ctest (about 6 minutes; `test.bat -R test_patch` runs
+runs all twelve through ctest (about 7 minutes; `test.bat -R test_patch` runs
 one). `ctest` itself is only on PATH inside the Visual Studio environment,
 which `test.bat` sets up. A single test executable can also be run directly,
 e.g. `build\test_cantilever.exe`; each prints what it compared, the reference,
@@ -65,6 +65,8 @@ in CMake). On a different GPU generation pass e.g. `build.bat -DTOPOPT_CUDA_ARCH
 | `test_voxelize` | STL read/write, voxelizer on box, sphere, leaky sphere, overlapping shells, thin plate (CPU only) |
 | `test_step` | STEP import: faces, watertightness, units, volume (CPU only, needs OpenCASCADE) |
 | `test_import_solve` | imported shape -> voxels -> GPU solve vs direct solve |
+| `test_isosurface` | isosurface: closed, oriented, volume/area, Taubin smoothing, round trip (CPU only) |
+| `test_stress` | von Mises vs uniaxial and beam theory, analysis, optimize -> export -> verify |
 | `test_setup` | face grouping, picking, face selections -> supports/forces/regions on voxels, project file, optimization from selections |
 
 Regenerating the benchmark reference (about 10 minutes):
@@ -100,7 +102,13 @@ build\topopt_app --open samples\l_bracket.step --click 620 330 --ctrl-click 900 
 ```
 
 `--click` / `--ctrl-click` take framebuffer pixel positions and go through the
-same picking code as the mouse.
+same picking code as the mouse. Further script options: `--result-view
+density|stress|disp|sf`, `--export <file.stl>`, `--save-project <file>`,
+`--size <w> <h>`.
+
+A project saved from the app is two files: `name.topopt.json` (setup) and, if
+there is a result, `name.topopt.json.result.bin` (density fields). Opening the
+project restores the result and re-runs only the stress analysis.
 
 ## CLI
 
@@ -111,8 +119,16 @@ build\topopt_cli bench cantilever 160 40 80 --out out\big
 build\topopt_cli run bench\cantilever_pla.json --out out\pla
 build\topopt_cli solve 208 104 104
 build\topopt_cli voxelize samples\l_bracket.step --h 0.5
-build\topopt_cli run-setup samples\l_bracket.topopt.json --out out\bracket
+build\topopt_cli isosurface out\bracket\density.bin --out out\bracket\surface.stl
+build\topopt_cli run-setup samples\l_bracket.topopt.json --out out\bracket --export out\bracket\part.stl
 ```
+
+Every optimization run ends with the stress check (per load case: compliance,
+maximum and 99.9th-percentile von Mises stress, safety factor, largest
+displacement; a warning when the safety factor is below `--min-sf`, default 2).
+`--export <file.stl>` writes the smoothed surface and runs the verification
+step; `--smooth <n>` sets the Taubin passes (default 10).
+
 
 `--out` writes `density.bin` (physical density, format in `src/core/project_io.h`),
 `history.csv` and `summary.json`. The project file format is documented at the

@@ -403,10 +403,18 @@ Problem buildProblem(const TriMesh& mesh, const VoxelizeResult& vox, const FaceV
 void saveSetup(const std::string& path, const Setup& s) {
     json j;
     j["format"] = "topopt-setup-1";
-    j["geometry"] = s.geometryPath;
+    // Stored relative to the project file's folder (so the pair can be moved together);
+    // absolute if that is not possible (e.g. another drive). loadSetup resolves it the same way.
+    {
+        std::error_code ec;
+        const std::filesystem::path geo = std::filesystem::absolute(s.geometryPath, ec);
+        const std::filesystem::path dir = std::filesystem::absolute(path, ec).parent_path();
+        const std::filesystem::path rel = geo.lexically_relative(dir);
+        j["geometry"] = (rel.empty() ? geo : rel).generic_string();
+    }
     j["face_angle_deg"] = s.faceAngleDeg;
     j["voxel_size_mm"] = s.voxelSize;
-    j["material"] = {{"name", s.material.name}, {"E_MPa", s.material.E}, {"nu", s.material.nu}, {"yield_MPa", s.material.yield}};
+    j["material"] = {{"name", s.material.name}, {"E_MPa", s.material.E}, {"nu", s.material.nu}, {"yield_MPa", s.material.yield}, {"density_g_cm3", s.material.density}};
     for (const auto& c : s.cases) j["load_cases"].push_back({{"name", c.name}, {"weight", c.weight}, {"enabled", c.enabled}});
     j["items"] = json::array();
     for (const auto& it : s.items) {
@@ -436,13 +444,14 @@ Setup loadSetup(const std::string& path) {
     s.geometryPath = j.at("geometry");
     {
         const std::filesystem::path geo(s.geometryPath);
-        if (geo.is_relative()) s.geometryPath = (std::filesystem::path(path).parent_path() / geo).string();
+        if (geo.is_relative()) s.geometryPath = (std::filesystem::path(path).parent_path() / geo).lexically_normal().string();
     }
     s.faceAngleDeg = j.value("face_angle_deg", 30.0);
     s.voxelSize = j.at("voxel_size_mm");
     const json& jm = j.at("material");
     s.material.name = jm.value("name", "custom");
     s.material.E = jm.at("E_MPa"); s.material.nu = jm.at("nu"); s.material.yield = jm.value("yield_MPa", 0.0);
+    s.material.density = jm.value("density_g_cm3", 0.0);
     for (const json& jc : j.at("load_cases")) s.cases.push_back(LoadCaseDef{jc.value("name", "Load case"), jc.value("weight", 1.0), jc.value("enabled", true)});
     for (const json& ji : j.at("items")) {
         SetupItem it;
