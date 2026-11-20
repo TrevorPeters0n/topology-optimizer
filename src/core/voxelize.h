@@ -32,6 +32,13 @@ VoxelizeResult voxelize(const TriMesh& mesh, const VoxelizeOptions& opt);
 // mesh onto the grid it came from). Does not throw if nothing is inside.
 VoxelizeResult voxelizeOnGrid(const TriMesh& mesh, const Grid& grid);
 
+// The ray-crossing votes behind voxelizeOnGrid (0..3 per voxel; >= 2 is inside).
+// Rays are cast along the full axis, so `g` may be any window of a larger grid.
+// If triSubset is given, rays along axis a only test the triangles listed in
+// triSubset[a] (the caller guarantees these include every triangle whose
+// projection overlaps the window in the plane perpendicular to a).
+void voxelVotes(const TriMesh& mesh, const Grid& g, const std::vector<uint32_t>* const triSubset[3], std::vector<uint8_t>& votes);
+
 // GPU buffer estimate [bytes] for an optimization on this grid (measured layout
 // of solver + pipeline buffers; excludes the CUDA context, ~300-450 MB).
 size_t estimateGpuBytes(const Grid& grid, int loadCases);

@@ -20,6 +20,10 @@
 //       that linear extrapolation reads low; quadratic gives -28.2 %, -10.7 %
 //       (12 across), -6.5 %, -2.7 % (24 across), -0.4 %.
 //   A hole 8 voxels across is simply under-resolved for any variant.
+//   Later (HANDOFF item 4) voxelFill stopped reducing the sampling on large
+//   grids. The 32-across case (819 k voxels) had been run at 7^3 samples per
+//   voxel and gave -0.4 %; at the full 8^3 it gives -1.6 %. The other rows did
+//   not change (they were already at 8^3). Threshold unchanged.
 //   The thresholds are therefore set from those measurements with margin, as a
 //   regression guard for the adopted method (quadratic, fine fill sampling):
 //  1. Partial-volume model + surface extrapolation (the library path:

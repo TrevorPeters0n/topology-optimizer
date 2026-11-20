@@ -746,8 +746,34 @@ All fourteen test programs pass.
 - **Fill fractions cost memory and time**: 8³ samples per voxel, reduced
   automatically above 3e8 samples (so about 5³ at 2 M voxels, which is back in
   the noisy range). Sampling only the boundary voxels finely would fix that.
+  *(Fixed afterwards, see "Fill fractions only at the boundary" below.)*
 - The quadratic extrapolation is capped at twice the voxel value; at true
   singularities (sharp corners, supports, loads) the number is not meaningful
   either way.
 - Validated on one geometry (a cylindrical hole) in plane strain. Fillets,
   3D-curved surfaces and thin walls were not tested separately.
+
+## Fill fractions only at the boundary (HANDOFF item 4)
+
+`voxelFill` now classifies voxel centres first and supersamples only voxels
+whose centre is within half a voxel diagonal of the surface (any other voxel
+lies entirely on one side of it, so its fraction is exactly 0 or 1). The
+boundary voxels are sampled block by block (16³ voxels per block, triangles
+binned by block footprint), so memory no longer grows with the grid and 8³
+sampling is kept at every size. The old method stays as `voxelFillDense`, the
+reference in `tests/test_fill.cpp`.
+
+| | dense (before) | boundary only (now) |
+|---|---:|---:|
+| sphere, 13.8 k voxels: voxels that differ | | 0 |
+| L-bracket at 1 mm, 143 k voxels: voxels that differ / time | 0.79 s | 0 / 0.10 s |
+| L-bracket at 0.4 mm, 2.29 M voxels: samples per voxel | 5³ (capped) | 8³ |
+| same: time, sample buffers | (573 MB) | 0.86 s, 2.1 MB per thread |
+
+The results are bit-identical where the dense method was not capped. The one
+place the cap had been active in the tests was the 32-voxel hole of
+`test_surface_stress` (819 k voxels, 7³ samples): its surface peak error moved
+from −0.4 % to −1.6 %, inside the 3 % threshold and still smaller than at 24
+voxels across. The sum of fill fractions of a sphere 20.6 voxels across matches
+the enclosed mesh volume to 2e-5.
+

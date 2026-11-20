@@ -783,6 +783,15 @@ Sampling matters: with 4³ samples the fractions are quantised to 1/64 and the
 peak moves by several percent either way from one resolution to the next. That
 noise made an early version of the test look better than the method is.
 
+Only voxels cut by the surface need sampling. A voxel whose centre is farther
+than half its diagonal (`√3 h / 2`) from the surface cannot contain any point of
+it, so the whole voxel lies on the side of its centre and its fraction is
+exactly 0 or 1. `voxelFill` therefore classifies centres, finds the voxels
+within `√3 h / 2` of the surface with the closest-point query, and samples only
+those, block by block. Rays are still cast along the whole axis (the winding
+number at a sample needs every crossing before it), so the result is the same
+as sampling every voxel; `tests/test_fill.cpp` checks that it is bit-identical.
+
 ### 12.3 Extrapolation to the surface
 
 With an accurate field the remaining error is where it is sampled: the nearest

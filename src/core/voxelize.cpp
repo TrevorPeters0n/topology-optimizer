@@ -67,9 +67,22 @@ VoxelizeResult voxelizeOnGrid(const TriMesh& mesh, const Grid& grid) {
     VoxelizeResult res;
     res.grid = grid;
     const Grid& g = res.grid;
-    const int n[3] = {g.nx, g.ny, g.nz};
     const size_t ne = g.numElems();
-    std::vector<uint8_t> votes(ne, 0);
+    std::vector<uint8_t> votes;
+    voxelVotes(mesh, g, nullptr, votes);
+    res.cls.assign(ne, Outside);
+    for (size_t e = 0; e < ne; ++e) {
+        if (votes[e] >= 2) { res.cls[e] = Design; ++res.inside; }
+        if (votes[e] == 1 || votes[e] == 2) ++res.disagreements;
+    }
+    res.meshVolume = mesh.signedVolume();
+    res.voxelVolume = double(res.inside) * g.h * g.h * g.h;
+    return res;
+}
+
+void voxelVotes(const TriMesh& mesh, const Grid& g, const std::vector<uint32_t>* const triSubset[3], std::vector<uint8_t>& votes) {
+    const int n[3] = {g.nx, g.ny, g.nz};
+    votes.assign(g.numElems(), 0);
 
     // Sample points are voxel centres moved by a tiny irrational-ish fraction of h, so a ray
     // never passes exactly through a mesh vertex or along an edge of axis-aligned geometry.
@@ -80,7 +93,9 @@ VoxelizeResult voxelizeOnGrid(const TriMesh& mesh, const Grid& grid) {
         const int ua = (axis + 1) % 3, va = (axis + 2) % 3;
         const int nu = n[ua], nv = n[va];
         cross.clear();
-        for (const auto& tri : mesh.tris) {
+        const size_t nt = triSubset ? triSubset[axis]->size() : mesh.tris.size();
+        for (size_t ti = 0; ti < nt; ++ti) {
+            const auto& tri = mesh.tris[triSubset ? (*triSubset[axis])[ti] : ti];
             const double* p0 = mesh.verts[tri[0]].data();
             const double* p1 = mesh.verts[tri[1]].data();
             const double* p2 = mesh.verts[tri[2]].data();
@@ -128,15 +143,6 @@ VoxelizeResult voxelizeOnGrid(const TriMesh& mesh, const Grid& grid) {
             q = qe;
         }
     }
-
-    res.cls.assign(ne, Outside);
-    for (size_t e = 0; e < ne; ++e) {
-        if (votes[e] >= 2) { res.cls[e] = Design; ++res.inside; }
-        if (votes[e] == 1 || votes[e] == 2) ++res.disagreements;
-    }
-    res.meshVolume = mesh.signedVolume();
-    res.voxelVolume = double(res.inside) * g.h * g.h * g.h;
-    return res;
 }
 
 size_t estimateGpuBytes(const Grid& g, int loadCases) {

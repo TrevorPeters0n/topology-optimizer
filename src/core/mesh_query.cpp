@@ -1,8 +1,10 @@
 #include "mesh_query.h"
 #include "voxelize.h"
+#include "parallel.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <thread>
 
 namespace topopt {
 
@@ -108,7 +110,109 @@ bool MeshDistance::closest(const double p[3], double maxDist, double q[3], doubl
     return true;
 }
 
-std::vector<float> voxelFill(const TriMesh& mesh, const Grid& g, int sub) {
+std::vector<float> voxelFill(const TriMesh& mesh, const Grid& g, int sub, FillStats* stats) {
+    sub = std::max(1, sub);
+    const size_t ne = g.numElems();
+    // 1. Voxel centres. A voxel whose centre is farther than half its diagonal from the
+    //    surface lies entirely on one side of it: its fraction is exactly 0 or 1.
+    std::vector<uint8_t> votes;
+    voxelVotes(mesh, g, nullptr, votes);
+    std::vector<float> fill(ne);
+    for (size_t e = 0; e < ne; ++e) fill[e] = votes[e] >= 2 ? 1.0f : 0.0f;
+    const MeshDistance md(mesh, 2.0 * g.h);
+    const double reach = 0.8661 * g.h; // half the voxel diagonal, sqrt(3)/2 h, rounded up
+    std::vector<uint8_t> boundary(ne, 0);
+    parallelFor(ne, parallelThreads(ne), [&](size_t b, size_t e1, int) {
+        for (size_t e = b; e < e1; ++e) {
+            const int i = int(e % g.nx), j = int((e / g.nx) % g.ny), k = int(e / (size_t(g.nx) * g.ny));
+            const double c[3] = {g.origin[0] + (i + 0.5) * g.h, g.origin[1] + (j + 0.5) * g.h, g.origin[2] + (k + 0.5) * g.h};
+            double q[3];
+            if (md.closest(c, reach, q)) boundary[e] = 1;
+        }
+    });
+    size_t nb = 0;
+    for (uint8_t b : boundary) nb += b;
+
+    // 2. Supersample the boundary voxels, block by block (C^3 voxels per block). Rays along
+    //    axis a in a block only need the triangles whose projection overlaps the block's
+    //    footprint in the plane perpendicular to a: bin triangles by that footprint.
+    const int C = 16;
+    const int nbk[3] = {(g.nx + C - 1) / C, (g.ny + C - 1) / C, (g.nz + C - 1) / C};
+    std::vector<std::vector<uint32_t>> bins[3];
+    for (int a = 0; a < 3; ++a) {
+        const int ua = (a + 1) % 3, va = (a + 2) % 3;
+        bins[a].assign(size_t(nbk[ua]) * nbk[va], {});
+        const double pad = g.h; // generous: the voxelizer does its own exact overlap test
+        for (size_t t = 0; t < mesh.tris.size(); ++t) {
+            double mn[2] = {1e300, 1e300}, mx[2] = {-1e300, -1e300};
+            for (int m = 0; m < 3; ++m) {
+                const auto& v = mesh.verts[mesh.tris[t][m]];
+                mn[0] = std::min(mn[0], v[ua]); mx[0] = std::max(mx[0], v[ua]);
+                mn[1] = std::min(mn[1], v[va]); mx[1] = std::max(mx[1], v[va]);
+            }
+            const int b0u = std::clamp(int(std::floor((mn[0] - pad - g.origin[ua]) / (C * g.h))), 0, nbk[ua] - 1);
+            const int b1u = std::clamp(int(std::floor((mx[0] + pad - g.origin[ua]) / (C * g.h))), 0, nbk[ua] - 1);
+            const int b0v = std::clamp(int(std::floor((mn[1] - pad - g.origin[va]) / (C * g.h))), 0, nbk[va] - 1);
+            const int b1v = std::clamp(int(std::floor((mx[1] + pad - g.origin[va]) / (C * g.h))), 0, nbk[va] - 1);
+            for (int bv = b0v; bv <= b1v; ++bv)
+                for (int bu = b0u; bu <= b1u; ++bu) bins[a][size_t(bu) + size_t(nbk[ua]) * bv].push_back(uint32_t(t));
+        }
+    }
+    std::vector<int> blocks;
+    for (int bz = 0; bz < nbk[2]; ++bz)
+        for (int by = 0; by < nbk[1]; ++by)
+            for (int bx = 0; bx < nbk[0]; ++bx) {
+                bool any = false;
+                for (int k = bz * C; k < std::min(g.nz, (bz + 1) * C) && !any; ++k)
+                    for (int j = by * C; j < std::min(g.ny, (by + 1) * C) && !any; ++j)
+                        for (int i = bx * C; i < std::min(g.nx, (bx + 1) * C); ++i)
+                            if (boundary[g.elem(i, j, k)]) { any = true; break; }
+                if (any) blocks.push_back(bx + nbk[0] * (by + nbk[1] * bz));
+            }
+    const float w = 1.0f / float(sub * sub * sub);
+    const int hw = int(std::clamp<unsigned>(std::thread::hardware_concurrency(), 1u, 16u));
+    const int threads = int(std::min<size_t>(blocks.size(), size_t(hw)));
+    parallelFor(blocks.size(), threads, [&](size_t b0, size_t b1, int) {
+        std::vector<uint8_t> fv;
+        const int gn[3] = {g.nx, g.ny, g.nz};
+        for (size_t bi = b0; bi < b1; ++bi) {
+            const int bl = blocks[bi];
+            const int bc[3] = {bl % nbk[0], (bl / nbk[0]) % nbk[1], bl / (nbk[0] * nbk[1])};
+            int lo[3], cnt[3];
+            Grid fine;
+            for (int a = 0; a < 3; ++a) {
+                lo[a] = bc[a] * C;
+                cnt[a] = std::min(gn[a], lo[a] + C) - lo[a];
+                fine.origin[a] = g.origin[a] + lo[a] * g.h;
+            }
+            fine.nx = cnt[0] * sub; fine.ny = cnt[1] * sub; fine.nz = cnt[2] * sub;
+            fine.h = g.h / sub;
+            const std::vector<uint32_t>* subset[3];
+            for (int a = 0; a < 3; ++a) {
+                const int ua = (a + 1) % 3, va = (a + 2) % 3;
+                subset[a] = &bins[a][size_t(bc[ua]) + size_t(nbk[ua]) * bc[va]];
+            }
+            voxelVotes(mesh, fine, subset, fv);
+            for (int k = 0; k < cnt[2]; ++k)
+                for (int j = 0; j < cnt[1]; ++j)
+                    for (int i = 0; i < cnt[0]; ++i) {
+                        const size_t e = g.elem(lo[0] + i, lo[1] + j, lo[2] + k);
+                        if (!boundary[e]) continue;
+                        int in = 0;
+                        for (int kk = 0; kk < sub; ++kk)
+                            for (int jj = 0; jj < sub; ++jj) {
+                                const size_t row = fine.elem(i * sub, j * sub + jj, k * sub + kk);
+                                for (int ii = 0; ii < sub; ++ii) in += fv[row + ii] >= 2;
+                            }
+                        fill[e] = std::min(1.0f, float(in) * w);
+                    }
+        }
+    });
+    if (stats) { stats->sub = sub; stats->boundaryVoxels = nb; stats->blocks = blocks.size(); }
+    return fill;
+}
+
+std::vector<float> voxelFillDense(const TriMesh& mesh, const Grid& g, int sub) {
     // Limit the number of sample points (one byte each, twice, in the voxelizer).
     while (sub > 1 && double(g.numElems()) * sub * sub * sub > 3.0e8) --sub;
     Grid fine = g;
