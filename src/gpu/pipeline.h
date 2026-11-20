@@ -28,6 +28,8 @@ public:
     const Problem& problem() const { return prob_; }
     size_t numElems() const { return ne_; }
     size_t numInPart() const { return nInPart_; }
+    // Part volume in voxels: the sum of fill fractions (= numInPart() without a fill field).
+    double partVolumeVoxels() const { return partVol_; }
 
     void setDesign(const std::vector<real>& x);   // passive voxels are overwritten (1 / 0)
     std::vector<real> design() const { return x_.download(); }
@@ -49,6 +51,9 @@ public:
     real* x() { return x_.data(); }
     real* xNew() { return xNew_.data(); }
     real* dc() { return dc_.data(); }
+    // d compliance_i / dx for load case i (unweighted), when the settings ask for per-case
+    // compliance gradients (MinVolume with a compliance limit); nullptr otherwise.
+    real* dcCase(int i) { return perCase_ ? dcCase_[i].data() : nullptr; }
     real* dv() { return dv_.data(); }
     const uint8_t* cls() const { return cls_.data(); }
     Dims dims() const { return dims_; }
@@ -62,8 +67,13 @@ private:
     Dims dims_{};
     real R_ = 0; // filter radius in voxels
     DeviceBuffer<uint8_t> cls_;
+    double partVol_ = 0;
+    DeviceBuffer<real> fill_, fillOverVol_;   // partial-volume model only (Problem::fill)
+    const real* fillPtr() const { return fill_.size() ? fill_.data() : nullptr; }
     DeviceBuffer<real> x_, xNew_, xTilde_, xPhys_, dc_, dv_, invW_, tmp_;
     std::vector<DeviceBuffer<double>> f_, u_; // per load case, double
+    bool perCase_ = false;
+    std::vector<DeviceBuffer<real>> dcCase_;  // per load case (MinVolume with a compliance limit)
     // stress constraint only
     DeviceBuffer<real> sig_, gS_;
     std::vector<DeviceBuffer<double>> lam_;   // adjoint per load case (warm start)

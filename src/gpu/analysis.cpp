@@ -24,7 +24,7 @@ Analysis analyzeDensity(const Problem& problem, const OptSettings& settings, con
     Analysis a;
     a.objective = ev.objective;
     a.volumeFraction = ev.volume;
-    a.materialVolume = ev.volume * double(pipe.numInPart()) * g.h * g.h * g.h;
+    a.materialVolume = ev.volume * pipe.partVolumeVoxels() * g.h * g.h * g.h;
     a.massGrams = problem.material.density > 0 ? a.materialVolume * problem.material.density / 1000.0 : 0.0;
     const size_t nc = problem.cases.size();
     a.cases.resize(nc);

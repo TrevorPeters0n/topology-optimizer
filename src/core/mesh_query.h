@@ -4,6 +4,7 @@
 #pragma once
 #include "grid.h"
 #include "mesh.h"
+#include "problem.h"
 #include <vector>
 
 namespace topopt {
@@ -37,6 +38,12 @@ std::vector<float> voxelFill(const TriMesh& mesh, const Grid& grid, int sub = 8,
 // supersampled at once, with sub reduced so that at most 3e8 sample points are
 // classified (about 0.6 GB of host memory while it runs).
 std::vector<float> voxelFillDense(const TriMesh& mesh, const Grid& grid, int sub = 8);
+
+// Switch a problem built from `mesh` to the partial-volume model: Problem::fill =
+// voxelFill(mesh), and voxels that are partly inside but whose centre is outside
+// join the design space (as Design voxels). Every in-part voxel keeps a fraction
+// of at least 1/512 so no in-part voxel has exactly zero stiffness.
+void applyPartialVolume(Problem& problem, const TriMesh& mesh, int sub = 8);
 
 // Smooth indicator of "inside the mesh" at voxel centres:
 //   clamp(0.5 + signedDistance / (2 h), 0, 1)

@@ -15,22 +15,28 @@ double now() {
 Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, InitialDensitySource* init) : set_(settings) {
     pipe_.reset(new Pipeline(problem, settings));
     const size_t ne = pipe_->numElems();
-    size_t nSolid = 0;
+    // Volumes in voxels (fill-weighted with the partial-volume model; plain counts otherwise).
+    double nSolid = 0, nDesign = 0;
     for (size_t e = 0; e < ne; ++e) {
-        if (problem.cls[e] == Design) designIdx_.push_back(uint32_t(e));
-        if (problem.cls[e] == Solid) ++nSolid;
+        if (problem.cls[e] == Design) { designIdx_.push_back(uint32_t(e)); nDesign += problem.fillAt(e); }
+        if (problem.cls[e] == Solid) nSolid += problem.fillAt(e);
     }
     if (designIdx_.empty()) throw std::runtime_error("Optimizer: no design voxels");
-    const double minFrac = double(nSolid) / double(pipe_->numInPart());
-    if (set_.volfrac <= minFrac)
+    const bool minVol = set_.formulation == Formulation::MinVolume;
+    const double minFrac = nSolid / pipe_->partVolumeVoxels();
+    if (!minVol && set_.volfrac <= minFrac)
         throw std::runtime_error("Optimizer: the keep-solid regions alone exceed the volume fraction limit");
 
     std::vector<float> x0(ne, 0.f);
     if (init) {
         init->fill(problem, settings, x0);
+    } else if (minVol) {
+        // Minimum volume starts from the full design space: feasible whenever the
+        // limits can be met at all (docs/THEORY.md section 13).
+        std::fill(x0.begin(), x0.end(), 1.0f);
     } else {
         // Uniform start that meets the volume limit exactly, accounting for keep-solid voxels.
-        const double v = (set_.volfrac * double(pipe_->numInPart()) - double(nSolid)) / double(designIdx_.size());
+        const double v = (set_.volfrac * pipe_->partVolumeVoxels() - nSolid) / nDesign;
         std::fill(x0.begin(), x0.end(), float(std::clamp(v, 0.0, 1.0)));
     }
     xHost_.assign(x0.begin(), x0.end());
@@ -40,15 +46,46 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
     penal_ = set_.penalStart;
     // Projection is off (identity) until the SIMP continuation has finished.
     beta_ = (set_.betaMax > 0 && penal_ >= set_.penalEnd) ? set_.betaStart : 0.0;
+    std::vector<int> activeCases;
+    for (size_t i = 0; i < problem.cases.size(); ++i)
+        if (problem.cases[i].enabled && problem.cases[i].weight != 0.0) activeCases.push_back(int(i));
     if (set_.stressConstraint) {
         if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("The stress constraint needs the MMA optimizer.");
         if (!(set_.stressLimit > 0)) throw std::runtime_error("The stress constraint needs a positive stress limit [MPa].");
-        for (size_t i = 0; i < problem.cases.size(); ++i)
-            if (problem.cases[i].enabled && problem.cases[i].weight != 0.0) stressCases_.push_back(int(i));
-        if (stressCases_.size() > 15) throw std::runtime_error("The stress constraint supports at most 15 load cases.");
+        stressCases_ = activeCases;
         stressNorm_.assign(stressCases_.size(), 0.0);
     }
-    if (set_.optimizer == OptimizerKind::MMA) mma_.reset(new MMA(int(designIdx_.size()), 1 + int(stressCases_.size())));
+    // Constraint list. MinCompliance: volume first, then one stress constraint per load case
+    // (this order is what the earlier versions used). MinVolume: stress, then compliance.
+    if (!minVol) cons_.push_back(Con{Con::Volume, -1, -1});
+    for (size_t k = 0; k < stressCases_.size(); ++k) cons_.push_back(Con{Con::Stress, stressCases_[k], int(k)});
+    if (minVol) {
+        if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("Minimum volume needs the MMA optimizer.");
+        if (set_.complianceLimit > 0)
+            for (int i : activeCases) cons_.push_back(Con{Con::Compliance, i, -1});
+        if (cons_.empty())
+            throw std::runtime_error("Minimum volume needs a stress limit and/or a compliance limit; without one the optimum is an empty design.");
+    }
+    if (cons_.size() > 16) throw std::runtime_error("MMA supports at most 16 constraints (fewer load cases, or no compliance limit).");
+    if (set_.optimizer == OptimizerKind::MMA) {
+        const int m = int(cons_.size());
+        if (set_.mmaOnGpu) {
+            gmma_.reset(new GpuMMA(designIdx_.size(), m));
+            designIdxDev_.resize(designIdx_.size());
+            designIdxDev_.upload(designIdx_);
+        } else {
+            mma_.reset(new MMA(int(designIdx_.size()), m));
+        }
+    }
+}
+
+// Minimum volume with a stress limit diverges at the usual move limit of 0.2: the stress grows
+// roughly like rho^(q-p) as material is removed, MMA's convex approximation of it is poor over
+// such a step, and once the limit is overshot by a factor of 5-10 the design never recovers
+// (measured on the L-bracket: volume 1 -> 0.1 in 8 iterations, peak 40x the limit, then NaN).
+// At 0.05 the peak tracks the limit from the first iterations (docs/MILESTONES.md).
+double Optimizer::moveLimit() const {
+    return set_.formulation == Formulation::MinVolume ? std::min(set_.move, 0.05) : set_.move;
 }
 
 bool Optimizer::continuationDone() const {
@@ -72,47 +109,118 @@ void Optimizer::updateOC() {
     deviceCopy(p.x(), p.xNew(), ne * sizeof(real));
 }
 
+// Constraint values g_i (<= 0 is feasible), objective / constraint gradient divisors, and the
+// adaptive stress normalization. Shared by the CPU and GPU paths so both run the same iteration.
+std::vector<double> Optimizer::constraintValues(const EvalResult& r, std::vector<double>& div) {
+    const size_t m = cons_.size();
+    std::vector<double> g(m);
+    div.assign(m, 1.0);
+    for (size_t c = 0; c < m; ++c) {
+        const Con& k = cons_[c];
+        if (k.kind == Con::Volume) {
+            g[c] = r.volume / set_.volfrac - 1.0;
+            div[c] = set_.volfrac;
+        } else if (k.kind == Con::Compliance) {
+            g[c] = r.compliance[k.lc] / set_.complianceLimit - 1.0;
+            div[c] = set_.complianceLimit;
+        } else {
+            const double PN = r.stressPN[k.lc], smax = r.stressMax[k.lc];
+            // Adaptive normalization: the p-norm over-estimates the maximum by a factor that depends
+            // on the design; c tracks max/PN from the previous iterations (damped), and is treated
+            // as a constant when differentiating.
+            const double ratio = PN > 0 ? smax / PN : 1.0;
+            // Once continuation has finished the update is damped harmonically, alpha_k = alpha * 10 / (10 + k):
+            // with a constant alpha the constraint itself keeps moving and MMA settles into a small limit
+            // cycle (measured on the L-bracket: period 5, 0.05 % in compliance) instead of converging.
+            const double alpha = set_.stressAlpha * (continuationDone() ? 10.0 / (10.0 + itersAtFinal_) : 1.0);
+            double& cn = stressNorm_[k.k];
+            cn = cn == 0 ? ratio : alpha * ratio + (1 - alpha) * cn;
+            g[c] = cn * PN / set_.stressLimit - 1.0;
+            div[c] = 0; // stress rows are scaled on the host (multiplied by cn / limit)
+        }
+    }
+    return g;
+}
+
+double Optimizer::objectiveDivisor(const EvalResult& r) {
+    if (set_.formulation == Formulation::MinVolume) return 1.0; // volume fraction is already O(1)
+    if (objScale_ == 0) objScale_ = r.objective > 0 ? r.objective : 1.0;
+    return objScale_;
+}
+
 void Optimizer::updateMMA(const EvalResult& r) {
+    if (gmma_) { updateMMAGpu(r); return; }
     Pipeline& p = *pipe_;
     const size_t ne = p.numElems();
     const int n = int(designIdx_.size());
-    std::vector<real> dc(ne), dv(ne);
+    const bool minVol = set_.formulation == Formulation::MinVolume;
+    std::vector<real> dc(ne), dv(ne), tmp(ne);
     deviceDownload(dc.data(), p.dc(), ne * sizeof(real));
     deviceDownload(dv.data(), p.dv(), ne * sizeof(real));
-    if (objScale_ == 0) objScale_ = r.objective > 0 ? r.objective : 1.0;
-    const int m = 1 + int(stressCases_.size());
+    const double odiv = objectiveDivisor(r);
+    std::vector<double> div;
+    const std::vector<double> g = constraintValues(r, div);
+    const int m = int(cons_.size());
     std::vector<double> x(n), df0(n), xmin(n, 0.0), xmax(n, 1.0);
-    std::vector<std::vector<double>> dg(m, std::vector<double>(n));
+    std::vector<std::vector<double>> dg(m, std::vector<double>(n, 0.0));
+    const std::vector<real>& obj = minVol ? dv : dc;
     for (int j = 0; j < n; ++j) {
         const uint32_t e = designIdx_[j];
         x[j] = xHost_[e];
-        df0[j] = double(dc[e]) / objScale_;
-        dg[0][j] = double(dv[e]) / set_.volfrac;
+        df0[j] = double(obj[e]) / odiv;
     }
-    std::vector<double> g(m);
-    g[0] = r.volume / set_.volfrac - 1.0;
-    for (size_t k = 0; k < stressCases_.size(); ++k) {
-        const int i = stressCases_[k];
-        const double PN = r.stressPN[i], smax = r.stressMax[i];
-        // Adaptive normalization: the p-norm over-estimates the maximum by a factor that depends
-        // on the design; c tracks max/PN from the previous iterations (damped), and is treated
-        // as a constant when differentiating.
-        const double ratio = PN > 0 ? smax / PN : 1.0;
-        // Once continuation has finished the update is damped harmonically, alpha_k = alpha * 10 / (10 + k):
-        // with a constant alpha the constraint itself keeps moving and MMA settles into a small limit
-        // cycle (measured on the L-bracket: period 5, 0.05 % in compliance) instead of converging.
-        const double alpha = set_.stressAlpha * (continuationDone() ? 10.0 / (10.0 + itersAtFinal_) : 1.0);
-        stressNorm_[k] = stressNorm_[k] == 0 ? ratio : alpha * ratio + (1 - alpha) * stressNorm_[k];
-        g[1 + k] = stressNorm_[k] * PN / set_.stressLimit - 1.0;
-        const std::vector<real>& ds = r.dStress[i];
-        const double sc = stressNorm_[k] / set_.stressLimit;
-        if (ds.size() == ne)
-            for (int j = 0; j < n; ++j) dg[1 + k][j] = sc * double(ds[designIdx_[j]]);
+    for (int c = 0; c < m; ++c) {
+        const Con& k = cons_[c];
+        if (k.kind == Con::Volume) {
+            for (int j = 0; j < n; ++j) dg[c][j] = double(dv[designIdx_[j]]) / div[c];
+        } else if (k.kind == Con::Compliance) {
+            deviceDownload(tmp.data(), p.dcCase(k.lc), ne * sizeof(real));
+            for (int j = 0; j < n; ++j) dg[c][j] = double(tmp[designIdx_[j]]) / div[c];
+        } else {
+            const std::vector<real>& ds = r.dStress[k.lc];
+            const double sc = stressNorm_[k.k] / set_.stressLimit;
+            if (ds.size() == ne)
+                for (int j = 0; j < n; ++j) dg[c][j] = sc * double(ds[designIdx_[j]]);
+        }
     }
-    mma_->update(x, df0, g, dg, xmin, xmax, set_.move);
+    mma_->update(x, df0, g, dg, xmin, xmax, moveLimit());
     std::vector<real> xn = xHost_;
     for (int j = 0; j < n; ++j) xn[designIdx_[j]] = real(x[j]);
     deviceUpload(p.x(), xn.data(), ne * sizeof(real));
+}
+
+void Optimizer::updateMMAGpu(const EvalResult& r) {
+    Pipeline& p = *pipe_;
+    const size_t ne = p.numElems();
+    const size_t n = designIdx_.size();
+    const bool minVol = set_.formulation == Formulation::MinVolume;
+    const double odiv = objectiveDivisor(r);
+    std::vector<double> div;
+    const std::vector<double> g = constraintValues(r, div);
+    GpuMMA& M = *gmma_;
+    // x is re-read from the pipeline's design buffer (rounded to `real`), exactly as the CPU
+    // path does, so both paths run the same iteration.
+    const uint32_t* idx = designIdxDev_.data();
+    mmaGather(n, idx, p.x(), 1.0, M.x());
+    mmaGather(n, idx, minVol ? p.dv() : p.dc(), odiv, M.df0dx());
+    for (size_t c = 0; c < cons_.size(); ++c) {
+        const Con& k = cons_[c];
+        double* row = M.dfdx() + c * n;
+        if (k.kind == Con::Volume) {
+            mmaGather(n, idx, p.dv(), div[c], row);
+        } else if (k.kind == Con::Compliance) {
+            mmaGather(n, idx, p.dcCase(k.lc), div[c], row);
+        } else {
+            const std::vector<real>& ds = r.dStress[k.lc];
+            const double sc = stressNorm_[k.k] / set_.stressLimit;
+            std::vector<double> h(n, 0.0);
+            if (ds.size() == ne)
+                for (size_t j = 0; j < n; ++j) h[j] = sc * double(ds[designIdx_[j]]);
+            deviceUpload(row, h.data(), n * sizeof(double));
+        }
+    }
+    M.update(g, 0.0, 1.0, moveLimit());
+    mmaScatter(n, idx, M.x(), p.x());
 }
 
 bool Optimizer::step(IterInfo& info) {
@@ -155,11 +263,14 @@ bool Optimizer::step(IterInfo& info) {
     if (contDone && set_.tolObjective > 0 && info.stopReason.empty() && history_.size() >= 5) {
         // Plateau: objective varied by less than tolObjective (relative) over the last 5
         // iterations, all of which ran at the final continuation parameters.
-        double lo = r.objective, hi = r.objective;
+        // The plateau is judged on what is being minimized: compliance, or the volume fraction.
+        const bool mv = set_.formulation == Formulation::MinVolume;
+        auto f = [mv](const IterInfo& h) { return mv ? h.volume : h.objective; };
+        double lo = mv ? r.volume : r.objective, hi = lo;
         bool sameParams = true;
         for (size_t k = history_.size() - 5; k < history_.size(); ++k) {
-            lo = std::min(lo, history_[k].objective);
-            hi = std::max(hi, history_[k].objective);
+            lo = std::min(lo, f(history_[k]));
+            hi = std::max(hi, f(history_[k]));
             sameParams = sameParams && history_[k].penal == penal_ && history_[k].beta == beta_;
         }
         if (sameParams && (hi - lo) <= set_.tolObjective * std::abs(hi)) info.stopReason = "objective plateau";

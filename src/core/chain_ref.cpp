@@ -58,11 +58,11 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
     const size_t ne = g.numElems(), nn = g.numNodes();
     RefEval res;
     std::vector<double> x = xIn;
-    size_t nInPart = 0;
+    double nInPart = 0; // part volume in voxels: sum of fill fractions (= count without fill)
     for (size_t e = 0; e < ne; ++e) {
         if (prob.cls[e] == Solid) x[e] = 1;
         else if (prob.cls[e] != Design) x[e] = 0;
-        nInPart += prob.cls[e] != Outside;
+        if (prob.cls[e] != Outside) nInPart += prob.fillAt(e);
     }
     double R = set.rmin / g.h;
     if (R <= 0) R = 1e-3;
@@ -81,13 +81,13 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
                 dproj[e] = beta * (1 - t * t) / den;
             } else { xp[e] = xt[e]; dproj[e] = 1; }
         } else xp[e] = (c == Solid) ? 1.0 : 0.0;
-        if (c != Outside) res.volume += xp[e];
+        if (c != Outside) res.volume += prob.fillAt(e) * xp[e];
     }
-    res.volume /= double(nInPart);
+    res.volume /= nInPart;
 
     const double E0H = prob.material.E * g.h, EminH = set.eminRatio * E0H;
     std::vector<double> Eh(ne);
-    for (size_t e = 0; e < ne; ++e) Eh[e] = prob.cls[e] == Outside ? 0.0 : EminH + std::pow(xp[e], penal) * (E0H - EminH);
+    for (size_t e = 0; e < ne; ++e) Eh[e] = prob.cls[e] == Outside ? 0.0 : prob.fillAt(e) * (EminH + std::pow(xp[e], penal) * (E0H - EminH));
 
     const KE24 ke = elementStiffness(prob.material.nu);
     std::vector<double> dcPhys(ne, 0.0);
@@ -117,7 +117,7 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
                     double w = 0;
                     for (int r = 0; r < 24; ++r)
                         for (int cidx = 0; cidx < 24; ++cidx) w += ue[r] * ke[r * 24 + cidx] * ue[cidx];
-                    const double dE = (penal == 1.0 ? 1.0 : penal * std::pow(xp[e], penal - 1)) * (E0H - EminH);
+                    const double dE = prob.fillAt(e) * ((penal == 1.0 ? 1.0 : penal * std::pow(xp[e], penal - 1)) * (E0H - EminH));
                     dcPhys[e] -= lc.weight * dE * w;
                 }
     }
@@ -131,7 +131,7 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
         const double E0 = prob.material.E, nu = prob.material.nu;
         const double lam = E0 * nu / ((1 + nu) * (1 - 2 * nu)), mu = E0 / (2 * (1 + nu));
         const double fq = 0.25 / g.h, P = set.stressP, q = set.stressQ;
-        auto included = [&](size_t e) { return prob.cls[e] != Outside && !(set.stressExcludeSolid && prob.cls[e] == Solid) && xp[e] > 0; };
+        auto included = [&](size_t e) { return prob.cls[e] != Outside && !(set.stressExcludeSolid && prob.cls[e] == Solid) && xp[e] > 0 && prob.fillAt(e) >= 0.5; };
         // Solid-material stress at the centroid of element (ei,ej,ek) for displacement u.
         auto stressAt = [&](const std::vector<double>& u, int ei, int ej, int ek, double sg[6]) {
             double e6[6] = {0, 0, 0, 0, 0, 0};
@@ -208,7 +208,7 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
                 }
                 double w = 0;
                 for (int rr = 0; rr < 24; ++rr) for (int cc = 0; cc < 24; ++cc) w += le[rr] * ke[rr * 24 + cc] * ue[cc];
-                const double dE = (penal == 1.0 ? 1.0 : penal * std::pow(xp[e], penal - 1)) * (E0H - EminH);
+                const double dE = prob.fillAt(e) * ((penal == 1.0 ? 1.0 : penal * std::pow(xp[e], penal - 1)) * (E0H - EminH));
                 double expl = 0;
                 if (sig[e] > 0) expl = std::pow(sig[e] / PN, P - 1) * q * sig[e] / xp[e];
                 dsPhys[i][e] = expl - dE * w;
@@ -230,7 +230,7 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
         std::vector<double> a(ne), b(ne);
         for (size_t e = 0; e < ne; ++e) {
             a[e] = dcPhys[e] * dproj[e];
-            b[e] = dproj[e] / double(nInPart);
+            b[e] = dproj[e] * prob.fillAt(e) / nInPart;
         }
         res.dc = filt.transpose(a);
         res.dv = filt.transpose(b);

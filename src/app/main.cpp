@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -60,7 +61,7 @@ double nowSeconds() { return std::chrono::duration<double>(std::chrono::steady_c
 
 // ---------------------------------------------------------------- optimizer thread
 
-struct IterRow { int iter; double objective, volume, change, penal, beta, seconds; int pcg; double stress; };
+struct IterRow { int iter; double objective, volume, change, penal, beta, seconds; int pcg; double stress; double maxCaseCompliance = 0; };
 
 // Per-load-case numbers shown in the results table (copied out of gpu::Analysis so the UI
 // code does not depend on the GPU headers).
@@ -197,7 +198,7 @@ struct Runner {
                 std::vector<gpu::real> d;
                 if (preview) d = opt.pipeline().physicalDensity();
                 std::lock_guard<std::mutex> lk(mu);
-                hist.push_back(IterRow{info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters, info.stressMax});
+                { double mc = 0; for (double c : info.compliance) mc = std::max(mc, c); hist.push_back(IterRow{info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters, info.stressMax, mc}); }
                 if (preview) { rho.assign(d.begin(), d.end()); rhoDirty = true; }
             }
             opt.evaluateCurrent(); // refresh filtered / physical density of the final design
@@ -290,6 +291,7 @@ struct App {
     int forceMode = 0;                  // 0 vector, 1 push along -normal, 2 pull along +normal
     double forceVec[3] = {0, 0, -100};
     double forceMag = 100;
+    double pressure = 0.1;              // [MPa] for "Add pressure"
     bool alsoKeepSolid = true;
     double keepDepth = 2.0;
     // voxels
@@ -326,6 +328,11 @@ struct App {
     float stressScale = 0;              // colour-scale maximum for von Mises [MPa]; 0 = automatic
     TriMesh resultMesh;
     std::vector<std::array<float, 3>> resultNormals;
+    // The result surface is extracted on a worker thread (0.6 s at 2 M voxels, longer with
+    // smoothing): buildResultBuffer() only asks for it, pumpResultMesh() starts and collects jobs.
+    struct MeshResult { TriMesh mesh; std::vector<std::array<float, 3>> normals; };
+    std::future<MeshResult> meshJob;
+    bool meshWanted = false;
     int smoothIters = 10;
     char exportPath[1024] = "";
     std::string exportedPath;
@@ -354,7 +361,7 @@ void faceColours(const App& app, std::vector<const float*>& col) {
     auto paint = [&](ItemKind kind, const float* c) {
         for (const SetupItem& it : app.items) {
             if (it.kind != kind) continue;
-            if ((kind == ItemKind::Support || kind == ItemKind::Force) && it.loadCase != app.activeCase) continue;
+            if (isLoadCaseItem(kind) && it.loadCase != app.activeCase) continue;
             for (uint32_t f : it.faces) if (f < col.size()) col[f] = c;
         }
     };
@@ -362,6 +369,7 @@ void faceColours(const App& app, std::vector<const float*>& col) {
     paint(ItemKind::KeepSolid, kColSolid);
     paint(ItemKind::Support, kColSupport);
     paint(ItemKind::Force, kColForce);
+    paint(ItemKind::Pressure, kColForce);
     for (uint32_t f : app.selection) if (f < col.size()) col[f] = kColSelected;
 }
 
@@ -566,21 +574,48 @@ void colourResult(App& app) {
 
 // Extracts the result surface. While a run is in progress it is the isosurface of the
 // physical density; once the final fields exist it is exactly the surface that Export writes
-// (filtered density, keep-solid forced solid, Taubin smoothing).
-void buildResultBuffer(App& app) {
-    const Grid& g = app.resultGrid;
-    if (app.haveAnalysis && app.rhoFilt.size() == g.numElems()) {
-        Problem tmp;
-        tmp.grid = g;
-        tmp.cls = app.resultCls;
-        app.resultMesh = exportSurface(tmp, app.rhoFilt, app.isoLevel, app.smoothIters, app.partRamp.size() == g.numElems() ? &app.partRamp : nullptr);
-    } else if (app.rho.size() == g.numElems()) {
-        app.resultMesh = extractIsosurface(g, app.rho, app.isoLevel);
-    } else {
-        return;
+// (filtered density, keep-solid forced solid, Taubin smoothing). The work runs on a worker
+// thread; this only records that a new surface is wanted (see pumpResultMesh).
+void buildResultBuffer(App& app) { app.meshWanted = true; }
+
+// Collects a finished surface job (uploading it, which needs the GL thread) and starts the next
+// one with the inputs as they are now. wait = block until the surface is current (scripted runs).
+void pumpResultMesh(App& app, bool wait = false) {
+    for (;;) {
+        if (app.meshJob.valid() && (wait || app.meshJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) {
+            App::MeshResult r = app.meshJob.get();
+            app.resultMesh = std::move(r.mesh);
+            app.resultNormals = std::move(r.normals);
+            colourResult(app);
+        }
+        if (!app.meshWanted || app.meshJob.valid()) return;
+        app.meshWanted = false;
+        const Grid g = app.resultGrid;
+        const float iso = app.isoLevel;
+        const int smooth = app.smoothIters;
+        if (app.haveAnalysis && app.rhoFilt.size() == g.numElems()) {
+            Problem tmp;
+            tmp.grid = g;
+            tmp.cls = app.resultCls;
+            std::vector<float> field = app.rhoFilt;
+            std::vector<float> ramp = app.partRamp.size() == g.numElems() ? app.partRamp : std::vector<float>();
+            app.meshJob = std::async(std::launch::async, [tmp = std::move(tmp), field = std::move(field), ramp = std::move(ramp), iso, smooth] {
+                App::MeshResult r;
+                r.mesh = exportSurface(tmp, field, iso, smooth, ramp.empty() ? nullptr : &ramp);
+                r.normals = vertexNormals(r.mesh);
+                return r;
+            });
+        } else if (app.rho.size() == g.numElems()) {
+            std::vector<float> field = app.rho;
+            app.meshJob = std::async(std::launch::async, [g, field = std::move(field), iso] {
+                App::MeshResult r;
+                r.mesh = extractIsosurface(g, field, iso);
+                r.normals = vertexNormals(r.mesh);
+                return r;
+            });
+        }
+        if (!wait) return;
     }
-    app.resultNormals = vertexNormals(app.resultMesh);
-    colourResult(app);
 }
 
 void refreshFaces(App& app) {
@@ -629,10 +664,11 @@ void saveProjectFiles(App& app, const std::string& file);
 
 void loadProject(App& app, const std::string& file) {
     try {
-        const Setup s = loadSetup(file);
+        Setup s = loadSetup(file);
         app.faceAngle = s.faceAngleDeg;
         loadFile(app, s.geometryPath, true);
         if (!app.haveMesh) return;
+        const std::vector<std::string> faceNotes = rematchFaces(s, app.mesh);
         app.voxelSize = s.voxelSize;
         app.material = s.material;
         app.cases = s.cases.empty() ? std::vector<LoadCaseDef>{LoadCaseDef{}} : s.cases;
@@ -642,6 +678,7 @@ void loadProject(App& app, const std::string& file) {
         std::snprintf(app.projectPath, sizeof(app.projectPath), "%s", file.c_str());
         buildMeshBuffers(app);
         app.status = "Loaded project " + file;
+        for (const std::string& m : faceNotes) app.status += "\n" + m;
         loadSavedResult(app, file);
     } catch (const std::exception& e) {
         app.status = std::string("Error: ") + e.what();
@@ -681,7 +718,7 @@ bool doVoxelize(App& app) {
 // Writes the project file and, if there is a result, the density fields next to it.
 void saveProjectFiles(App& app, const std::string& file) {
     try {
-        saveSetup(file, currentSetup(app));
+        saveSetup(file, currentSetup(app), &app.mesh);
         app.status = "Saved " + file;
         if (app.haveAnalysis && app.rhoPhys.size() == app.resultGrid.numElems()) {
             ResultFields rf;
@@ -827,7 +864,7 @@ bool browseFile(char*, size_t, const char*) { return false; }
 #endif
 
 const char* kindName(ItemKind k) {
-    return k == ItemKind::Support ? "Support" : k == ItemKind::Force ? "Force" : k == ItemKind::KeepSolid ? "Keep solid" : "Keep void";
+    return k == ItemKind::Support ? "Support" : k == ItemKind::Force ? "Force" : k == ItemKind::Pressure ? "Pressure" : k == ItemKind::KeepSolid ? "Keep solid" : "Keep void";
 }
 
 // ---------------------------------------------------------------- UI
@@ -908,7 +945,7 @@ void drawSetupWindow(App& app, float height) {
             app.cases.erase(app.cases.begin() + removeCase);
             for (size_t q = app.items.size(); q-- > 0;) {
                 SetupItem& it = app.items[q];
-                if (it.kind != ItemKind::Support && it.kind != ItemKind::Force) continue;
+                if (!isLoadCaseItem(it.kind)) continue;
                 if (it.loadCase == removeCase) app.items.erase(app.items.begin() + q);
                 else if (it.loadCase > removeCase) --it.loadCase;
             }
@@ -990,6 +1027,16 @@ void drawSetupWindow(App& app, float height) {
             app.selection.clear(); recolour = true;
         }
         ImGui::EndDisabled();
+        ImGui::SetNextItemWidth(110);
+        ImGui::InputDouble("pressure [MPa]", &app.pressure, 0, 0, "%.4g");
+        ImGui::SameLine();
+        if (ImGui::Button("Add pressure") && app.pressure != 0) {
+            SetupItem it; it.kind = ItemKind::Pressure; it.faces = app.selection; it.loadCase = app.activeCase; it.pressure = app.pressure;
+            app.items.push_back(it);
+            if (app.alsoKeepSolid) addKeep(ItemKind::KeepSolid);
+            app.selection.clear(); recolour = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Normal to every selected face, positive pushes on it\n(1 MPa = 1 N/mm^2; works on holes and curved faces).");
 
         ImGui::SeparatorText("Regions (use the depth above)");
         if (ImGui::Button("Keep solid")) { addKeep(ItemKind::KeepSolid); app.selection.clear(); recolour = true; }
@@ -1002,7 +1049,7 @@ void drawSetupWindow(App& app, float height) {
         for (int q = 0; q < int(app.items.size()); ++q) {
             const SetupItem& it = app.items[q];
             ImGui::PushID(1000 + q);
-            const float* c = it.kind == ItemKind::Support ? kColSupport : it.kind == ItemKind::Force ? kColForce : it.kind == ItemKind::KeepSolid ? kColSolid : kColVoid;
+            const float* c = it.kind == ItemKind::Support ? kColSupport : (it.kind == ItemKind::Force || it.kind == ItemKind::Pressure) ? kColForce : it.kind == ItemKind::KeepSolid ? kColSolid : kColVoid;
             ImGui::ColorButton("##c", ImVec4(c[0], c[1], c[2], 1), ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12));
             ImGui::SameLine();
             char line[256];
@@ -1010,6 +1057,8 @@ void drawSetupWindow(App& app, float height) {
                 std::snprintf(line, sizeof(line), "Support %s%s%s, %zu face(s) [%s]", it.fix[0] ? "X" : "", it.fix[1] ? "Y" : "", it.fix[2] ? "Z" : "", it.faces.size(), app.cases[it.loadCase].name.c_str());
             else if (it.kind == ItemKind::Force)
                 std::snprintf(line, sizeof(line), "Force (%.3g, %.3g, %.3g) N, %zu face(s) [%s]", it.force[0], it.force[1], it.force[2], it.faces.size(), app.cases[it.loadCase].name.c_str());
+            else if (it.kind == ItemKind::Pressure)
+                std::snprintf(line, sizeof(line), "Pressure %.4g MPa, %zu face(s) [%s]", it.pressure, it.faces.size(), app.cases[it.loadCase].name.c_str());
             else
                 std::snprintf(line, sizeof(line), "%s %.3g mm deep, %zu face(s)", kindName(it.kind), it.depth, it.faces.size());
             ImGui::TextUnformatted(line);
@@ -1053,7 +1102,9 @@ void drawRunWindow(App& app, float width, float height) {
             const Grid g = voxelGridFor(app.mesh, o, &pad);
             int nCases = 0;
             for (const auto& c : app.cases) nCases += c.enabled;
-            const double mb = estimateGpuBytes(g, std::max(1, nCases)) / 1048576.0;
+            const size_t partVox = size_t(app.meshVolume / (o.h * o.h * o.h));
+            const int mmaM = 1 + (app.opt.stressConstraint ? std::max(1, nCases) : 0);
+            const double mb = estimateGpuBytes(g, std::max(1, nCases), partVox, mmaM) / 1048576.0;
             ImGui::Text("Grid %d x %d x %d = %.2f M voxels", g.nx, g.ny, g.nz, g.numElems() / 1e6);
             ImGui::Text("Part: about %.2f M voxels", app.meshVolume / (o.h * o.h * o.h) / 1e6);
             const ImVec4 col = mb > 3500 ? ImVec4(1, 0.3f, 0.3f, 1) : (mb > 2500 ? ImVec4(1, 0.75f, 0.2f, 1) : ImVec4(0.8f, 0.8f, 0.8f, 1));
@@ -1071,17 +1122,40 @@ void drawRunWindow(App& app, float width, float height) {
 
     if (ImGui::CollapsingHeader("6. Optimization", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::BeginDisabled(running);
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputDouble("volume fraction [-]", &app.opt.volfrac, 0.05, 0.1, "%.2f");
-        app.opt.volfrac = std::clamp(app.opt.volfrac, 0.02, 1.0);
+        int formIdx = app.opt.formulation == Formulation::MinVolume ? 1 : 0;
+        ImGui::SetNextItemWidth(220);
+        if (ImGui::Combo("goal", &formIdx, "Stiffest part at a given volume\0Lightest part within limits\0")) {
+            app.opt.formulation = formIdx == 1 ? Formulation::MinVolume : Formulation::MinCompliance;
+            if (formIdx == 1) { app.opt.optimizer = OptimizerKind::MMA; app.opt.betaMax = 32.0; }
+            if (formIdx == 1 && !app.opt.stressConstraint && !(app.opt.complianceLimit > 0)) app.opt.stressConstraint = true;
+        }
+        const bool minVol = app.opt.formulation == Formulation::MinVolume;
+        if (!minVol) {
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputDouble("volume fraction [-]", &app.opt.volfrac, 0.05, 0.1, "%.2f");
+            app.opt.volfrac = std::clamp(app.opt.volfrac, 0.02, 1.0);
+        } else {
+            ImGui::TextDisabled("Minimizes material, starting from the full part,\nsubject to the stress limit and/or a compliance\nlimit (one or both must be set below).");
+            bool useC = app.opt.complianceLimit > 0;
+            if (ImGui::Checkbox("compliance limit", &useC)) app.opt.complianceLimit = useC ? 1.0 : 0.0;
+            if (useC) {
+                ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+                ImGui::InputDouble("[N mm]", &app.opt.complianceLimit, 0, 0, "%.4g");
+                app.opt.complianceLimit = std::max(app.opt.complianceLimit, 1e-12);
+                ImGui::TextDisabled("Per load case. Compliance = work done by the load;\nfor one point force F it is F x deflection.");
+            }
+        }
         ImGui::SetNextItemWidth(120);
         ImGui::InputDouble("filter radius [mm]", &app.opt.rmin, 0.1, 1.0, "%.3g");
         app.opt.rmin = std::max(app.opt.rmin, 0.0);
         ImGui::SameLine(); ImGui::TextDisabled("= %.1f voxels", app.opt.rmin / app.voxelSize);
         if (app.opt.rmin < 1.5 * app.voxelSize) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "Below 1.5 voxels the filter does little;\n2 or more keeps members resolvable.");
+        ImGui::Checkbox("partial-volume boundary", &app.opt.partialVolume);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Voxels cut by the part's surface get stiffness and volume\nin proportion to how much of them is inside. Removes the\nvoxel staircase at holes and curved faces from the\noptimizer's own stresses (THEORY.md section 14).");
         int optIdx = app.opt.optimizer == OptimizerKind::MMA ? 0 : 1;
         ImGui::SetNextItemWidth(120);
-        if (ImGui::Combo("optimizer", &optIdx, "MMA\0OC (no projection)\0")) {
+        if (!minVol && ImGui::Combo("optimizer", &optIdx, "MMA\0OC (no projection)\0")) {
             app.opt.optimizer = optIdx == 0 ? OptimizerKind::MMA : OptimizerKind::OC;
             app.opt.betaMax = optIdx == 0 ? 32.0 : 0.0; // OC does not settle with sharp projection
         }
@@ -1121,6 +1195,8 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::Separator();
             ImGui::Text("Iteration %d   (%.2f s)", r.iter, r.seconds);
             ImGui::Text("Compliance: %.5g N mm", r.objective);
+            if (app.opt.formulation == Formulation::MinVolume && app.opt.complianceLimit > 0)
+                ImGui::Text("  (largest load case %.5g N mm, limit %.5g)", r.maxCaseCompliance, app.opt.complianceLimit);
             ImGui::Text("Volume fraction: %.4f", r.volume);
             ImGui::Text("Change: %.4f   p = %.2f   beta = %.0f", r.change, r.penal, r.beta);
             ImGui::Text("PCG iterations: %d   GPU buffers: %.0f MB", r.pcg, app.runGpuMB);
@@ -1378,6 +1454,7 @@ int main(int argc, char** argv) {
         while (!glfwWindowShouldClose(win)) {
             glfwPollEvents();
             pollRunner(app);
+            pumpResultMesh(app, !shotPath.empty()); // scripted screenshots wait for the current surface
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
             ImGui::NewFrame();

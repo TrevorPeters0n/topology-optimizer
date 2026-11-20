@@ -270,11 +270,11 @@ __device__ inline double vonMisesOf(const double sg[6]) {
 }
 
 __global__ void kStressRelaxed(Dims d, double h, double lambda, double mu, double q, const uint8_t* __restrict__ cls, int excludeSolid,
-                               const double* __restrict__ u, const real* __restrict__ rho, real* __restrict__ sigma) {
+                               const double* __restrict__ u, const real* __restrict__ rho, const real* __restrict__ fill, real* __restrict__ sigma) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= (long long)d.nx * d.ny * d.nz) return;
     const uint8_t c = cls[e];
-    if (c == 0 || (excludeSolid && c == 2) || !(rho[e] > real(0))) { sigma[e] = 0; return; }
+    if (c == 0 || (excludeSolid && c == 2) || !(rho[e] > real(0)) || (fill && fill[e] < real(0.5))) { sigma[e] = 0; return; }
     const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
     double sg[6];
     centroidStress(d, ei, ej, ek, 0.25 / h, lambda, mu, u, sg);
@@ -334,14 +334,16 @@ __global__ void kElementBilinear(Dims d, const double* __restrict__ a, const dou
 }
 
 __global__ void kStressSens(long long n, const uint8_t* __restrict__ cls, const real* __restrict__ rho, const real* __restrict__ sigma,
-                            const real* __restrict__ w, double PN, double P, double q, real E0H, real EminH, real penal, real* __restrict__ out) {
+                            const real* __restrict__ w, double PN, double P, double q, real E0H, real EminH, real penal,
+                            const real* __restrict__ fill, real* __restrict__ out) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n) return;
     if (cls[e] == 0) { out[e] = 0; return; }
     const double se = double(sigma[e]);
     double expl = 0;
     if (se > 0.0) expl = pow(se / PN, P - 1.0) * q * se / double(rho[e]);
-    const double dE = double((penal == real(1) ? real(1) : penal * pow(rho[e], penal - real(1))) * (E0H - EminH));
+    double dE = double((penal == real(1) ? real(1) : penal * pow(rho[e], penal - real(1))) * (E0H - EminH));
+    if (fill) dE *= double(fill[e]);
     out[e] = real(expl - dE * double(w[e]));
 }
 
@@ -404,19 +406,23 @@ __global__ void kProjectChain(long long n, real beta, real eta, const uint8_t* _
 }
 
 __global__ void kSimp(long long n, const uint8_t* __restrict__ cls, const real* __restrict__ xp, real E0H, real EminH,
-                      real p, real* __restrict__ Eh) {
+                      real p, const real* __restrict__ fill, real* __restrict__ Eh) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n) return;
-    Eh[e] = cls[e] == 0 ? real(0) : EminH + pow(xp[e], p) * (E0H - EminH);
+    real v = cls[e] == 0 ? real(0) : EminH + pow(xp[e], p) * (E0H - EminH);
+    if (fill) v *= fill[e];
+    Eh[e] = v;
 }
 
 __global__ void kAccumSens(long long n, const uint8_t* __restrict__ cls, const real* __restrict__ xp,
-                           const real* __restrict__ w, real E0H, real EminH, real p, real weight, real* __restrict__ dc) {
+                           const real* __restrict__ w, real E0H, real EminH, real p, real weight, const real* __restrict__ fill,
+                           real* __restrict__ dc) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n) return;
     if (cls[e] == 0) return;
     // p x^(p-1); for p == 1 this is exactly 1 (pow(0,0) would be ambiguous).
-    const real dEdx = (p == real(1) ? real(1) : p * pow(xp[e], p - real(1))) * (E0H - EminH);
+    real dEdx = (p == real(1) ? real(1) : p * pow(xp[e], p - real(1))) * (E0H - EminH);
+    if (fill) dEdx *= fill[e];
     dc[e] -= weight * dEdx * w[e];
 }
 
@@ -562,8 +568,9 @@ void elementStress(Dims d, double h, double lambda, double mu, real threshold, c
     kElementStress<<<blocksFor(d.elems()), kThreads>>>(d, h, lambda, mu, threshold, u, rho, vm, dmag);
     checkLaunch("elementStress");
 }
-void stressRelaxed(Dims d, double h, double lambda, double mu, double q, const uint8_t* cls, bool excludeSolid, const double* u, const real* rho, real* sigma) {
-    kStressRelaxed<<<blocksFor(d.elems()), kThreads>>>(d, h, lambda, mu, q, cls, excludeSolid ? 1 : 0, u, rho, sigma);
+void stressRelaxed(Dims d, double h, double lambda, double mu, double q, const uint8_t* cls, bool excludeSolid, const double* u, const real* rho,
+                   const real* fill, real* sigma) {
+    kStressRelaxed<<<blocksFor(d.elems()), kThreads>>>(d, h, lambda, mu, q, cls, excludeSolid ? 1 : 0, u, rho, fill, sigma);
     checkLaunch("stressRelaxed");
 }
 void stressAdjointLoad(Dims d, double h, double lambda, double mu, double q, double P, double PN, const double* u, const real* rho, const real* sigma, double* r) {
@@ -574,8 +581,9 @@ void elementBilinear(Dims d, const double* a, const double* b, real* w) {
     kElementBilinear<<<blocksFor(d.elems()), kThreads>>>(d, a, b, w);
     checkLaunch("elementBilinear");
 }
-void stressSensitivity(size_t n, const uint8_t* cls, const real* rho, const real* sigma, const real* w, double PN, double P, double q, real E0H, real EminH, real penal, real* out) {
-    kStressSens<<<blocksFor(n), kThreads>>>((long long)n, cls, rho, sigma, w, PN, P, q, E0H, EminH, penal, out);
+void stressSensitivity(size_t n, const uint8_t* cls, const real* rho, const real* sigma, const real* w, double PN, double P, double q, real E0H, real EminH, real penal,
+                       const real* fill, real* out) {
+    kStressSens<<<blocksFor(n), kThreads>>>((long long)n, cls, rho, sigma, w, PN, P, q, E0H, EminH, penal, fill, out);
     checkLaunch("stressSensitivity");
 }
 void filterWeights(Dims d, real R, const uint8_t* cls, real* invW) {
@@ -598,12 +606,12 @@ void projectChain(size_t n, real beta, real eta, const uint8_t* cls, const real*
     kProjectChain<<<blocksFor(n), kThreads>>>((long long)n, beta, eta, cls, xt, g);
     checkLaunch("projectChain");
 }
-void simpModulus(size_t n, const uint8_t* cls, const real* xp, real E0H, real EminH, real p, real* Eh) {
-    kSimp<<<blocksFor(n), kThreads>>>((long long)n, cls, xp, E0H, EminH, p, Eh);
+void simpModulus(size_t n, const uint8_t* cls, const real* xp, real E0H, real EminH, real p, const real* fill, real* Eh) {
+    kSimp<<<blocksFor(n), kThreads>>>((long long)n, cls, xp, E0H, EminH, p, fill, Eh);
     checkLaunch("simpModulus");
 }
-void accumulateComplianceSens(size_t n, const uint8_t* cls, const real* xp, const real* w, real E0H, real EminH, real p, real weight, real* dc) {
-    kAccumSens<<<blocksFor(n), kThreads>>>((long long)n, cls, xp, w, E0H, EminH, p, weight, dc);
+void accumulateComplianceSens(size_t n, const uint8_t* cls, const real* xp, const real* w, real E0H, real EminH, real p, real weight, const real* fill, real* dc) {
+    kAccumSens<<<blocksFor(n), kThreads>>>((long long)n, cls, xp, w, E0H, EminH, p, weight, fill, dc);
     checkLaunch("accumulateComplianceSens");
 }
 void ocUpdate(size_t n, const uint8_t* cls, const real* x, const real* dc, const real* dv, real lambda, real move, real* xNew) {

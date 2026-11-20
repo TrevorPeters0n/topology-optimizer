@@ -1,5 +1,6 @@
 #include "mesh_query.h"
 #include "voxelize.h"
+#include "problem.h"
 #include "parallel.h"
 #include <algorithm>
 #include <cmath>
@@ -230,6 +231,15 @@ std::vector<float> voxelFillDense(const TriMesh& mesh, const Grid& g, int sub) {
         }
     for (float& f : fill) f = std::min(f, 1.0f);
     return fill;
+}
+
+void applyPartialVolume(Problem& p, const TriMesh& mesh, int sub) {
+    const std::vector<float> f = voxelFill(mesh, p.grid, sub);
+    p.fill.assign(f.size(), 0.0f);
+    for (size_t e = 0; e < f.size(); ++e) {
+        if (p.cls[e] == Outside && f[e] > 0) p.cls[e] = Design;
+        if (p.cls[e] != Outside) p.fill[e] = std::max(f[e], 1.0f / 512.0f);
+    }
 }
 
 std::vector<float> insideRamp(const TriMesh& mesh, const Grid& g) {

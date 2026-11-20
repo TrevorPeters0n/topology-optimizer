@@ -25,6 +25,18 @@ Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(
     x_.resize(ne_); xNew_.resize(ne_); xTilde_.resize(ne_); xPhys_.resize(ne_);
     dc_.resize(ne_); dv_.resize(ne_); invW_.resize(ne_); tmp_.resize(ne_);
     filterWeights(dims_, R_, cls_.data(), invW_.data());
+    partVol_ = double(nInPart_);
+    if (!prob_.fill.empty()) {
+        if (prob_.fill.size() != ne_) throw std::runtime_error("Pipeline: fill array has wrong size");
+        std::vector<real> f(ne_, real(0));
+        partVol_ = 0;
+        for (size_t e = 0; e < ne_; ++e)
+            if (prob_.cls[e] != Outside) { f[e] = real(prob_.fill[e]); partVol_ += double(f[e]); }
+        if (!(partVol_ > 0)) throw std::runtime_error("Pipeline: fill fractions are all zero");
+        fill_.resize(ne_); fill_.upload(f);
+        for (auto& v : f) v = real(double(v) / partVol_);
+        fillOverVol_.resize(ne_); fillOverVol_.upload(f);
+    }
 
     const size_t nc = prob_.cases.size();
     f_.resize(nc); u_.resize(nc); bcGroup_.assign(nc, -1);
@@ -43,6 +55,11 @@ Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(
         for (size_t k = 0; k < i && bcGroup_[i] < 0; ++k)
             if (prob_.cases[k].fixed == lc.fixed) bcGroup_[i] = bcGroup_[k];
         if (bcGroup_[i] < 0) bcGroup_[i] = groups++;
+    }
+    perCase_ = set_.formulation == Formulation::MinVolume && set_.complianceLimit > 0;
+    if (perCase_) {
+        dcCase_.resize(nc);
+        for (size_t i = 0; i < nc; ++i) dcCase_[i].resize(ne_);
     }
     if (set_.stressConstraint) {
         sig_.resize(ne_); gS_.resize(ne_);
@@ -79,6 +96,7 @@ void Pipeline::stress(int loadCase, double threshold, std::vector<real>& vonMise
 double Pipeline::updatePhysical(double beta, const real* xDevice) {
     filterForward(dims_, R_, cls_.data(), invW_.data(), xDevice ? xDevice : x_.data(), xTilde_.data());
     projectDensity(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), xPhys_.data());
+    if (fill_.size()) return dot(ne_, fill_.data(), xPhys_.data()) / partVol_;
     return sum(ne_, xPhys_.data()) / double(nInPart_);
 }
 
@@ -88,7 +106,7 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
     const real E0H = real(prob_.material.E * g.h);
     const real EminH = real(set_.eminRatio * prob_.material.E * g.h);
     res.volume = updatePhysical(beta);
-    simpModulus(ne_, cls_.data(), xPhys_.data(), E0H, EminH, real(penal), solver_->modulusH());
+    simpModulus(ne_, cls_.data(), xPhys_.data(), E0H, EminH, real(penal), fillPtr(), solver_->modulusH());
     fill(ne_, 0, dc_.data());
 
     const size_t nc = prob_.cases.size();
@@ -117,11 +135,18 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
         res.objective += lc.weight * res.compliance[i];
         if (wantGrad) {
             elementEnergy(dims_, u_[i].data(), tmp_.data());
-            accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(lc.weight), dc_.data());
+            accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(lc.weight), fillPtr(), dc_.data());
+            if (perCase_) {
+                fill(ne_, 0, dcCase_[i].data());
+                accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(1), fillPtr(), dcCase_[i].data());
+                projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), dcCase_[i].data());
+                filterTranspose(dims_, R_, cls_.data(), invW_.data(), dcCase_[i].data(), tmp_.data());
+                deviceCopy(dcCase_[i].data(), tmp_.data(), ne_ * sizeof(real));
+            }
         }
         if (set_.stressConstraint) {
             // Relaxed von Mises, its p-norm (host, double, scaled by the maximum so large exponents cannot overflow) ...
-            stressRelaxed(dims_, g.h, lameL, lameM, set_.stressQ, cls_.data(), set_.stressExcludeSolid, u_[i].data(), xPhys_.data(), sig_.data());
+            stressRelaxed(dims_, g.h, lameL, lameM, set_.stressQ, cls_.data(), set_.stressExcludeSolid, u_[i].data(), xPhys_.data(), fillPtr(), sig_.data());
             const std::vector<real> sg = sig_.download();
             double smax = 0;
             for (real v : sg) smax = std::max(smax, double(v));
@@ -137,7 +162,7 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
                 const SolveStats sa = solver_->solve(rhs_.data(), lam_[i].data());
                 res.pcgIters += sa.iters;
                 elementBilinear(dims_, lam_[i].data(), u_[i].data(), tmp_.data());
-                stressSensitivity(ne_, cls_.data(), xPhys_.data(), sig_.data(), tmp_.data(), PN, set_.stressP, set_.stressQ, E0H, EminH, real(penal), gS_.data());
+                stressSensitivity(ne_, cls_.data(), xPhys_.data(), sig_.data(), tmp_.data(), PN, set_.stressP, set_.stressQ, E0H, EminH, real(penal), fillPtr(), gS_.data());
                 projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), gS_.data());
                 filterTranspose(dims_, R_, cls_.data(), invW_.data(), gS_.data(), tmp_.data());
                 res.dStress[i] = tmp_.download();
@@ -149,7 +174,8 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
         projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), dc_.data());
         filterTranspose(dims_, R_, cls_.data(), invW_.data(), dc_.data(), tmp_.data());
         deviceCopy(dc_.data(), tmp_.data(), ne_ * sizeof(real));
-        fill(ne_, real(1.0 / double(nInPart_)), tmp_.data());
+        if (fillOverVol_.size()) deviceCopy(tmp_.data(), fillOverVol_.data(), ne_ * sizeof(real));
+        else fill(ne_, real(1.0 / double(nInPart_)), tmp_.data());
         projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), tmp_.data());
         filterTranspose(dims_, R_, cls_.data(), invW_.data(), tmp_.data(), dv_.data());
     }

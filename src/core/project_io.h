@@ -12,7 +12,9 @@
 //       "loads":    [ { "box": [...], "total": [Fx,Fy,Fz] }      // N, spread over the selected nodes by tributary size
 //                   | { "box": [...], "per_node": [Fx,Fy,Fz] } ] // N on every selected node
 //   } ],
-//   "settings": { "volfrac": 0.3, "rmin": 1.5, "optimizer": "oc" | "mma", "max_iter": 300, ... }
+//   "settings": { "volfrac": 0.3, "rmin": 1.5, "optimizer": "oc" | "mma", "max_iter": 300, ...,
+//                 "formulation": "min_compliance" | "min_volume", "compliance_limit": 0 (N mm, min_volume),
+//                 "stress_limit": 0 (MPa; > 0 switches the stress constraint on), "mma_on_gpu": true }
 // }
 #pragma once
 #include "problem.h"

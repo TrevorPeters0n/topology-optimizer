@@ -145,7 +145,7 @@ void voxelVotes(const TriMesh& mesh, const Grid& g, const std::vector<uint32_t>*
     }
 }
 
-size_t estimateGpuBytes(const Grid& g, int loadCases) {
+size_t estimateGpuBytes(const Grid& g, int loadCases, size_t designVoxels, int mmaConstraints) {
     // Fine level, per node: double r, p, q (72 B) + float rf, z, mg residual, mg direction (48 B)
     // + inverse diagonal (4 B) + two masks (2 B); per load case double u and f (48 B).
     // Per voxel: 8 float design fields + modulus (36 B) + class (1 B).
@@ -153,7 +153,9 @@ size_t estimateGpuBytes(const Grid& g, int loadCases) {
     const double nodes = double(g.numNodes()), elems = double(g.numElems());
     const double fine = nodes * (72.0 + 48.0 + 4.0 + 2.0 + 48.0 * std::max(1, loadCases)) + elems * 37.0;
     const double coarse = (nodes * (48.0 + 6.0) + elems * 4.0) / 7.0;
-    return size_t(fine + coarse);
+    const double nd = designVoxels == size_t(-1) ? elems : double(designVoxels);
+    const double mma = nd * 8.0 * (15.0 + 2.0 * std::max(1, mmaConstraints));
+    return size_t(fine + coarse + mma);
 }
 
 Problem makeProblem(const VoxelizeResult& vox, const Material& material) {

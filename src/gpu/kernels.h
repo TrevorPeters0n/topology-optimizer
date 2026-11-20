@@ -73,9 +73,10 @@ void elementStress(Dims d, double h, double lambda, double mu, real threshold, c
 
 // ---- stress constraint (docs/THEORY.md section 11) ----
 // sigma[e] = rho^q * solid von Mises at the centroid; 0 for voxels left out of the
-// constraint (outside, rho == 0, and keep-solid voxels if excludeSolid).
+// constraint (outside, rho == 0, keep-solid voxels if excludeSolid, fill < 0.5 if fill is given).
+// `fill` (nullable everywhere below): partial-volume fractions, docs/THEORY.md section 14.
 void stressRelaxed(Dims d, double h, double lambda, double mu, double q, const uint8_t* cls, bool excludeSolid,
-                   const double* u, const real* rho, real* sigma);
+                   const double* u, const real* rho, const real* fill, real* sigma);
 // Adjoint load r = d(p-norm)/du, gathered per node (double), for p-norm value PN and exponent P.
 void stressAdjointLoad(Dims d, double h, double lambda, double mu, double q, double P, double PN, const double* u,
                        const real* rho, const real* sigma, double* r);
@@ -83,7 +84,7 @@ void stressAdjointLoad(Dims d, double h, double lambda, double mu, double q, dou
 void elementBilinear(Dims d, const double* a, const double* b, real* w);
 // out[e] = (sigma/PN)^(P-1) * q * sigma / rho  -  dEh/drho * w[e]      (d p-norm / d physical density)
 void stressSensitivity(size_t n, const uint8_t* cls, const real* rho, const real* sigma, const real* w, double PN, double P,
-                       double q, real E0H, real EminH, real penal, real* out);
+                       double q, real E0H, real EminH, real penal, const real* fill, real* out);
 
 // ---------------------------------------------------------------- design-field kernels (milestone 2)
 // Element classes (uint8 per voxel), see core/problem.h: 0 Outside, 1 Design, 2 Solid, 3 Void.
@@ -103,10 +104,11 @@ void projectDensity(size_t n, real beta, real eta, const uint8_t* cls, const rea
 // g[e] *= d xPhys / d xTilde   (0 on passive voxels)
 void projectChain(size_t n, real beta, real eta, const uint8_t* cls, const real* xTilde, real* g);
 
-// SIMP: Eh = EminH + xPhys^p (E0H - EminH); Outside -> 0.
-void simpModulus(size_t n, const uint8_t* cls, const real* xPhys, real E0H, real EminH, real p, real* Eh);
-// dc[e] += -weight * p xPhys^(p-1) (E0H - EminH) * w[e]     (w = u_e^T KE0 u_e)
-void accumulateComplianceSens(size_t n, const uint8_t* cls, const real* xPhys, const real* w, real E0H, real EminH, real p, real weight, real* dc);
+// SIMP: Eh = fill * (EminH + xPhys^p (E0H - EminH)); Outside -> 0. fill == nullptr: 1.
+void simpModulus(size_t n, const uint8_t* cls, const real* xPhys, real E0H, real EminH, real p, const real* fill, real* Eh);
+// dc[e] += -weight * fill * p xPhys^(p-1) (E0H - EminH) * w[e]     (w = u_e^T KE0 u_e)
+void accumulateComplianceSens(size_t n, const uint8_t* cls, const real* xPhys, const real* w, real E0H, real EminH, real p, real weight,
+                              const real* fill, real* dc);
 
 // OC update on design voxels: xNew = clamp(x * sqrt(-dc / (lambda dv)), move limits, [0,1]).
 void ocUpdate(size_t n, const uint8_t* cls, const real* x, const real* dc, const real* dv, real lambda, real move, real* xNew);

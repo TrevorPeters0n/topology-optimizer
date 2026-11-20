@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
         s.items.push_back(keep);
         s.settings.volfrac = 0.4;
         s.settings.rmin = 2.0;
-        topopt::saveSetup(dir + "/l_bracket.topopt.json", s);
+        topopt::saveSetup(dir + "/l_bracket.topopt.json", s, &stl);
         std::printf("wrote %s/l_bracket.topopt.json\n", dir.c_str());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

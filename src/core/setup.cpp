@@ -1,4 +1,6 @@
 #include "setup.h"
+#include "mesh_query.h"
+#include "supports.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
@@ -246,6 +248,7 @@ FaceVoxelMap::FaceVoxelMap(const TriMesh& mesh, const VoxelizeResult& vox) : mes
                     int base[3] = {i, j, k};
                     if (d % 2) base[axis] += 1;
                     Quad q;
+                    q.dir = uint8_t(d);
                     double centre[3];
                     for (int c = 0; c < 4; ++c) {
                         int n[3] = {base[0], base[1], base[2]};
@@ -325,6 +328,9 @@ std::vector<uint32_t> FaceVoxelMap::voxelsNear(const std::vector<uint32_t>& face
 
 Problem buildProblem(const TriMesh& mesh, const VoxelizeResult& vox, const FaceVoxelMap& map, const Setup& setup, BuildReport* report) {
     Problem p = makeProblem(vox, setup.material);
+    // Partial-volume voxels are added before the regions: keep-solid / keep-void and the support
+    // and load nodes are still taken from the voxel-centre classification (FaceVoxelMap).
+    if (setup.settings.partialVolume) applyPartialVolume(p, mesh);
     const Grid& g = p.grid;
     BuildReport rep;
     rep.items.resize(setup.items.size());
@@ -349,8 +355,8 @@ Problem buildProblem(const TriMesh& mesh, const VoxelizeResult& vox, const FaceV
         }
     for (size_t q = 0; q < setup.items.size(); ++q) {
         const SetupItem& it = setup.items[q];
-        if (it.kind != ItemKind::Support && it.kind != ItemKind::Force) continue;
-        if (it.loadCase < 0 || it.loadCase >= int(p.cases.size())) throw std::runtime_error("A support or force refers to a load case that does not exist.");
+        if (!isLoadCaseItem(it.kind)) continue;
+        if (it.loadCase < 0 || it.loadCase >= int(p.cases.size())) throw std::runtime_error("A support or load refers to a load case that does not exist.");
         LoadCase& lc = p.cases[it.loadCase];
         std::fill(sel.begin(), sel.end(), uint8_t(0));
         for (uint32_t f : it.faces) if (f < sel.size()) sel[f] = 1;
@@ -360,6 +366,26 @@ Problem buildProblem(const TriMesh& mesh, const VoxelizeResult& vox, const FaceV
             for (const auto& qd : map.quads())
                 if (qd.face < sel.size() && sel[qd.face])
                     for (uint32_t n : qd.node) { lc.fixed[n] |= bits; if (!seen[n]) { seen[n] = 1; ++rep.items[q].nodes; } }
+        } else if (it.kind == ItemKind::Pressure) {
+            // Pressure on the voxel model's boundary quads: each quad (area h^2, outward normal
+            // n along an axis) carries -p h^2 n, a quarter to each corner node. The resultant is p
+            // times the projected area of the voxel model's surface (within a voxel row of the true
+            // one; zero for a closed surface); locally the load follows the staircase.
+            std::vector<double> fn(3 * g.numNodes(), 0.0);
+            std::vector<uint8_t> touched(g.numNodes(), 0);
+            for (const auto& qd : map.quads()) {
+                if (qd.face >= sel.size() || !sel[qd.face]) continue;
+                const int axis = qd.dir / 2;
+                const double sgn = (qd.dir % 2) ? 1.0 : -1.0;
+                const double f = -it.pressure * g.h * g.h * sgn * 0.25;
+                for (uint32_t n : qd.node) { fn[3 * n + axis] += f; touched[n] = 1; }
+            }
+            for (size_t n = 0; n < touched.size(); ++n) {
+                if (!touched[n]) continue;
+                ++rep.items[q].nodes;
+                for (int a = 0; a < 3; ++a)
+                    if (fn[3 * n + a] != 0) { lc.load.emplace_back(uint32_t(3 * n + a), fn[3 * n + a]); rep.items[q].appliedForce[a] += fn[3 * n + a]; }
+            }
         } else {
             // Uniform traction over the selected voxel faces: every boundary quad has area h^2
             // and gives a quarter of its share to each corner node.
@@ -379,7 +405,8 @@ Problem buildProblem(const TriMesh& mesh, const VoxelizeResult& vox, const FaceV
                 }
         }
         if (rep.items[q].nodes == 0)
-            throw std::runtime_error(std::string(it.kind == ItemKind::Support ? "A support" : "A force") + " in '" + lc.name + "' maps to no voxel face. Re-select its faces (they change when the geometry or face grouping changes).");
+            throw std::runtime_error(std::string(it.kind == ItemKind::Support ? "A support" : it.kind == ItemKind::Force ? "A force" : "A pressure") + " in '" + lc.name +
+                                     "' maps to no voxel face. Re-select its faces (they change when the geometry or face grouping changes).");
     }
     for (const LoadCase& lc : p.cases) {
         if (!lc.enabled) continue;
@@ -394,13 +421,16 @@ Problem buildProblem(const TriMesh& mesh, const VoxelizeResult& vox, const FaceV
     for (const LoadCase& lc : p.cases) anyEnabled = anyEnabled || lc.enabled;
     if (!anyEnabled) throw std::runtime_error("All load cases are disabled.");
     if (map.unmatched()) rep.warnings.push_back(std::to_string(map.unmatched()) + " voxel faces could not be matched to a mesh face (surface gaps?).");
+    for (std::string& w : supportWarnings(p)) rep.warnings.push_back(std::move(w));
     if (report) *report = std::move(rep);
     return p;
 }
 
 // ---------------------------------------------------------------- project file
 
-void saveSetup(const std::string& path, const Setup& s) {
+void saveSetup(const std::string& path, const Setup& s, const TriMesh* mesh) {
+    std::vector<FaceInfo> infos;
+    if (mesh) infos = faceInfos(*mesh);
     json j;
     j["format"] = "topopt-setup-1";
     // Stored relative to the project file's folder (so the pair can be moved together);
@@ -419,11 +449,23 @@ void saveSetup(const std::string& path, const Setup& s) {
     j["items"] = json::array();
     for (const auto& it : s.items) {
         json ji;
-        ji["kind"] = it.kind == ItemKind::Support ? "support" : it.kind == ItemKind::Force ? "force" : it.kind == ItemKind::KeepSolid ? "keep_solid" : "keep_void";
+        ji["kind"] = it.kind == ItemKind::Support ? "support" : it.kind == ItemKind::Force ? "force" : it.kind == ItemKind::Pressure ? "pressure"
+                   : it.kind == ItemKind::KeepSolid ? "keep_solid" : "keep_void";
         ji["faces"] = it.faces;
         if (it.kind == ItemKind::Support) { ji["load_case"] = it.loadCase; ji["fix"] = {it.fix[0], it.fix[1], it.fix[2]}; }
         else if (it.kind == ItemKind::Force) { ji["load_case"] = it.loadCase; ji["force_N"] = {it.force[0], it.force[1], it.force[2]}; }
+        else if (it.kind == ItemKind::Pressure) { ji["load_case"] = it.loadCase; ji["pressure_MPa"] = it.pressure; }
         else ji["depth_mm"] = it.depth;
+        // Fingerprints: from the mesh if given, else whatever the item carried in.
+        std::vector<FaceInfo> fp;
+        if (!infos.empty()) { for (uint32_t f : it.faces) fp.push_back(f < infos.size() ? infos[f] : FaceInfo{}); }
+        else if (it.fingerprints.size() == it.faces.size()) fp = it.fingerprints;
+        if (!fp.empty()) {
+            json jf = json::array();
+            for (const FaceInfo& f : fp)
+                jf.push_back({{"area_mm2", f.area}, {"centroid", {f.centroid[0], f.centroid[1], f.centroid[2]}}, {"normal", {f.normal[0], f.normal[1], f.normal[2]}}});
+            ji["face_fingerprints"] = jf;
+        }
         j["items"].push_back(ji);
     }
     const OptSettings& o = s.settings;
@@ -431,7 +473,9 @@ void saveSetup(const std::string& path, const Setup& s) {
                      {"max_iter", o.maxIter}, {"penal_end", o.penalEnd}, {"beta_max", o.betaMax}, {"move", o.move},
                      {"tol_change", o.tolChange}, {"tol_objective", o.tolObjective}, {"solver_rtol", o.solverRtol},
                      {"stress_constraint", o.stressConstraint}, {"stress_limit_MPa", o.stressLimit}, {"stress_p", o.stressP},
-                     {"stress_q", o.stressQ}, {"stress_exclude_keep_solid", o.stressExcludeSolid}};
+                     {"stress_q", o.stressQ}, {"stress_exclude_keep_solid", o.stressExcludeSolid},
+                     {"formulation", o.formulation == Formulation::MinVolume ? "min_volume" : "min_compliance"},
+                     {"compliance_limit_Nmm", o.complianceLimit}, {"partial_volume", o.partialVolume}};
     std::ofstream f(path);
     if (!f) throw std::runtime_error("cannot write " + path);
     f << j.dump(2) << '\n';
@@ -458,12 +502,20 @@ Setup loadSetup(const std::string& path) {
     for (const json& ji : j.at("items")) {
         SetupItem it;
         const std::string k = ji.at("kind");
-        it.kind = k == "support" ? ItemKind::Support : k == "force" ? ItemKind::Force : k == "keep_solid" ? ItemKind::KeepSolid : ItemKind::KeepVoid;
+        it.kind = k == "support" ? ItemKind::Support : k == "force" ? ItemKind::Force : k == "pressure" ? ItemKind::Pressure : k == "keep_solid" ? ItemKind::KeepSolid : ItemKind::KeepVoid;
+        it.pressure = ji.value("pressure_MPa", 0.0);
         it.faces = ji.at("faces").get<std::vector<uint32_t>>();
         it.loadCase = ji.value("load_case", 0);
         if (ji.contains("fix")) for (int a = 0; a < 3; ++a) it.fix[a] = ji["fix"][a];
         if (ji.contains("force_N")) for (int a = 0; a < 3; ++a) it.force[a] = ji["force_N"][a];
         it.depth = ji.value("depth_mm", 2.0);
+        if (ji.contains("face_fingerprints") && ji["face_fingerprints"].size() == it.faces.size())
+            for (const json& jf : ji["face_fingerprints"]) {
+                FaceInfo f;
+                f.area = jf.value("area_mm2", 0.0);
+                for (int a = 0; a < 3; ++a) { f.centroid[a] = jf["centroid"][a]; f.normal[a] = jf["normal"][a]; }
+                it.fingerprints.push_back(f);
+            }
         s.items.push_back(it);
     }
     const json jo = j.value("settings", json::object());
@@ -483,7 +535,53 @@ Setup loadSetup(const std::string& path) {
     o.stressP = jo.value("stress_p", o.stressP);
     o.stressQ = jo.value("stress_q", o.stressQ);
     o.stressExcludeSolid = jo.value("stress_exclude_keep_solid", o.stressExcludeSolid);
+    o.formulation = jo.value("formulation", std::string("min_compliance")) == "min_volume" ? Formulation::MinVolume : Formulation::MinCompliance;
+    o.complianceLimit = jo.value("compliance_limit_Nmm", o.complianceLimit);
+    o.partialVolume = jo.value("partial_volume", o.partialVolume);
     return s;
+}
+
+std::vector<std::string> rematchFaces(Setup& s, const TriMesh& mesh) {
+    std::vector<std::string> msgs;
+    const std::vector<FaceInfo> infos = faceInfos(mesh);
+    double lo[3], hi[3];
+    mesh.bounds(lo, hi);
+    const double size = std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2]));
+    auto matches = [&](const FaceInfo& a, const FaceInfo& b) {
+        if (!(a.area > 0) || !(b.area > 0) || std::abs(a.area / b.area - 1) > 0.01) return false;
+        double dc = 0, dn = 0;
+        for (int k = 0; k < 3; ++k) { dc += (a.centroid[k] - b.centroid[k]) * (a.centroid[k] - b.centroid[k]); dn += (a.normal[k] - b.normal[k]) * (a.normal[k] - b.normal[k]); }
+        return std::sqrt(dc) <= 1e-3 * size && std::sqrt(dn) <= 0.01;
+    };
+    const char* kindName[5] = {"support", "force", "keep-solid region", "keep-void region", "pressure"};
+    for (size_t q = 0; q < s.items.size(); ++q) {
+        SetupItem& it = s.items[q];
+        if (it.fingerprints.size() != it.faces.size()) continue;
+        std::vector<uint32_t> faces;
+        std::vector<FaceInfo> fps;
+        for (size_t k = 0; k < it.faces.size(); ++k) {
+            const uint32_t f = it.faces[k];
+            const FaceInfo& want = it.fingerprints[k];
+            if (f < infos.size() && matches(infos[f], want)) { faces.push_back(f); fps.push_back(want); continue; }
+            long long found = -1;
+            for (size_t g = 0; g < infos.size() && found < 0; ++g)
+                if (matches(infos[g], want)) found = (long long)g;
+            char buf[300];
+            if (found >= 0) {
+                std::snprintf(buf, sizeof buf, "The geometry's face order has changed: %s %zu now uses face %lld instead of face %u (same area and position).",
+                              kindName[int(it.kind)], q + 1, found, f);
+                faces.push_back(uint32_t(found));
+                fps.push_back(want);
+            } else {
+                std::snprintf(buf, sizeof buf, "Face %u of %s %zu (area %.4g mm^2 at (%.4g, %.4g, %.4g) mm) is not in the geometry any more; it was removed from the selection. Re-select it.",
+                              f, kindName[int(it.kind)], q + 1, want.area, want.centroid[0], want.centroid[1], want.centroid[2]);
+            }
+            msgs.push_back(buf);
+        }
+        it.faces = std::move(faces);
+        it.fingerprints = std::move(fps);
+    }
+    return msgs;
 }
 
 TriMesh loadSetupGeometry(const Setup& setup) {

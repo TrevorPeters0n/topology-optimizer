@@ -777,3 +777,193 @@ from −0.4 % to −1.6 %, inside the 3 % threshold and still smaller than at 24
 voxels across. The sum of fill fractions of a sphere 20.6 voxels across matches
 the enclosed mesh volume to 2e-5.
 
+
+## MMA on the GPU (HANDOFF item 2)
+
+`src/gpu/mma_gpu.cu` ports every per-variable loop of the MMA update and of its
+interior-point subproblem solver to kernels; the host keeps the control flow
+and the (m+1)×(m+1) Newton solve, statement for statement as in
+`src/core/mma.cpp` (THEORY 6.2). It is the default; `--mma-cpu` /
+`"mma_on_gpu": false` selects the CPU class, which stays as the reference.
+
+`tests/test_mma_gpu.cpp`, tolerance 1e-10 on the iterates (fixed beforehand):
+
+| | max \|x_gpu − x_cpu\| |
+|---|---:|
+| Svanberg toy problem, 60 iterations | 2.9e-15 |
+| separable problem, 2000 variables, 150 iterations | 9.2e-13 |
+| one update of the cantilever 60×20×4 (volume constraint) | 2.8e-14 |
+| same with two more constraints (m = 3) | 1.1e-15 |
+
+Whole optimizations (`topopt_cli bench cantilever 60 4 20`, default settings,
+174 iterations): history and final density file **bit-identical** between GPU
+and CPU MMA. With top3d settings and MMA (no continuation, stops at the 200
+iteration cap without converging; the design change keeps oscillating between
+0.03 and 0.12) the first 97 iterations are identical and from iteration 98 the
+printed objective differs in the sixth digit; the final compliance agrees to
+all printed digits. That run is chaotic in the sense that the design variables
+are rounded to float after every update, so a 1e-12 difference eventually
+flips a rounding; nothing converges there to be compared.
+
+Time per update (separable test problem, including host↔device copies) and
+time per optimization iteration (cantilever, median of iterations 3–12, one
+load case, PCG 7–8 iterations per solve):
+
+| | CPU MMA | GPU MMA |
+|---|---:|---:|
+| update, 512 k variables, m = 1 / 3 | 0.53 / 0.63 s | 0.10 / 0.13 s |
+| update, 2.1 M variables, m = 1 / 3 | 1.59 / 2.25 s | 0.33 / 0.74 s |
+| optimization iteration, 128×64×64 (524 k voxels) | 0.77 s | 0.26 s |
+| optimization iteration, 256×64×128 (2.1 M voxels) | 2.26 s | 0.83 s |
+
+On the L-bracket of `test_stress_opt` (`topopt_cli bench lbracket 96 8 96
+--volfrac 0.4 --rmin 2.5`) the two paths agree to every printed digit for the
+first 28 iterations (22 with the stress limit), then a 1e-7 difference in the
+design change appears: an MMA difference of ~1e-12 has flipped the float
+rounding of a design variable, and the non-convex path amplifies it from
+there. Final results:
+
+| | CPU MMA | GPU MMA |
+|---|---:|---:|
+| compliance only: iterations, compliance | 182, 47.2047 N·mm | 179, 47.2083 N·mm (+0.008 %) |
+| stress limit 4.908 MPa: iterations, compliance | 207, 49.2555 N·mm | 209, 49.2070 N·mm (−0.10 %) |
+| time per iteration (compliance only / stress limit) | 0.172 / 0.262 s | 0.100 / 0.165 s |
+
+This is the size of difference any change of summation order produces on this
+problem; it is not a change of method. How sensitive the stress-limited run
+is: with the CPU path and the limit given as 4.904 MPa instead of 4.908 MPa
+(−0.08 %) it takes 223 iterations and ends at 50.03 N·mm (+1.6 %). The
+milestone 6 table (219 iterations, 49.80 N·mm) was made with the limit
+0.7 × 7.006… computed inside the test, so it is not reproduced exactly by
+either CLI run; the CPU path does reproduce the compliance-only row (182
+iterations, 47.21 N·mm) exactly.
+
+The cost is GPU memory: 15 n + 2 m n doubles (n = design voxels), 80 MB at
+512 k and 300 MB at 2 M voxels with m = 1 (`estimateGpuBytes` now includes
+it). The GPU's double-precision rate (1/64 of single on this card) limits the
+speed-up; the updates are a small part of the iteration now.
+
+## Lightest part that is strong enough (HANDOFF item 3)
+
+`Formulation::MinVolume` (CLI `--min-volume`, app "goal", project
+`"formulation": "min_volume"`): minimize the volume fraction subject to the
+stress p-norm per load case (section 11) and/or a compliance limit per load
+case, starting from the full design space. THEORY section 13.
+
+`tests/test_min_volume.cpp` (tolerances fixed beforehand):
+
+| | measured | criterion |
+|---|---:|---|
+| per-case compliance gradient, CPU vs FD (best step), 2 cases × 2 β | 4.7e-8 … 6.3e-8 | 1e-5 |
+| GPU per-case gradient vs CPU, rel. L2 | 3.8e-8 … 1.1e-7 | 1e-3 |
+| L-bracket a: min compliance at volume 0.4 | 179 its, C₀ = 47.208 N·mm, peak 7.012 MPa | converged |
+| b: min volume, compliance ≤ C₀ (the dual of a) | 185 its, volume 0.3925, C = 47.208 | \|V − 0.4\| ≤ 0.03, C ≤ 1.02 C₀ |
+| c: min volume, peak ≤ 7.012 MPa | 212 its, volume 0.2049, peak 7.014 MPa | V ≤ 0.42, peak ≤ 1.15 × limit |
+
+(b) found a design 1.9 % lighter than (a) with the same compliance (4.5 %
+lighter with the earlier move limit of 0.2): the minimum-compliance run at 0.4
+had stopped in a local optimum. That is the non-convexity of SIMP showing, not
+an error; the duality check passes.
+
+**What went wrong first, and the fix.** Case (c) at first ended with a NaN
+design. With the move limit of 0.2 the volume fell from 1 to 0.11 in eight
+iterations while the peak stress went to 30–400 MPa (limit 7) and never came
+back; the CPU MMA reproduces the same trajectory, so it is not the GPU port.
+Removing material raises the stress roughly like ρ^(q−p), and MMA's convex
+approximation of that over a step of 0.2 is poor; once the limit is overshot
+several-fold the subproblem cannot recover. Starting at p = 3 instead of the
+continuation did not help (same collapse). A move limit of 0.05 did, for both
+start values (L-bracket, 1 mm voxels):
+
+| | p from 1 (default) | p fixed at 3 |
+|---|---:|---:|
+| iterations, stop | 308, objective plateau | 240, objective plateau |
+| volume fraction | 0.2042 | 0.2031 |
+| peak relaxed von Mises (limit 7.012) | 7.019 MPa | 7.020 MPa |
+| time per iteration | 0.19 s | 0.39 s |
+
+So `MinVolume` caps the move limit at 0.05 (`Optimizer::moveLimit`). The
+lightest design meeting the peak stress of the compliance design weighs half as
+much (0.20 vs 0.40): a stiffness-optimal design is far from stress-optimal.
+
+## Partial-volume voxels inside the optimizer (HANDOFF item 5)
+
+`OptSettings::partialVolume` (CLI `--partial-volume` for run-setup, app
+checkbox "partial-volume boundary", setup file `"partial_volume": true`; off by
+default) gives problems built from geometry a fill fraction per voxel
+(`Problem::fill`, `applyPartialVolume`); stiffness and volume are scaled by it
+and voxels less than half inside are left out of the stress constraint. THEORY
+section 14. The CPU reference (`chain_ref.cpp`) has the same model.
+
+`tests/test_partial_volume.cpp`:
+
+| | measured | criterion |
+|---|---:|---|
+| CPU gradients vs FD with a random fill field (compliance, volume, 2 stress p-norms; β = 0 and 4) | ≤ 5.6e-7 at the best step | 1e-5 |
+| GPU vs CPU: objective, volume, p-norms; gradients rel. L2 | ≤ 1.1e-7; ≤ 2.2e-7 | 1e-4 … 1e-6; 1e-3 |
+| fill = 1 everywhere vs no fill field | bit-identical (volume: identical) | bit-identical |
+
+Plate with a hole (plane strain, exact peak 26.93 MPa), the optimizer's own
+stress measure (largest relaxed von Mises at density 1 within three hole radii):
+
+| hole across | partial volume | all-or-nothing | c* partial volume | c* all-or-nothing |
+|---:|---:|---:|---:|---:|
+| 12 | −23.5 % | −21.0 % | 0.91717 | 0.91731 |
+| 16 | −18.3 % | −16.7 % | 0.91721 | 0.91747 |
+| 24 | −13.4 % | −8.1 % | 0.91721 | 0.91727 |
+| 32 | −10.6 % | −3.6 % | 0.91720 | 0.91732 |
+
+The partial-volume values fall smoothly and monotonically, always below the
+exact peak: they are the stress about 0.6–0.7 voxels inside the surface (the
+Kirsch gradient at the hole is −7S/a). One threshold was revised (10 % → 12 %
+at 32 across, reason in the test header). The all-or-nothing values are closer
+here, but for the wrong reason: the staircase adds spurious stress
+concentrations that happen to offset the same depth bias; in the 2D study
+(`diag_stress_hole`) the same measure passes the exact value and keeps growing
+(+2 %, +14 % at 32, 64 across). Compliance (c* = C E / (S² V), resolution
+independent in the continuum) is converged to 3e-5 with partial volume at 12
+voxels across, three times closer than all-or-nothing.
+
+**What this means in practice.** The option makes the optimizer's stress
+measure smooth and predictable at original curved surfaces (it under-reads by
+roughly 1.4-1.7 h/a, relative, at a hole of radius a); it does not make it accurate
+at the surface. The final-part analysis (section 12) remains the number to
+check. Default off, because it changes results; turn it on for parts whose
+critical stress is at original holes or fillets.
+
+## Smaller items (HANDOFF item 6)
+
+- **Under-constrained supports** (`src/core/supports.cpp`, THEORY section 15):
+  every load case of every face-connected piece of the part is checked for
+  rigid-body motions its supports leave free, before any solve; the warning
+  names the motion ("rotation about the axis along (1, 0, 0) through
+  (4, 2, 2) mm"). Shown in the app's setup warnings and printed by every CLI
+  run. `tests/test_supports.cpp`: six configurations with known answers (clamped
+  face, one fixed node, vertical-only support, a fixed line, an unsupported
+  second piece, symmetry supports), all exact.
+- **Saved projects and face numbers**: `saveSetup` stores a fingerprint (area,
+  centroid, mean normal) of every selected face; on load `rematchFaces` checks
+  each id against it, re-points it to the face that matches if the numbering
+  changed, and drops it with a message if no face matches (app status line,
+  CLI note). `tests/test_fingerprint.cpp`: unchanged mesh, permuted face ids,
+  edited geometry.
+- **Pressure loads** (`ItemKind::Pressure`, app "Add pressure", setup
+  `"pressure_MPa"`): p h² on every boundary quad of the voxel model along its
+  inward normal. `tests/test_pressure.cpp`: resultant on a flat face exact
+  (−100.000 N), zero on a closed surface, and −70 N on half a cylinder against
+  −p · projected area = −73 N (one voxel row of staircase, as expected at
+  1 mm voxels on a 7.3 mm radius).
+- **App at large grids**: the result surface (isosurface or the smoothed
+  export surface) is now extracted on a worker thread, so moving the density
+  threshold or smoothing slider no longer freezes the window for the
+  extraction time (0.6 s and up at 2 M voxels). Scripted screenshots wait for
+  the current surface.
+- **Not done**: semi-coarsening for thin plates and a Galerkin coarse operator
+  (see the end of this file), and the comparison with MATLAB/Octave `top3d`
+  (neither is installed; installing one is the user's call).
+
+Sample bracket (`run-setup samples/l_bracket.topopt.json`, 1 mm voxels) with
+and without `--partial-volume`: weighted compliance 1091.0 vs 1092.1 N·mm,
+final-part surface peak 51.95 vs 51.94 MPa (pull case), 0.41 vs 0.29 s per
+iteration. At this resolution the bracket's critical stress is not at a
+resolved original surface, so the option changes little here.

@@ -41,7 +41,10 @@ void voxelVotes(const TriMesh& mesh, const Grid& g, const std::vector<uint32_t>*
 
 // GPU buffer estimate [bytes] for an optimization on this grid (measured layout
 // of solver + pipeline buffers; excludes the CUDA context, ~300-450 MB).
-size_t estimateGpuBytes(const Grid& grid, int loadCases);
+// designVoxels: number of MMA design variables (default: every voxel of the grid);
+// mmaConstraints: 1 + number of stress constraints. MMA on the GPU holds
+// (15 + 2 m) doubles per design variable.
+size_t estimateGpuBytes(const Grid& grid, int loadCases, size_t designVoxels = size_t(-1), int mmaConstraints = 1);
 
 // A problem with the voxelized part as design space, no load cases yet.
 Problem makeProblem(const VoxelizeResult& vox, const Material& material);

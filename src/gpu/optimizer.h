@@ -2,6 +2,7 @@
 // Stateful and steppable so the GUI can run it with live preview, pause and resume.
 #pragma once
 #include "../core/mma.h"
+#include "mma_gpu.h"
 #include "pipeline.h"
 #include <memory>
 #include <string>
@@ -12,6 +13,7 @@ namespace topopt::gpu {
 struct IterInfo {
     int iter = 0;
     double objective = 0;   // weighted compliance of the design BEFORE this iteration's update [N mm]
+                            // (also with Formulation::MinVolume, where `volume` is what is minimized)
     double volume = 0;      // volume fraction of that design
     double change = 0;      // max density change over design voxels (physical density by default, see OptSettings)
     double penal = 0, beta = 0;
@@ -40,11 +42,21 @@ public:
 private:
     void updateOC();
     void updateMMA(const EvalResult& r);
+    void updateMMAGpu(const EvalResult& r);
+    std::vector<double> constraintValues(const EvalResult& r, std::vector<double>& div);
+    double objectiveDivisor(const EvalResult& r);
+
+    // MMA constraints, in order. lc = load case; k = index into stressCases_ / stressNorm_.
+    struct Con { enum Kind { Volume, Stress, Compliance } kind; int lc; int k; };
+    std::vector<Con> cons_;
     bool continuationDone() const;
+    double moveLimit() const;
 
     OptSettings set_;
     std::unique_ptr<Pipeline> pipe_;
     std::unique_ptr<MMA> mma_;
+    std::unique_ptr<GpuMMA> gmma_;
+    DeviceBuffer<uint32_t> designIdxDev_;
     std::vector<uint32_t> designIdx_;
     std::vector<real> xHost_;
     double penal_ = 1, beta_ = 0;

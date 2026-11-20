@@ -37,12 +37,27 @@ struct Problem {
     Material material;
     std::vector<uint8_t> cls; // ElemClass per element
     std::vector<LoadCase> cases;
+    // Partial-volume model (docs/THEORY.md section 14): fraction of each voxel that lies inside
+    // the part, 0..1. Stiffness and volume of a voxel are scaled by it; the stress constraint
+    // only covers voxels at least half inside. Empty = 1 everywhere (the all-or-nothing model).
+    std::vector<float> fill;
+    double fillAt(size_t e) const { return fill.empty() ? 1.0 : double(fill[e]); }
 };
 
 enum class OptimizerKind { OC, MMA };
 
+// What is optimized (docs/THEORY.md section 13).
+//   MinCompliance: minimize weighted compliance subject to volume <= volfrac (and, optionally,
+//                  the stress constraint).
+//   MinVolume:     minimize the volume subject to the stress constraint and/or a compliance
+//                  limit per load case; "the lightest part that is strong (and stiff) enough".
+//                  Starts from the full design space (density 1); volfrac is not used.
+enum class Formulation { MinCompliance, MinVolume };
+
 struct OptSettings {
-    double volfrac = 0.3;        // V / V0 limit [-]
+    Formulation formulation = Formulation::MinCompliance;
+    double volfrac = 0.3;        // V / V0 limit [-] (MinCompliance)
+    double complianceLimit = 0;  // [N mm] per enabled load case, MinVolume only (0 = no compliance limit)
     double rmin = 1.5;           // filter radius [mm]
     double eminRatio = 1e-9;     // E_min / E0
     // SIMP continuation: p goes penalStart -> penalEnd in steps of penalStep every penalEvery iterations.
@@ -55,7 +70,13 @@ struct OptSettings {
     // MMA is the default: with Heaviside projection the OC heuristic keeps bouncing design
     // variables at the move limit (measured on the cantilever benchmark, docs/MILESTONES.md).
     OptimizerKind optimizer = OptimizerKind::MMA;
-    double move = 0.2;           // per-iteration move limit on x
+    double move = 0.2;           // per-iteration move limit on x (MinVolume uses at most 0.05, see Optimizer)
+    // Run the MMA update on the GPU (src/gpu/mma_gpu.cu; same iterates as the CPU class to
+    // ~1e-11, tests/test_mma_gpu.cpp). false: the multithreaded CPU reference.
+    bool mmaOnGpu = true;
+    // Model the part's own boundary with partial-volume voxels (docs/THEORY.md section 14):
+    // problems built from geometry get Problem::fill. Off: all-or-nothing voxels.
+    bool partialVolume = false;
     // OC Lagrange-multiplier bisection: stop when (l2 - l1)/(l1 + l2) < ocBisectTol.
     // ocLambdaMax = 0 picks a unit-independent bracket automatically; a positive value
     // is the upper bracket in top3d's convention (dV/dx = 1 per voxel), used only to

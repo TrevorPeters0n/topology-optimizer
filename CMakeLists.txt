@@ -75,7 +75,7 @@ if(OpenCASCADE_FOUND)
 endif()
 
 enable_testing()
-set(CPU_TESTS test_mma test_voxelize test_step test_isosurface test_fill)
+set(CPU_TESTS test_mma test_voxelize test_step test_isosurface test_fill test_supports test_fingerprint test_pressure)
 
 if(TOPOPT_HAVE_CUDA)
   # ---- gpu (CUDA kernels + C++ drivers) ----

@@ -383,6 +383,20 @@ stays strictly inside its bounds.
 The objective is scaled by its first value and the volume constraint is written
 as `V/v* − 1 ≤ 0`, so both are O(1), as the method expects.
 
+**On the GPU** (`src/gpu/mma_gpu.cu`, the default). Everything above except the
+`(m+1)×(m+1)` solve is a loop over the variables: forming `p, q, α, β` and the
+asymptotes, the KKT residual, the sums that build the Newton system, the step
+and its feasibility bound, and the line-search trial point. Each loop is one
+kernel; the sums and maxima are reduced per block in a fixed order and finished
+on the host, which runs the same control flow as the CPU class (ε loop, Newton
+iterations, step halving). Two memory savings: the constraint gradients are
+overwritten by `p` in place, and the Newton quantities `δx_j`, `D_j` and `G_ij`
+are recomputed in the step kernel instead of stored (the iterate has not
+changed in between), so the GPU class holds `15 n + 2 m n` doubles. Only the
+order of floating-point sums differs from the CPU version; the iterates agree
+to 1e-11 or better (`tests/test_mma_gpu.cpp`). The CPU class stays as the
+reference and is selected with `mmaOnGpu = false` / `--mma-cpu`.
+
 ### 6.3 Continuation and stopping
 
 `p` goes 1 → 3 in steps of 0.25 every 5 iterations; then `β` goes 1 → 32,
@@ -856,3 +870,147 @@ safety factor from it, and the same peak with keep-solid voxels left out.
   boundary, including in the stress constraint of section 11. The constraint
   shapes the design; the final-part analysis judges it.
 - Everything in section 8.3 about the material model still applies.
+
+---
+
+## 13. Minimum volume: the lightest part that is strong enough (`src/gpu/optimizer.cpp`)
+
+What a designer usually wants is not the stiffest part at a volume chosen in
+advance, but the least material that meets the requirements:
+
+    minimize   V(ρ)/V₀
+    subject to c_i · σ_PN,i(ρ) ≤ σ_lim            (stress, section 11; optional)
+               f_iᵀu_i(ρ) ≤ C_max                (compliance per load case; optional)
+
+At least one kind of constraint must be present: without one the optimum is an
+empty design. Everything needed already exists: the volume and its gradient
+(the objective now), the stress p-norms with their adjoint gradients, and the
+compliance of each load case. The only new quantity is the compliance gradient
+*per load case*; the compliance formulation only needed the weighted sum. It is
+the same formula applied to one case (self-adjoint, section 5):
+`∂C_i/∂ρ_e = −E′(ρ_e) u_eᵀ k₀ u_e`, chained through projection and filter.
+
+**Why compliance limits matter.** Compliance `fᵀu` is the work done by the
+loads. For a single point force `F` it is `F·δ` with `δ` the deflection along
+the force, so a compliance limit is a stiffness requirement in disguise
+("the tip may deflect at most δ_max" means `C_max = F δ_max`).
+
+**Duality check.** Minimizing volume subject to `C ≤ C₀`, where `C₀` is the
+compliance of the minimum-compliance design at volume `v*`, should give back
+volume `v*` (the two problems have the same KKT points). `test_min_volume`
+uses this as a validation of the whole formulation.
+
+**Start and scaling.** The design starts at density 1 everywhere (the stiffest
+and least stressed design the space allows), so it begins feasible whenever
+the limits can be met at all; volume-minimization drifts towards "no
+structure" if it starts infeasible or a constraint goes inactive. The
+objective is the volume fraction, already O(1); compliance constraints are
+written as `C_i/C_max − 1 ≤ 0`, stress constraints as in section 11. The
+damped adaptive normalization of 11.3 is used unchanged. The objective-plateau
+stopping test watches the volume instead of the compliance.
+
+---
+
+## 14. Partial-volume voxels in the optimizer (`Problem::fill`, kernels, `chain_ref.cpp`)
+
+Section 12 removed the voxel staircase from the *final* analysis. The same
+model can be used by the optimizer itself, so that the stress constraint and
+the compliance see the part's true boundary instead of a staircase. Each voxel
+carries the fraction `f_e ∈ (0, 1]` of it that lies inside the part (section
+12.2), and
+
+    E_e   = f_e · ( E_min + ρ_eᵖ (E₀ − E_min) )
+    V     = Σ_e f_e ρ_e / Σ_e f_e
+    ∂E_e/∂ρ_e = f_e · p ρ_eᵖ⁻¹ (E₀ − E_min),     ∂V/∂ρ_e = f_e / Σ f
+
+i.e. `f` is a fixed geometric factor in front of the SIMP interpolation. The
+design variable keeps its meaning ("how much of the material that could be
+here is here"); the filter, projection and their chain rules are unchanged.
+Voxels that are partly inside but whose centre is outside join the design
+space (with their small `f`), so the model's volume is the true part volume.
+
+**Stress constraint.** The relaxed stress `σ_e = ρ_e^q σ̂_e` is evaluated at
+the voxel centre with solid-material constants, as before. A voxel that is
+mostly outside the part has its centre outside the material; its strain is an
+interpolation across the surface, not the material's strain. Such voxels
+(`f < 0.5`) are left out of the p-norm. The adjoint load and the sensitivity
+are those of section 11 with `∂E_e/∂ρ_e` above (the explicit term does not
+involve `f`).
+
+**Supports, loads, keep regions** stay attached to the voxel-centre
+classification (their nodes are those of the centre-inside voxels' boundary
+faces). With partial voxels around them those nodes are just inside the true
+surface; the difference is a fraction of a voxel.
+
+With `f = 1` everywhere every formula reduces exactly to the earlier one; with
+no fill field the code path is the earlier one. `test_partial_volume` checks
+the gradients against finite differences with a random fill field, the
+equivalence for `f = 1`, and what the optimizer's own stress measure does at a
+hole.
+
+---
+
+## 15. Supports that leave the part free to move (`src/core/supports.cpp`)
+
+The stiffness matrix of an unsupported body has six zero eigenvalues, one per
+rigid-body motion (three translations, three rotations). Supports remove them
+only if no combination of rigid motions keeps every fixed degree of freedom at
+zero. For a rigid motion `u(x) = t + ω × (x − c)` the value at a fixed dof
+(node `x`, axis `a`) is `r(x, a) · v` with `v = (t, ω)` and
+
+    r(x, a) = ( e_a , (e₀ × (x − c))_a , (e₁ × (x − c))_a , (e₂ × (x − c))_a ).
+
+The supports hold the body exactly when `M = Σ r rᵀ` over all fixed dofs (a
+6×6 matrix) is non-singular; the eigenvectors of its zero eigenvalues are the
+free motions. The rotation columns are divided by the body's half-diagonal so
+all six columns are O(1), and an eigenvalue counts as zero below
+`max(1e-9, 1e-12 trace M)`. The free subspace is split into pure translations
+(rotation part zero) and the rest, which are rotations about an axis along `ω`
+through `p = c + (ω × t)/|ω|²` (screw motions report the same axis).
+
+This is done separately for each face-connected piece of the part (voxels that
+touch only along an edge or at a corner are hinged, not joined): a piece with
+no support at all reports all six motions. The check runs when a problem is
+built from a setup (warnings in the app and CLI) and before every CLI run.
+
+---
+
+## 16. Storing only the part on the GPU (`Dims` maps, `solver.cpp`, `pipeline.cpp`)
+
+Voxels outside the part have no stiffness, and nodes that touch no part voxel
+carry no unknown: in the operator of section 3 they are rows `y = x` with a
+zero right-hand side, so they stay exactly zero through every CG and V-cycle
+operation. Storing them costs memory and kernel time in proportion to the
+bounding box instead of the part.
+
+Each multigrid level therefore keeps the logical structured grid (and all of
+its index arithmetic) but stores node and voxel arrays only for
+
+- voxels of the part: on the fine level `class ≠ Outside`; on a coarse level
+  every voxel with at least one stored child (exactly the voxels whose
+  rediscretized modulus `¼ Σ E_child` is non-zero);
+- nodes touching a stored voxel.
+
+Two `int32` maps per level translate between the two numberings: grid index →
+stored index (−1 if absent) and stored index → grid index. Stored arrays are in
+grid order, so neighbouring entries stay neighbours in memory. Every stencil
+kernel runs one thread per stored entry, recovers its `(i, j, k)` from the
+stored → grid map, and looks its neighbours up through the grid → stored map;
+an absent neighbour contributes exactly what it contributed before (zero
+stiffness, zero residual, zero correction). Pointwise kernels (BLAS, projection,
+SIMP, OC, MMA gathers) work unchanged on the shorter arrays. When every voxel of
+a level is stored the maps are omitted and the kernels index the grid directly.
+
+What stays grid-sized: the user's Dirichlet masks (one byte per grid node,
+because the coarse masks are OR-ed over grid neighbourhoods exactly as before),
+the maps themselves (eight bytes per grid voxel), and the coarsest level's
+direct solve, which is assembled on its whole (small) grid with the absent
+nodes fixed. Host-side fields (densities, stresses, displacements returned by
+`Pipeline`) remain grid-ordered; the conversion happens at the upload/download
+boundary.
+
+Outside voxels are not the same as keep-void design voxels: the latter keep
+`E_min`, stay stored and stay in the system. The arithmetic is the same as
+before; only the order of the floating-point sums in the dot products changes
+(the partial sums run over different index ranges), which is the size of
+difference documented for the GPU MMA (section 6.2).

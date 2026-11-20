@@ -139,6 +139,21 @@ build\topopt_cli bench lbracket 96 8 96 --stress-limit 4.9 --out out\lbracket
 build\topopt_cli run-setup samples\l_bracket.topopt.json --stress-limit 36 --export out\bracket.stl
 ```
 
+`--min-volume` changes the goal to the lightest part that meets the limits
+(THEORY section 13): give `--stress-limit` and/or `--compliance-limit <N mm>`
+(per load case). `--partial-volume` (run-setup) models the part's own boundary
+with partial-volume voxels inside the optimizer (THEORY section 14).
+`--mma-cpu` runs the MMA update on the CPU reference implementation instead of
+the GPU. `--penal-start <p>` and `--move <m>` override the SIMP continuation
+start and the MMA move limit (minimum volume caps the move limit at 0.05).
+Every run first checks the supports of every load case and prints a warning
+naming any rigid-body motion they leave free (THEORY section 15).
+
+```bat
+build\topopt_cli bench lbracket 96 8 96 --min-volume --stress-limit 7 --out out\lightest
+build\topopt_cli run-setup samples\l_bracket.topopt.json --min-volume --stress-limit 20 --partial-volume
+```
+
 
 `--out` writes `density.bin` (physical density, format in `src/core/project_io.h`),
 `history.csv` and `summary.json`. The project file format is documented at the

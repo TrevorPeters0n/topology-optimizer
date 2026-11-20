@@ -145,6 +145,14 @@ Problem loadProject(const std::string& path, OptSettings& s) {
     s.betaEvery = js.value("beta_every", s.betaEvery);
     s.eta = js.value("eta", s.eta);
     s.move = js.value("move", s.move);
+    s.mmaOnGpu = js.value("mma_on_gpu", s.mmaOnGpu);
+    {
+        const std::string f = js.value("formulation", std::string("min_compliance"));
+        if (f == "min_compliance") s.formulation = Formulation::MinCompliance;
+        else if (f == "min_volume") s.formulation = Formulation::MinVolume;
+        else throw std::runtime_error("project: formulation must be \"min_compliance\" or \"min_volume\"");
+    }
+    s.complianceLimit = js.value("compliance_limit", s.complianceLimit);
     s.maxIter = js.value("max_iter", s.maxIter);
     s.tolChange = js.value("tol_change", s.tolChange);
     s.tolObjective = js.value("tol_objective", s.tolObjective);

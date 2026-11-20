@@ -10,11 +10,18 @@
 //   --min-sf <x>          warn when a safety factor is below x (default 2)
 //   --smooth <n>          Taubin iterations for the export (default 10)
 //   --stress-limit <MPa>  add the stress constraint (one per load case; uses MMA)
+//   --mma-cpu             run the MMA update on the CPU (reference implementation)
+//   --min-volume          minimize volume instead of compliance; needs --stress-limit and/or
+//                         --compliance-limit (or the project's settings)
+//   --compliance-limit <N mm>  with --min-volume: compliance limit per load case
+//   --partial-volume      run-setup: model the part's boundary with partial-volume voxels
+//   --penal-start <p>, --move <m>   SIMP continuation start, MMA move limit
 // bench also accepts "lbracket" (n t n voxels; leg width 0.4 n).
 //   topopt_cli voxelize <part.stl|.step> --h <mm> [--out <dir>]   import + voxelize report
 #include "core/benchmarks.h"
 #include "core/project_io.h"
 #include "core/setup.h"
+#include "core/supports.h"
 #include "core/voxelize.h"
 #include "core/isosurface.h"
 #include "core/mesh_query.h"
@@ -71,8 +78,15 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     const Grid& g = prob.grid;
     std::printf("Grid %d x %d x %d voxels of %.4g mm (%zu elements, %zu dofs)\n", g.nx, g.ny, g.nz, g.h, g.numElems(), g.numDofs());
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
-    std::printf("Volume fraction limit %.3f, filter radius %.4g mm, optimizer %s, device %s\n", set.volfrac, set.rmin,
-                set.optimizer == OptimizerKind::OC ? "OC" : "MMA", gpu::deviceName());
+    if (set.formulation == Formulation::MinVolume) {
+        std::printf("Minimum volume (start: full design space)");
+        if (set.stressConstraint) std::printf(", stress limit %.4g MPa", set.stressLimit);
+        if (set.complianceLimit > 0) std::printf(", compliance limit %.6g N mm per load case", set.complianceLimit);
+        std::printf("\nFilter radius %.4g mm, optimizer MMA (%s), device %s\n", set.rmin, set.mmaOnGpu ? "GPU" : "CPU", gpu::deviceName());
+    } else {
+        std::printf("Volume fraction limit %.3f, filter radius %.4g mm, optimizer %s, device %s\n", set.volfrac, set.rmin,
+                    set.optimizer == OptimizerKind::OC ? "OC" : (set.mmaOnGpu ? "MMA (GPU)" : "MMA (CPU)"), gpu::deviceName());
+    }
     if (set.stressConstraint) {
         // Is the limit attainable at all? The fully solid part is (nearly) the best case.
         const std::vector<double> solidPeak = gpu::solidPartPeakStress(prob, set);
@@ -82,6 +96,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
                         solidPeak[i] > set.stressLimit ? "   <-- above the limit: UNATTAINABLE, expect the constraint to be violated" : "");
         }
     }
+    for (const std::string& w : supportWarnings(prob)) std::printf("WARNING: %s\n", w.c_str());
     const double t0 = now();
     gpu::Optimizer opt(prob, set);
     std::printf("Multigrid levels: %d\n", opt.pipeline().solver().numLevels());
@@ -116,6 +131,13 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
                     fin.compliance[i], fin.stats[i].iters, fin.stats[i].trueRelRes);
     std::printf("Total time %.1f s for %d iterations (%.3f s / iteration)\n", total, info.iter, total / info.iter);
     printMemory();
+    if (set.formulation == Formulation::MinVolume && set.complianceLimit > 0) {
+        double worst = 0;
+        for (size_t i = 0; i < prob.cases.size(); ++i)
+            if (prob.cases[i].enabled && prob.cases[i].weight != 0) worst = std::max(worst, fin.compliance[i]);
+        std::printf("Compliance limit %s: largest load-case compliance %.6g N mm, limit %.6g N mm (%+.1f %%).\n",
+                    worst > 1.02 * set.complianceLimit ? "NOT MET" : "met", worst, set.complianceLimit, 100 * (worst / set.complianceLimit - 1));
+    }
     if (set.stressConstraint) {
         double peak = 0;
         for (double v : fin.stressMax) peak = std::max(peak, v);
@@ -241,6 +263,14 @@ int main(int argc, char** argv) {
         auto applyStress = [&](OptSettings& o) {
             const double lim = std::stod(option("--stress-limit", "0"));
             if (lim > 0) { o.stressConstraint = true; o.stressLimit = lim; o.optimizer = OptimizerKind::MMA; }
+            for (const auto& a : args) if (a == "--mma-cpu") o.mmaOnGpu = false;
+            for (const auto& a : args) if (a == "--min-volume") { o.formulation = Formulation::MinVolume; o.optimizer = OptimizerKind::MMA; }
+            for (const auto& a : args) if (a == "--partial-volume") o.partialVolume = true;
+            const std::string ps = option("--penal-start", ""), mv = option("--move", "");
+            if (!ps.empty()) o.penalStart = std::stod(ps);
+            if (!mv.empty()) o.move = std::stod(mv);
+            const double cl = std::stod(option("--compliance-limit", "0"));
+            if (cl > 0) o.complianceLimit = cl;
         };
         auto flag = [&](const char* name) {
             for (const auto& a : args) if (a == name) return true;
@@ -286,13 +316,14 @@ int main(int argc, char** argv) {
             const std::string hArg = option("--h", "");
             if (!hArg.empty()) s.voxelSize = std::stod(hArg);
             const TriMesh mesh = loadSetupGeometry(s);
+            for (const std::string& m : rematchFaces(s, mesh)) std::printf("NOTE: %s\n", m.c_str());
             VoxelizeOptions vo;
             vo.h = s.voxelSize;
             const VoxelizeResult vox = voxelize(mesh, vo);
             const FaceVoxelMap map(mesh, vox);
             BuildReport rep;
-            const Problem p = buildProblem(mesh, vox, map, s, &rep);
             applyStress(s.settings);
+            const Problem p = buildProblem(mesh, vox, map, s, &rep);
             std::printf("%s: %zu triangles, %u faces; %zu part voxels of %.4g mm\n", s.geometryPath.c_str(), mesh.tris.size(), mesh.numFaces, vox.inside, vo.h);
             for (const auto& w : rep.warnings) std::printf("warning: %s\n", w.c_str());
             return runOptimization(p, s.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")), &mesh);

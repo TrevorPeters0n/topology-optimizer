@@ -32,14 +32,20 @@ uint32_t faceNearPoint(const TriMesh& mesh, const double p[3]);
 
 // ---- setup -----------------------------------------------------------------
 
-enum class ItemKind { Support, Force, KeepSolid, KeepVoid };
+enum class ItemKind { Support, Force, KeepSolid, KeepVoid, Pressure };
+inline bool isLoadCaseItem(ItemKind k) { return k == ItemKind::Support || k == ItemKind::Force || k == ItemKind::Pressure; }
 
 struct SetupItem {
     ItemKind kind = ItemKind::Support;
     std::vector<uint32_t> faces;        // mesh face ids
+    // Geometric fingerprint of each selected face (area, centroid, mean normal) as saved, so a
+    // re-exported model with a different face order can be re-matched (rematchFaces). Empty for
+    // items that were never saved with their mesh.
+    std::vector<FaceInfo> fingerprints;
     int loadCase = 0;                   // Support / Force only
     bool fix[3] = {true, true, true};   // Support: which displacement components are fixed
     double force[3] = {0, 0, 0};        // Force: total force [N] spread over the selected faces
+    double pressure = 0;                // Pressure [MPa = N/mm^2] normal to the faces; > 0 pushes on them
     double depth = 2.0;                 // KeepSolid / KeepVoid: thickness of the region behind the faces [mm]
 };
 
@@ -74,7 +80,8 @@ struct BuildReport {
 class FaceVoxelMap {
 public:
     FaceVoxelMap(const TriMesh& mesh, const VoxelizeResult& vox);
-    struct Quad { uint32_t node[4]; uint32_t face; };
+    // dir: outward normal of the voxel-model boundary quad, 0..5 = -x, +x, -y, +y, -z, +z.
+    struct Quad { uint32_t node[4]; uint32_t face; uint8_t dir; };
     const std::vector<Quad>& quads() const { return quads_; }
     // Voxels of the part whose centre lies within `depth` of the given faces.
     std::vector<uint32_t> voxelsNear(const std::vector<uint32_t>& faces, double depth) const;
@@ -97,11 +104,18 @@ private:
 // nothing.
 Problem buildProblem(const TriMesh& mesh, const VoxelizeResult& vox, const FaceVoxelMap& map, const Setup& setup, BuildReport* report = nullptr);
 
-// The geometry path is written relative to the project file's folder.
-void saveSetup(const std::string& path, const Setup& setup);
+// The geometry path is written relative to the project file's folder. With `mesh`
+// (the setup's geometry) a fingerprint of every selected face is stored as well.
+void saveSetup(const std::string& path, const Setup& setup, const TriMesh* mesh = nullptr);
 // A relative geometry path in the file is resolved against the file's folder.
 Setup loadSetup(const std::string& path);
 // Loads the setup's geometry; STL meshes get their faces from faceAngleDeg.
 TriMesh loadSetupGeometry(const Setup& setup);
+
+// Checks every selected face against its saved fingerprint. A face id whose face no longer
+// matches is re-pointed at the face that does (same area within 1 %, centroid within 0.1 % of
+// the model size, same mean normal); if none does, the id is dropped. Returns one message per
+// change (empty: everything matched, or there were no fingerprints).
+std::vector<std::string> rematchFaces(Setup& setup, const TriMesh& mesh);
 
 } // namespace topopt
