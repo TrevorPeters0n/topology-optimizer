@@ -39,12 +39,15 @@ VoxelizeResult voxelizeOnGrid(const TriMesh& mesh, const Grid& grid);
 // projection overlaps the window in the plane perpendicular to a).
 void voxelVotes(const TriMesh& mesh, const Grid& g, const std::vector<uint32_t>* const triSubset[3], std::vector<uint8_t>& votes);
 
-// GPU buffer estimate [bytes] for an optimization on this grid (measured layout
-// of solver + pipeline buffers; excludes the CUDA context, ~300-450 MB).
-// designVoxels: number of MMA design variables (default: every voxel of the grid);
-// mmaConstraints: 1 + number of stress constraints. MMA on the GPU holds
-// (15 + 2 m) doubles per design variable.
-size_t estimateGpuBytes(const Grid& grid, int loadCases, size_t designVoxels = size_t(-1), int mmaConstraints = 1);
+// GPU buffer estimate [bytes] for an optimization on this grid (layout of the
+// solver + pipeline + GPU MMA buffers; excludes the CUDA context, ~300-450 MB).
+// Only the part is stored (docs/THEORY.md section 16): with `cls` (voxel classes
+// of the problem) the stored voxels and nodes are counted exactly; without it,
+// partVoxels (if non-zero) is used with an estimate of the stored nodes, else
+// the whole grid is assumed (an upper bound).
+// mmaConstraints: 1 + number of stress constraints; MMA holds (15 + 2 m)
+// doubles per design voxel.
+size_t estimateGpuBytes(const Grid& grid, int loadCases, const std::vector<uint8_t>* cls = nullptr, size_t partVoxels = 0, int mmaConstraints = 1);
 
 // A problem with the voxelized part as design space, no load cases yet.
 Problem makeProblem(const VoxelizeResult& vox, const Material& material);

@@ -142,9 +142,7 @@ static void gradients(double penal, double beta) {
     gpu::Pipeline pipe(p, s);
     pipe.setDesign(std::vector<gpu::real>(x.begin(), x.end()));
     const gpu::EvalResult r = pipe.evaluate(penal, beta, true);
-    std::vector<gpu::real> dc(ne), dv(ne);
-    gpu::deviceDownload(dc.data(), pipe.dc(), ne * sizeof(gpu::real));
-    gpu::deviceDownload(dv.data(), pipe.dv(), ne * sizeof(gpu::real));
+    const std::vector<gpu::real> dc = pipe.dense(pipe.dc()), dv = pipe.dense(pipe.dv());
     tt::checkRel(r.objective, ref.objective, 1e-4, "GPU objective vs CPU reference");
     tt::checkRel(r.volume, ref.volume, 1e-6, "GPU volume fraction vs CPU reference");
     tt::checkBelow(relL2(dc, ref.dc, design), 1e-3, "GPU compliance gradient vs CPU reference, rel. L2");
@@ -170,14 +168,12 @@ static void onesVsNone() {
     gpu::Pipeline a(p, s);
     a.setDesign(x);
     const gpu::EvalResult ra = a.evaluate(3.0, 4.0, true);
-    std::vector<gpu::real> dca(ne);
-    gpu::deviceDownload(dca.data(), a.dc(), ne * sizeof(gpu::real));
+    const std::vector<gpu::real> dca = a.dense(a.dc());
     p.fill.assign(ne, 1.0f);
     gpu::Pipeline b(p, s);
     b.setDesign(x);
     const gpu::EvalResult rb = b.evaluate(3.0, 4.0, true);
-    std::vector<gpu::real> dcb(ne);
-    gpu::deviceDownload(dcb.data(), b.dc(), ne * sizeof(gpu::real));
+    const std::vector<gpu::real> dcb = b.dense(b.dc());
     tt::checkTrue(ra.objective == rb.objective, "objective bit-identical");
     tt::checkTrue(std::memcmp(dca.data(), dcb.data(), ne * sizeof(gpu::real)) == 0, "compliance gradient bit-identical");
     tt::checkTrue(ra.stressPN == rb.stressPN && ra.dStress == rb.dStress, "stress p-norms and gradients bit-identical");

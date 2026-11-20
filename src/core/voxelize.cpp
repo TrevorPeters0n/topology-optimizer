@@ -145,16 +145,38 @@ void voxelVotes(const TriMesh& mesh, const Grid& g, const std::vector<uint32_t>*
     }
 }
 
-size_t estimateGpuBytes(const Grid& g, int loadCases, size_t designVoxels, int mmaConstraints) {
-    // Fine level, per node: double r, p, q (72 B) + float rf, z, mg residual, mg direction (48 B)
-    // + inverse diagonal (4 B) + two masks (2 B); per load case double u and f (48 B).
-    // Per voxel: 8 float design fields + modulus (36 B) + class (1 B).
-    // Coarse levels (float x, b, r, d + masks + moduli) add roughly 1/7 of the float part.
-    const double nodes = double(g.numNodes()), elems = double(g.numElems());
-    const double fine = nodes * (72.0 + 48.0 + 4.0 + 2.0 + 48.0 * std::max(1, loadCases)) + elems * 37.0;
-    const double coarse = (nodes * (48.0 + 6.0) + elems * 4.0) / 7.0;
-    const double nd = designVoxels == size_t(-1) ? elems : double(designVoxels);
-    const double mma = nd * 8.0 * (15.0 + 2.0 * std::max(1, mmaConstraints));
+size_t estimateGpuBytes(const Grid& g, int loadCases, const std::vector<uint8_t>* cls, size_t partVoxels, int mmaConstraints) {
+    const double gridNodes = double(g.numNodes()), gridElems = double(g.numElems());
+    double elems = gridElems, nodes = gridNodes;
+    if (cls && cls->size() == g.numElems()) {
+        std::vector<uint8_t> on(g.numNodes(), 0);
+        elems = 0;
+        for (int k = 0; k < g.nz; ++k)
+            for (int j = 0; j < g.ny; ++j)
+                for (int i = 0; i < g.nx; ++i) {
+                    if ((*cls)[g.elem(i, j, k)] == Outside) continue;
+                    elems += 1;
+                    for (int m = 0; m < 8; ++m) on[g.elemNode(i, j, k, m)] = 1;
+                }
+        nodes = 0;
+        for (uint8_t v : on) nodes += v;
+    } else if (partVoxels > 0) {
+        // Nodes of a voxel set: about one per voxel plus a surface layer; for a compact part of
+        // N voxels the surface is ~ 6 N^(2/3) voxel faces. Upper-bounded by the grid.
+        elems = std::min(gridElems, double(partVoxels));
+        nodes = std::min(gridNodes, elems + 3.0 * std::pow(elems, 2.0 / 3.0) * 4.0);
+    }
+    const bool sparse = elems < gridElems;
+    // Fine level, per stored node: double r, p, q (72 B) + float rf, z, mg residual, mg direction
+    // (48 B) + inverse diagonal (4 B) + effective mask (1 B); per load case double u and f (48 B).
+    // Per grid node: user mask (1 B). Per stored voxel: 8 float design fields + modulus (36 B) +
+    // class (1 B). Maps (only when not everything is stored): 4 B per grid node and grid voxel,
+    // 4 B per stored node and voxel.
+    double fine = nodes * (72.0 + 48.0 + 4.0 + 1.0 + 48.0 * std::max(1, loadCases)) + gridNodes + elems * 37.0;
+    if (sparse) fine += 4.0 * (gridNodes + gridElems + nodes + elems);
+    // Coarse levels (float x, b, r, d + masks + moduli + maps) add roughly 1/7 of that.
+    const double coarse = (nodes * (48.0 + 6.0) + elems * 4.0 + (sparse ? 4.0 * (gridNodes + gridElems + nodes + elems) : 0.0) + gridNodes) / 7.0;
+    const double mma = elems * 8.0 * (15.0 + 2.0 * std::max(1, mmaConstraints));
     return size_t(fine + coarse + mma);
 }
 

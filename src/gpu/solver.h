@@ -34,7 +34,11 @@ struct SolveStats {
 
 class GpuSolver {
 public:
-    GpuSolver(const Grid& grid, double nu, SolverParams params = {});
+    // activeElems (grid-sized, non-zero = part of the model): only these voxels and the nodes
+    // touching them are stored on the GPU (docs/THEORY.md section 16). nullptr: every voxel.
+    // All device vectors below are in STORED order; the host convenience functions take and
+    // return grid-ordered (dense) vectors.
+    GpuSolver(const Grid& grid, double nu, SolverParams params = {}, const std::vector<uint8_t>* activeElems = nullptr);
     ~GpuSolver();
 
     const Grid& grid() const { return levels_[0].grid; }
@@ -42,16 +46,25 @@ public:
     SolverParams& params() { return params_; }
 
     // Fine-level inputs (device). Fill, then call setup().
-    real* modulusH() { return levels_[0].Eh.data(); }          // Eh[e] = E_e * h  [N/mm]
-    void setModulusH(const std::vector<real>& EhHost) { levels_[0].Eh.upload(EhHost); }
-    void setDirichlet(const std::vector<uint8_t>& maskHost) { levels_[0].userMask.upload(maskHost); masksDirty_ = true; }
+    real* modulusH() { return levels_[0].Eh.data(); }          // Eh[e] = E_e * h  [N/mm], stored voxels
+    void setModulusH(const std::vector<real>& EhGrid);         // grid-ordered host values
+    void setDirichlet(const std::vector<uint8_t>& maskHost) { levels_[0].userMask.upload(maskHost); masksDirty_ = true; } // grid nodes
+
+    // Storage of the fine level: dims (with the device maps), stored counts, host maps
+    // (empty when everything is stored).
+    const Dims& fineDims() const { return levels_[0].dims; }
+    size_t storedNodes() const { return size_t(levels_[0].dims.nodes()); }
+    size_t storedElems() const { return size_t(levels_[0].dims.elems()); }
+    const std::vector<int32_t>& nodeList() const { return levels_[0].hNodeAt; } // stored -> grid
+    const std::vector<int32_t>& elemList() const { return levels_[0].hElemAt; }
+    const std::vector<int32_t>& elemIndex() const { return levels_[0].hElemOf; } // grid -> stored / -1
 
     // Rebuild coarse moduli, masks, diagonals and the coarsest factorization.
     void setup();
 
-    // Solve K u = f. u (device, double, 3*numNodes) is used as the initial guess.
+    // Solve K u = f. u (device, double, 3 * stored nodes) is used as the initial guess.
     SolveStats solve(const double* fDevice, double* uDevice);
-    // Host convenience: u is in/out.
+    // Host convenience, grid-ordered vectors (3 * grid nodes): u is in/out.
     SolveStats solve(const std::vector<double>& f, std::vector<double>& u);
 
     // y = K x on the fine level (device pointers, double).
@@ -63,8 +76,10 @@ private:
     struct Level {
         Grid grid;
         Dims dims{};
+        DeviceBuffer<int32_t> nodeOf, nodeAt, elemOf, elemAt; // empty: everything stored
+        std::vector<int32_t> hNodeAt, hElemAt, hElemOf;       // host copies (level 0 and coarsest)
         DeviceBuffer<real> Eh, invDiag;
-        DeviceBuffer<uint8_t> userMask, effMask;
+        DeviceBuffer<uint8_t> userMask, effMask;              // userMask: grid nodes; effMask: stored
         DeviceBuffer<real> x, b, r, d; // level 0 only allocates r, d (x/b are PCG's z/r)
     };
     void vcycle(int l, const real* b, real* x);

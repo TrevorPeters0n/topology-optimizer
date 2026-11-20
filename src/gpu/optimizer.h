@@ -57,7 +57,8 @@ private:
     std::unique_ptr<MMA> mma_;
     std::unique_ptr<GpuMMA> gmma_;
     DeviceBuffer<uint32_t> designIdxDev_;
-    std::vector<uint32_t> designIdx_;
+    std::vector<uint32_t> designIdx_;     // design voxels, grid index (host fields)
+    std::vector<uint32_t> designStored_;  // the same voxels, stored index (device arrays)
     std::vector<real> xHost_;
     double penal_ = 1, beta_ = 0;
     int iter_ = 0, sincePenal_ = 0, sinceBeta_ = 0;

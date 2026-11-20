@@ -16,7 +16,14 @@ __device__ __forceinline__ const double* keOf(double) { return cKEd; }
 const int kThreads = 256;
 const int kDotBlocks = 512;
 
+inline int blocksFor(long long n) { return int((n + kThreads - 1) / kThreads); }
 inline int blocksFor(size_t n) { return int((n + kThreads - 1) / kThreads); }
+
+// Stored <-> grid index (identity when the level stores everything).
+__device__ __forceinline__ long long gridNodeOf(const Dims& d, long long s) { return d.nodeAt ? (long long)d.nodeAt[s] : s; }
+__device__ __forceinline__ long long storedNodeOf(const Dims& d, long long g) { return d.nodeOf ? (long long)d.nodeOf[g] : g; }
+__device__ __forceinline__ long long gridElemOf(const Dims& d, long long s) { return d.elemAt ? (long long)d.elemAt[s] : s; }
+__device__ __forceinline__ long long storedElemOf(const Dims& d, long long g) { return d.elemOf ? (long long)d.elemOf[g] : g; }
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
@@ -27,10 +34,11 @@ void checkLaunch(const char* what) { check(cudaGetLastError(), what); }
 template <class T>
 __global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __restrict__ mask,
                         const T* __restrict__ x, const T* __restrict__ b, T* __restrict__ y) {
-    const int npx = d.nx + 1, npy = d.ny + 1, npz = d.nz + 1;
+    const int npx = d.nx + 1, npy = d.ny + 1;
     const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= (long long)npx * npy * npz) return;
-    const int i = int(n % npx), j = int((n / npx) % npy), k = int(n / ((long long)npx * npy));
+    if (n >= d.nodes()) return;
+    const long long gn = gridNodeOf(d, n);
+    const int i = int(gn % npx), j = int((gn / npx) % npy), k = int(gn / ((long long)npx * npy));
     const uint8_t m = mask[n];
     const T* ke = keOf(T(0));
     T acc[3] = {0, 0, 0};
@@ -38,12 +46,14 @@ __global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __re
         for (int o = 0; o < 8; ++o) {
             const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - (o >> 2);
             if (ei < 0 || ej < 0 || ek < 0 || ei >= d.nx || ej >= d.ny || ek >= d.nz) continue;
-            const T E = T(Eh[ei + (long long)d.nx * (ej + (long long)d.ny * ek)]);
+            const long long es = storedElemOf(d, ei + (long long)d.nx * (ej + (long long)d.ny * ek));
+            if (es < 0) continue;
+            const T E = T(Eh[es]);
             if (E == T(0)) continue;
             T s0 = 0, s1 = 0, s2 = 0;
             const T* row = ke + (3 * o) * 24;
             for (int c = 0; c < 8; ++c) {
-                const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+                const long long nb = storedNodeOf(d, (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2))));
                 const T ux = x[3 * nb], uy = x[3 * nb + 1], uz = x[3 * nb + 2];
                 const int col = 3 * c;
                 s0 += row[col] * ux + row[col + 1] * uy + row[col + 2] * uz;
@@ -64,28 +74,33 @@ __global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __re
 
 __global__ void kBuildDiag(Dims d, const real* __restrict__ Eh, const uint8_t* __restrict__ userMask, real kdiag,
                            uint8_t* __restrict__ effMask, real* __restrict__ invDiag) {
-    const int npx = d.nx + 1, npy = d.ny + 1, npz = d.nz + 1;
+    const int npx = d.nx + 1, npy = d.ny + 1;
     const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= (long long)npx * npy * npz) return;
-    const int i = int(n % npx), j = int((n / npx) % npy), k = int(n / ((long long)npx * npy));
+    if (n >= d.nodes()) return;
+    const long long gn = gridNodeOf(d, n);
+    const int i = int(gn % npx), j = int((gn / npx) % npy), k = int(gn / ((long long)npx * npy));
     real sum = 0;
     for (int o = 0; o < 8; ++o) {
         const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - (o >> 2);
         if (ei < 0 || ej < 0 || ek < 0 || ei >= d.nx || ej >= d.ny || ek >= d.nz) continue;
-        sum += Eh[ei + (long long)d.nx * (ej + (long long)d.ny * ek)];
+        const long long es = storedElemOf(d, ei + (long long)d.nx * (ej + (long long)d.ny * ek));
+        if (es >= 0) sum += Eh[es];
     }
-    if (sum > real(0)) { effMask[n] = userMask[n]; invDiag[n] = real(1) / (kdiag * sum); }
+    if (sum > real(0)) { effMask[n] = userMask[gn]; invDiag[n] = real(1) / (kdiag * sum); }
     else               { effMask[n] = 7;           invDiag[n] = 0; }
 }
 
-__global__ void kCoarsenEh(Dims f, const real* __restrict__ Ef, real* __restrict__ Ec) {
-    const int cx = f.nx / 2, cy = f.ny / 2, cz = f.nz / 2;
+__global__ void kCoarsenEh(Dims f, Dims c, const real* __restrict__ Ef, real* __restrict__ Ec) {
+    const int cx = c.nx, cy = c.ny;
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= (long long)cx * cy * cz) return;
-    const int I = int(e % cx), J = int((e / cx) % cy), K = int(e / ((long long)cx * cy));
+    if (e >= c.elems()) return;
+    const long long ge = gridElemOf(c, e);
+    const int I = int(ge % cx), J = int((ge / cx) % cy), K = int(ge / ((long long)cx * cy));
     real s = 0;
-    for (int o = 0; o < 8; ++o)
-        s += Ef[(2 * I + (o & 1)) + (long long)f.nx * ((2 * J + ((o >> 1) & 1)) + (long long)f.ny * (2 * K + (o >> 2)))];
+    for (int o = 0; o < 8; ++o) {
+        const long long fs = storedElemOf(f, (2 * I + (o & 1)) + (long long)f.nx * ((2 * J + ((o >> 1) & 1)) + (long long)f.ny * (2 * K + (o >> 2))));
+        if (fs >= 0) s += Ef[fs];
+    }
     Ec[e] = real(0.25) * s;
 }
 
@@ -106,11 +121,12 @@ __global__ void kCoarsenMask(Dims f, const uint8_t* __restrict__ mf, uint8_t* __
 }
 
 // ---------------------------------------------------------------- transfers
-__global__ void kRestrict(Dims f, const real* __restrict__ rf, const uint8_t* __restrict__ mc, real* __restrict__ bc) {
-    const int cpx = f.nx / 2 + 1, cpy = f.ny / 2 + 1, cpz = f.nz / 2 + 1;
+__global__ void kRestrict(Dims f, Dims c, const real* __restrict__ rf, const uint8_t* __restrict__ mc, real* __restrict__ bc) {
+    const int cpx = c.nx + 1, cpy = c.ny + 1;
     const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= (long long)cpx * cpy * cpz) return;
-    const int I = int(n % cpx), J = int((n / cpx) % cpy), K = int(n / ((long long)cpx * cpy));
+    if (n >= c.nodes()) return;
+    const long long gn = gridNodeOf(c, n);
+    const int I = int(gn % cpx), J = int((gn / cpx) % cpy), K = int(gn / ((long long)cpx * cpy));
     real s[3] = {0, 0, 0};
     for (int dz = -1; dz <= 1; ++dz)
         for (int dy = -1; dy <= 1; ++dy)
@@ -118,19 +134,21 @@ __global__ void kRestrict(Dims f, const real* __restrict__ rf, const uint8_t* __
                 const int i = 2 * I + dx, j = 2 * J + dy, k = 2 * K + dz;
                 if (i < 0 || j < 0 || k < 0 || i > f.nx || j > f.ny || k > f.nz) continue;
                 const real w = (dx ? real(0.5) : real(1)) * (dy ? real(0.5) : real(1)) * (dz ? real(0.5) : real(1));
-                const long long nf = i + (long long)(f.nx + 1) * (j + (long long)(f.ny + 1) * k);
+                const long long nf = storedNodeOf(f, i + (long long)(f.nx + 1) * (j + (long long)(f.ny + 1) * k));
+                if (nf < 0) continue; // not stored: its residual is zero
                 s[0] += w * rf[3 * nf]; s[1] += w * rf[3 * nf + 1]; s[2] += w * rf[3 * nf + 2];
             }
     const uint8_t m = mc[n];
     for (int a = 0; a < 3; ++a) bc[3 * n + a] = ((m >> a) & 1) ? real(0) : s[a];
 }
 
-__global__ void kProlongAdd(Dims f, const real* __restrict__ xc, const uint8_t* __restrict__ mf, real* __restrict__ xf) {
-    const int npx = f.nx + 1, npy = f.ny + 1, npz = f.nz + 1;
-    const int cpx = f.nx / 2 + 1, cpy = f.ny / 2 + 1;
+__global__ void kProlongAdd(Dims f, Dims cd, const real* __restrict__ xc, const uint8_t* __restrict__ mf, real* __restrict__ xf) {
+    const int npx = f.nx + 1, npy = f.ny + 1;
+    const int cpx = cd.nx + 1, cpy = cd.ny + 1;
     const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= (long long)npx * npy * npz) return;
-    const int i = int(n % npx), j = int((n / npx) % npy), k = int(n / ((long long)npx * npy));
+    if (n >= f.nodes()) return;
+    const long long gn = gridNodeOf(f, n);
+    const int i = int(gn % npx), j = int((gn / npx) % npy), k = int(gn / ((long long)npx * npy));
     // Per axis: even index -> one coarse node, weight 1; odd -> two neighbours, weight 1/2 each.
     const int i0 = i / 2, j0 = j / 2, k0 = k / 2;
     const int ni = (i & 1) + 1, nj = (j & 1) + 1, nk = (k & 1) + 1;
@@ -139,7 +157,8 @@ __global__ void kProlongAdd(Dims f, const real* __restrict__ xc, const uint8_t* 
     for (int c = 0; c < nk; ++c)
         for (int b = 0; b < nj; ++b)
             for (int a = 0; a < ni; ++a) {
-                const long long nc = (i0 + a) + (long long)cpx * ((j0 + b) + (long long)cpy * (k0 + c));
+                const long long nc = storedNodeOf(cd, (i0 + a) + (long long)cpx * ((j0 + b) + (long long)cpy * (k0 + c)));
+                if (nc < 0) continue; // not stored: zero there
                 s[0] += xc[3 * nc]; s[1] += xc[3 * nc + 1]; s[2] += xc[3 * nc + 2];
             }
     const uint8_t m = mf[n];
@@ -202,12 +221,13 @@ __global__ void kMask(long long nNodes, const uint8_t* __restrict__ mask, T* __r
 
 __global__ void kElementEnergy(Dims d, const double* __restrict__ u, real* __restrict__ w) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= (long long)d.nx * d.ny * d.nz) return;
-    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    if (e >= d.elems()) return;
+    const long long ge = gridElemOf(d, e);
+    const int ei = int(ge % d.nx), ej = int((ge / d.nx) % d.ny), ek = int(ge / ((long long)d.nx * d.ny));
     const int npx = d.nx + 1, npy = d.ny + 1;
     double ue[24];
     for (int c = 0; c < 8; ++c) {
-        const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+        const long long nb = storedNodeOf(d, (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2))));
         ue[3 * c] = u[3 * nb]; ue[3 * c + 1] = u[3 * nb + 1]; ue[3 * c + 2] = u[3 * nb + 2];
     }
     // u_e^T KE0 u_e is a small difference of large terms when the element moves almost rigidly.
@@ -223,14 +243,15 @@ __global__ void kElementEnergy(Dims d, const double* __restrict__ u, real* __res
 __global__ void kElementStress(Dims d, double h, double lambda, double mu, real threshold, const double* __restrict__ u,
                                const real* __restrict__ rho, real* __restrict__ vm, real* __restrict__ dmag) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= (long long)d.nx * d.ny * d.nz) return;
+    if (e >= d.elems()) return;
     if (!(rho[e] >= threshold)) { vm[e] = 0; dmag[e] = 0; return; }
-    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    const long long ge = gridElemOf(d, e);
+    const int ei = int(ge % d.nx), ej = int((ge / d.nx) % d.ny), ek = int(ge / ((long long)d.nx * d.ny));
     const int npx = d.nx + 1, npy = d.ny + 1;
     // Strain at the centroid: dN/dx there is +-1/(4h) for every node, sign by which side the node is on.
     double exx = 0, eyy = 0, ezz = 0, gxy = 0, gyz = 0, gzx = 0, dm = 0;
     for (int c = 0; c < 8; ++c) {
-        const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+        const long long nb = storedNodeOf(d, (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2))));
         const double ux = u[3 * nb], uy = u[3 * nb + 1], uz = u[3 * nb + 2];
         const double sx = (c & 1) ? 1.0 : -1.0, sy = ((c >> 1) & 1) ? 1.0 : -1.0, sz = (c >> 2) ? 1.0 : -1.0;
         exx += sx * ux; eyy += sy * uy; ezz += sz * uz;
@@ -253,7 +274,7 @@ __device__ inline void centroidStress(Dims d, int ei, int ej, int ek, double fq,
     const int npx = d.nx + 1, npy = d.ny + 1;
     double exx = 0, eyy = 0, ezz = 0, gxy = 0, gyz = 0, gzx = 0;
     for (int c = 0; c < 8; ++c) {
-        const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+        const long long nb = storedNodeOf(d, (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2))));
         const double ux = u[3 * nb], uy = u[3 * nb + 1], uz = u[3 * nb + 2];
         const double sx = (c & 1) ? 1.0 : -1.0, sy = ((c >> 1) & 1) ? 1.0 : -1.0, sz = (c >> 2) ? 1.0 : -1.0;
         exx += sx * ux; eyy += sy * uy; ezz += sz * uz;
@@ -272,10 +293,11 @@ __device__ inline double vonMisesOf(const double sg[6]) {
 __global__ void kStressRelaxed(Dims d, double h, double lambda, double mu, double q, const uint8_t* __restrict__ cls, int excludeSolid,
                                const double* __restrict__ u, const real* __restrict__ rho, const real* __restrict__ fill, real* __restrict__ sigma) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= (long long)d.nx * d.ny * d.nz) return;
+    if (e >= d.elems()) return;
     const uint8_t c = cls[e];
     if (c == 0 || (excludeSolid && c == 2) || !(rho[e] > real(0)) || (fill && fill[e] < real(0.5))) { sigma[e] = 0; return; }
-    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    const long long ge = gridElemOf(d, e);
+    const int ei = int(ge % d.nx), ej = int((ge / d.nx) % d.ny), ek = int(ge / ((long long)d.nx * d.ny));
     double sg[6];
     centroidStress(d, ei, ej, ek, 0.25 / h, lambda, mu, u, sg);
     sigma[e] = real(pow(double(rho[e]), q) * vonMisesOf(sg));
@@ -284,16 +306,18 @@ __global__ void kStressRelaxed(Dims d, double h, double lambda, double mu, doubl
 __global__ void kStressAdjointLoad(Dims d, double h, double lambda, double mu, double q, double P, double PN,
                                    const double* __restrict__ u, const real* __restrict__ rho, const real* __restrict__ sigma,
                                    double* __restrict__ r) {
-    const int npx = d.nx + 1, npy = d.ny + 1, npz = d.nz + 1;
+    const int npx = d.nx + 1, npy = d.ny + 1;
     const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= (long long)npx * npy * npz) return;
-    const int i = int(n % npx), j = int((n / npx) % npy), k = int(n / ((long long)npx * npy));
+    if (n >= d.nodes()) return;
+    const long long gn = gridNodeOf(d, n);
+    const int i = int(gn % npx), j = int((gn / npx) % npy), k = int(gn / ((long long)npx * npy));
     const double fq = 0.25 / h;
     double acc[3] = {0, 0, 0};
     for (int o = 0; o < 8; ++o) {
         const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - (o >> 2);
         if (ei < 0 || ej < 0 || ek < 0 || ei >= d.nx || ej >= d.ny || ek >= d.nz) continue;
-        const long long e = ei + (long long)d.nx * (ej + (long long)d.ny * ek);
+        const long long e = storedElemOf(d, ei + (long long)d.nx * (ej + (long long)d.ny * ek));
+        if (e < 0) continue;
         const double se = double(sigma[e]);
         if (!(se > 0.0)) continue;
         double sg[6];
@@ -316,12 +340,13 @@ __global__ void kStressAdjointLoad(Dims d, double h, double lambda, double mu, d
 
 __global__ void kElementBilinear(Dims d, const double* __restrict__ a, const double* __restrict__ b, real* __restrict__ w) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= (long long)d.nx * d.ny * d.nz) return;
-    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    if (e >= d.elems()) return;
+    const long long ge = gridElemOf(d, e);
+    const int ei = int(ge % d.nx), ej = int((ge / d.nx) % d.ny), ek = int(ge / ((long long)d.nx * d.ny));
     const int npx = d.nx + 1, npy = d.ny + 1;
     double ae[24], be[24];
     for (int c = 0; c < 8; ++c) {
-        const long long nb = (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2)));
+        const long long nb = storedNodeOf(d, (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2))));
         for (int q = 0; q < 3; ++q) { ae[3 * c + q] = a[3 * nb + q]; be[3 * c + q] = b[3 * nb + q]; }
     }
     double s = 0;
@@ -352,9 +377,10 @@ __global__ void kStressSens(long long n, const uint8_t* __restrict__ cls, const 
 __global__ void kFilter(Dims d, real R, const uint8_t* __restrict__ cls, const real* __restrict__ invW,
                         const real* __restrict__ in, real* __restrict__ out, int mode) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= (long long)d.nx * d.ny * d.nz) return;
+    if (e >= d.elems()) return;
     if (cls[e] == 0) { out[e] = 0; return; }
-    const int ei = int(e % d.nx), ej = int((e / d.nx) % d.ny), ek = int(e / ((long long)d.nx * d.ny));
+    const long long ge = gridElemOf(d, e);
+    const int ei = int(ge % d.nx), ej = int((ge / d.nx) % d.ny), ek = int(ge / ((long long)d.nx * d.ny));
     const int rr = int(ceilf(float(R)));
     double s = 0;
     for (int dz = -rr; dz <= rr; ++dz) {
@@ -368,8 +394,8 @@ __global__ void kFilter(Dims d, real R, const uint8_t* __restrict__ cls, const r
                 if (fi < 0 || fi >= d.nx) continue;
                 const real w = R - sqrt(real(dx * dx + dy * dy + dz * dz));
                 if (w <= real(0)) continue;
-                const long long f = fi + (long long)d.nx * (fj + (long long)d.ny * fk);
-                if (cls[f] == 0) continue;
+                const long long f = storedElemOf(d, fi + (long long)d.nx * (fj + (long long)d.ny * fk));
+                if (f < 0 || cls[f] == 0) continue;
                 if (mode == 0) s += double(w) * double(in[f]);
                 else if (mode == 1) s += double(w) * double(in[f]) * double(invW[f]);
                 else s += double(w);
@@ -486,9 +512,8 @@ void buildDiag(Dims d, const real* Eh, const uint8_t* userMask, real kdiag, uint
     kBuildDiag<<<blocksFor(d.nodes()), kThreads>>>(d, Eh, userMask, kdiag, effMask, invDiag);
     checkLaunch("buildDiag");
 }
-void coarsenEh(Dims f, const real* Ef, real* Ec) {
-    const size_t nc = size_t(f.nx / 2) * (f.ny / 2) * (f.nz / 2);
-    kCoarsenEh<<<blocksFor(nc), kThreads>>>(f, Ef, Ec);
+void coarsenEh(Dims f, Dims c, const real* Ef, real* Ec) {
+    kCoarsenEh<<<blocksFor(c.elems()), kThreads>>>(f, c, Ef, Ec);
     checkLaunch("coarsenEh");
 }
 void coarsenMask(Dims f, const uint8_t* mf, uint8_t* mc) {
@@ -496,13 +521,12 @@ void coarsenMask(Dims f, const uint8_t* mf, uint8_t* mc) {
     kCoarsenMask<<<blocksFor(nc), kThreads>>>(f, mf, mc);
     checkLaunch("coarsenMask");
 }
-void restrictResidual(Dims f, const real* rf, const uint8_t* mc, real* bc) {
-    const size_t nc = size_t(f.nx / 2 + 1) * (f.ny / 2 + 1) * (f.nz / 2 + 1);
-    kRestrict<<<blocksFor(nc), kThreads>>>(f, rf, mc, bc);
+void restrictResidual(Dims f, Dims c, const real* rf, const uint8_t* mc, real* bc) {
+    kRestrict<<<blocksFor(c.nodes()), kThreads>>>(f, c, rf, mc, bc);
     checkLaunch("restrict");
 }
-void prolongAdd(Dims f, const real* xc, const uint8_t* mf, real* xf) {
-    kProlongAdd<<<blocksFor(f.nodes()), kThreads>>>(f, xc, mf, xf);
+void prolongAdd(Dims f, Dims c, const real* xc, const uint8_t* mf, real* xf) {
+    kProlongAdd<<<blocksFor(f.nodes()), kThreads>>>(f, c, xc, mf, xf);
     checkLaunch("prolongAdd");
 }
 void chebUpdate(size_t nNodes, const real* invDiag, const real* r, real* d, real* x, real c1, real c2, int mode) {

@@ -92,9 +92,7 @@ static void cantileverStep() {
     const size_t ne = pipe.numElems();
     pipe.setDesign(std::vector<gpu::real>(ne, gpu::real(0.3)));
     const gpu::EvalResult r = pipe.evaluate(3.0, 0.0, true);
-    std::vector<gpu::real> dc(ne), dv(ne);
-    gpu::deviceDownload(dc.data(), pipe.dc(), ne * sizeof(gpu::real));
-    gpu::deviceDownload(dv.data(), pipe.dv(), ne * sizeof(gpu::real));
+    const std::vector<gpu::real> dc = pipe.dense(pipe.dc()), dv = pipe.dense(pipe.dv());
     const int n = int(ne);
     for (int m : {1, 3}) {
         std::vector<double> x(n, 0.3), df0(n), g(m);

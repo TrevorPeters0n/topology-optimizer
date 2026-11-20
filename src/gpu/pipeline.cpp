@@ -5,12 +5,52 @@
 
 namespace topopt::gpu {
 
+template <class T> std::vector<T> Pipeline::toStored(const std::vector<T>& v) const {
+    const std::vector<int32_t>& at = solver_->elemList();
+    if (at.empty()) return v;
+    std::vector<T> out(at.size());
+    for (size_t q = 0; q < at.size(); ++q) out[q] = v[at[q]];
+    return out;
+}
+template <class T> std::vector<T> Pipeline::toGrid(const std::vector<T>& v) const {
+    const std::vector<int32_t>& at = solver_->elemList();
+    if (at.empty()) return v;
+    std::vector<T> out(gne_, T(0));
+    for (size_t q = 0; q < at.size(); ++q) out[at[q]] = v[q];
+    return out;
+}
+std::vector<double> Pipeline::dofsToStored(const std::vector<double>& v) const {
+    const std::vector<int32_t>& at = solver_->nodeList();
+    if (at.empty()) return v;
+    std::vector<double> out(3 * at.size());
+    for (size_t q = 0; q < at.size(); ++q)
+        for (int a = 0; a < 3; ++a) out[3 * q + a] = v[3 * size_t(at[q]) + a];
+    return out;
+}
+std::vector<double> Pipeline::dofsToGrid(const std::vector<double>& v) const {
+    const std::vector<int32_t>& at = solver_->nodeList();
+    if (at.empty()) return v;
+    std::vector<double> out(3 * gnn_, 0.0);
+    for (size_t q = 0; q < at.size(); ++q)
+        for (int a = 0; a < 3; ++a) out[3 * size_t(at[q]) + a] = v[3 * q + a];
+    return out;
+}
+std::vector<real> Pipeline::dense(const real* dev) const {
+    std::vector<real> v(ne_);
+    deviceDownload(v.data(), dev, ne_ * sizeof(real));
+    return toGrid(v);
+}
+long long Pipeline::storedIndex(size_t e) const {
+    const std::vector<int32_t>& of = solver_->elemIndex();
+    return of.empty() ? (long long)e : (long long)of[e];
+}
+std::vector<double> Pipeline::displacement(int loadCase) const { return dofsToGrid(u_[loadCase].download()); }
+
 Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(problem), set_(settings) {
     const Grid& g = prob_.grid;
-    ne_ = g.numElems();
-    nn_ = g.numNodes();
-    dims_ = Dims{g.nx, g.ny, g.nz};
-    if (prob_.cls.size() != ne_) throw std::runtime_error("Pipeline: element class array has wrong size");
+    gne_ = g.numElems();
+    gnn_ = g.numNodes();
+    if (prob_.cls.size() != gne_) throw std::runtime_error("Pipeline: element class array has wrong size");
     for (uint8_t c : prob_.cls) nInPart_ += (c != Outside);
     if (nInPart_ == 0) throw std::runtime_error("Pipeline: design space is empty");
     R_ = real(set_.rmin / g.h);
@@ -19,20 +59,28 @@ Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(
     SolverParams sp;
     sp.rtol = set_.solverRtol;
     sp.maxIter = set_.solverMaxIter;
-    solver_.reset(new GpuSolver(g, prob_.material.nu, sp));
+    // Only the part is stored on the GPU: outside voxels have no stiffness and no unknowns.
+    // (Void design voxels keep E_min and stay in the system.)
+    std::vector<uint8_t> active(gne_);
+    for (size_t e = 0; e < gne_; ++e) active[e] = prob_.cls[e] != Outside;
+    solver_.reset(new GpuSolver(g, prob_.material.nu, sp, &active));
+    dims_ = solver_->fineDims();
+    ne_ = solver_->storedElems();
+    nn_ = solver_->storedNodes();
 
-    cls_.resize(ne_); cls_.upload(prob_.cls);
+    cls_.resize(ne_); cls_.upload(toStored(prob_.cls));
     x_.resize(ne_); xNew_.resize(ne_); xTilde_.resize(ne_); xPhys_.resize(ne_);
     dc_.resize(ne_); dv_.resize(ne_); invW_.resize(ne_); tmp_.resize(ne_);
     filterWeights(dims_, R_, cls_.data(), invW_.data());
     partVol_ = double(nInPart_);
     if (!prob_.fill.empty()) {
-        if (prob_.fill.size() != ne_) throw std::runtime_error("Pipeline: fill array has wrong size");
-        std::vector<real> f(ne_, real(0));
+        if (prob_.fill.size() != gne_) throw std::runtime_error("Pipeline: fill array has wrong size");
+        std::vector<real> fg(gne_, real(0));
         partVol_ = 0;
-        for (size_t e = 0; e < ne_; ++e)
-            if (prob_.cls[e] != Outside) { f[e] = real(prob_.fill[e]); partVol_ += double(f[e]); }
+        for (size_t e = 0; e < gne_; ++e)
+            if (prob_.cls[e] != Outside) { fg[e] = real(prob_.fill[e]); partVol_ += double(fg[e]); }
         if (!(partVol_ > 0)) throw std::runtime_error("Pipeline: fill fractions are all zero");
+        std::vector<real> f = toStored(fg);
         fill_.resize(ne_); fill_.upload(f);
         for (auto& v : f) v = real(double(v) / partVol_);
         fillOverVol_.resize(ne_); fillOverVol_.upload(f);
@@ -40,17 +88,18 @@ Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(
 
     const size_t nc = prob_.cases.size();
     f_.resize(nc); u_.resize(nc); bcGroup_.assign(nc, -1);
-    std::vector<double> fh(3 * nn_);
+    std::vector<double> fh(3 * gnn_);
     int groups = 0;
     for (size_t i = 0; i < nc; ++i) {
         const LoadCase& lc = prob_.cases[i];
-        if (lc.fixed.size() != nn_) throw std::runtime_error("Pipeline: load case '" + lc.name + "' has no support mask");
+        if (lc.fixed.size() != gnn_) throw std::runtime_error("Pipeline: load case '" + lc.name + "' has no support mask");
         std::fill(fh.begin(), fh.end(), 0.0);
         for (const auto& [dof, val] : lc.load) {
-            if (dof >= 3 * nn_) throw std::runtime_error("Pipeline: load dof out of range");
+            if (dof >= 3 * gnn_) throw std::runtime_error("Pipeline: load dof out of range");
             fh[dof] += val;
         }
-        f_[i].resize(3 * nn_); f_[i].upload(fh);
+        // (A load on a node that touches no part voxel has nothing to act on and is dropped.)
+        f_[i].resize(3 * nn_); f_[i].upload(dofsToStored(fh));
         u_[i].resize(3 * nn_); setZero(3 * nn_, u_[i].data());
         for (size_t k = 0; k < i && bcGroup_[i] < 0; ++k)
             if (prob_.cases[k].fixed == lc.fixed) bcGroup_[i] = bcGroup_[k];
@@ -74,14 +123,14 @@ void Pipeline::resetWarmStart() {
 }
 
 void Pipeline::setDesign(const std::vector<real>& x) {
-    if (x.size() != ne_) throw std::runtime_error("Pipeline::setDesign: wrong size");
+    if (x.size() != gne_) throw std::runtime_error("Pipeline::setDesign: wrong size");
     std::vector<real> v = x;
-    for (size_t e = 0; e < ne_; ++e) {
+    for (size_t e = 0; e < gne_; ++e) {
         const uint8_t c = prob_.cls[e];
         if (c == Solid) v[e] = 1;
         else if (c != Design) v[e] = 0;
     }
-    x_.upload(v);
+    x_.upload(toStored(v));
 }
 
 void Pipeline::stress(int loadCase, double threshold, std::vector<real>& vonMises, std::vector<real>& dispMag) {
@@ -89,8 +138,8 @@ void Pipeline::stress(int loadCase, double threshold, std::vector<real>& vonMise
     const Material& m = prob_.material;
     const double lambda = m.E * m.nu / ((1 + m.nu) * (1 - 2 * m.nu)), mu = m.E / (2 * (1 + m.nu));
     elementStress(dims_, prob_.grid.h, lambda, mu, real(threshold), u_[loadCase].data(), xPhys_.data(), tmp_.data(), dv_.data());
-    vonMises = tmp_.download();
-    dispMag = dv_.download();
+    vonMises = toGrid(tmp_.download());
+    dispMag = toGrid(dv_.download());
 }
 
 double Pipeline::updatePhysical(double beta, const real* xDevice) {
@@ -165,7 +214,7 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
                 stressSensitivity(ne_, cls_.data(), xPhys_.data(), sig_.data(), tmp_.data(), PN, set_.stressP, set_.stressQ, E0H, EminH, real(penal), fillPtr(), gS_.data());
                 projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), gS_.data());
                 filterTranspose(dims_, R_, cls_.data(), invW_.data(), gS_.data(), tmp_.data());
-                res.dStress[i] = tmp_.download();
+                res.dStress[i] = toGrid(tmp_.download());
             }
         }
     }

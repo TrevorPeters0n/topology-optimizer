@@ -1104,11 +1104,13 @@ void drawRunWindow(App& app, float width, float height) {
             for (const auto& c : app.cases) nCases += c.enabled;
             const size_t partVox = size_t(app.meshVolume / (o.h * o.h * o.h));
             const int mmaM = 1 + (app.opt.stressConstraint ? std::max(1, nCases) : 0);
-            const double mb = estimateGpuBytes(g, std::max(1, nCases), partVox, mmaM) / 1048576.0;
+            // Exact once the voxels at this size exist, estimated from the part volume before.
+            const bool exact = app.haveVoxels && app.vox.grid.nx == g.nx && app.vox.grid.ny == g.ny && app.vox.grid.nz == g.nz && app.vox.grid.h == g.h;
+            const double mb = estimateGpuBytes(g, std::max(1, nCases), exact ? &app.vox.cls : nullptr, partVox, mmaM) / 1048576.0;
             ImGui::Text("Grid %d x %d x %d = %.2f M voxels", g.nx, g.ny, g.nz, g.numElems() / 1e6);
             ImGui::Text("Part: about %.2f M voxels", app.meshVolume / (o.h * o.h * o.h) / 1e6);
             const ImVec4 col = mb > 3500 ? ImVec4(1, 0.3f, 0.3f, 1) : (mb > 2500 ? ImVec4(1, 0.75f, 0.2f, 1) : ImVec4(0.8f, 0.8f, 0.8f, 1));
-            ImGui::TextColored(col, "GPU memory: ~%.0f MB (+ ~400 MB CUDA)", mb);
+            ImGui::TextColored(col, "GPU memory: ~%.0f MB (+ ~400 MB CUDA)%s", mb, exact ? "" : ", estimate");
             if (mb > 3500) ImGui::TextColored(col, "Over the 4 GB budget: increase the voxel size.");
             const double thin = std::min({app.hi[0] - app.lo[0], app.hi[1] - app.lo[1], app.hi[2] - app.lo[2]}) / o.h;
             if (thin < 4) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "Thinnest dimension is %.1f voxels;\nbending needs about 4 or more.", thin);

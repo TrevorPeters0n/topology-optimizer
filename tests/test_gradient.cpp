@@ -107,9 +107,7 @@ static void runCase(double penal, double beta) {
     gpu::Pipeline pipe(p, s);
     pipe.setDesign(std::vector<gpu::real>(x.begin(), x.end()));
     const gpu::EvalResult r = pipe.evaluate(penal, beta, true);
-    std::vector<gpu::real> dc(ne), dv(ne);
-    gpu::deviceDownload(dc.data(), pipe.dc(), ne * sizeof(gpu::real));
-    gpu::deviceDownload(dv.data(), pipe.dv(), ne * sizeof(gpu::real));
+    const std::vector<gpu::real> dc = pipe.dense(pipe.dc()), dv = pipe.dense(pipe.dv());
     double num = 0, den = 0, numV = 0, denV = 0;
     for (size_t e : design) {
         num += (dc[e] - ref.dc[e]) * (dc[e] - ref.dc[e]); den += ref.dc[e] * ref.dc[e];

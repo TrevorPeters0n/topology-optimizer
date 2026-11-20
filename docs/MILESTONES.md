@@ -967,3 +967,46 @@ and without `--partial-volume`: weighted compliance 1091.0 vs 1092.1 N·mm,
 final-part surface peak 51.95 vs 51.94 MPa (pull case), 0.41 vs 0.29 s per
 iteration. At this resolution the bracket's critical stress is not at a
 resolved original surface, so the option changes little here.
+
+## Only the part on the GPU (HANDOFF item 1)
+
+Every multigrid level now stores node and voxel arrays only for the part's
+voxels and the nodes touching them, with grid ↔ stored maps (THEORY section
+16). Dense problems (every voxel in the part, e.g. the box benchmarks) keep
+the old direct indexing.
+
+Sample bracket, 2 load cases, `run-setup … --h <h> --max-iter 12`, GPU memory
+as reported by the run (all solver, pipeline and GPU-MMA buffers; the CUDA
+context of ~400 MB comes on top), time per iteration as the median of
+iterations 3–12:
+
+| | 0.5 mm: before | 0.5 mm: now | 0.25 mm: before | 0.25 mm: now |
+|---|---:|---:|---:|---:|
+| grid / part voxels | 1.15 M / 194 k | | 9.18 M / 1.56 M | |
+| GPU buffers | 325 MB | 93 MB (÷3.5) | 2569 MB | 719 MB (÷3.6) |
+| time per iteration | 1.03 s | 0.45 s | 7.98 s | 3.75 s |
+| history (objective, change, PCG iterations, 12 its) | | identical to all printed digits | | identical to all printed digits |
+
+The density files are not bit-identical: the dot products sum the same terms
+in a different order (THEORY 16). The HANDOFF target was "about a fifth"; the
+reduction is 3.5×. What remains is mostly per stored node (CG vectors and
+displacement + load per load case, ~220 B per node with two cases) and the
+GPU MMA, which this session added (15 + 2m doubles per design voxel, 26 MB of
+the 93 MB at 0.5 mm). The grid-sized parts left are the maps (8 B per grid
+voxel) and the Dirichlet masks (1 B per grid node). `estimateGpuBytes` counts
+the stored entries exactly once the voxels exist (CLI `voxelize`, app after
+"Preview voxels"): 83 / 645 MB for one load case at 0.5 / 0.25 mm, which with
+the second case's 48 B per node is within 3 % of the measured 93 / 719 MB.
+
+0.25 mm (1.56 M part voxels, 28 M dofs on the full grid) now fits in 0.72 GB
+instead of 2.6 GB, so the prompt's "1–2 M voxels on a 4 GB GPU" holds for this
+part with room for several load cases.
+
+Tests: all pass unchanged. Where the part does not fill its grid, results
+differ only by summation order, e.g. the L-bracket of `test_stress_opt`
+(96×8×96 box with a re-entrant cut-out): compliance-only 47.208 → 47.212 N·mm
+(179 iterations both), stress-limited 49.28 → 49.29 N·mm (214 → 208
+iterations); `test_min_volume` case c 0.2049 → 0.2022 volume. These are the
+non-convex path amplifying round-off, as documented for the GPU MMA above; on
+the bracket at 0.5 and 0.25 mm the first 12 iterations agree to every printed
+digit.

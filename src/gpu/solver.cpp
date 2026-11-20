@@ -13,7 +13,36 @@ double now() {
 }
 } // namespace
 
-GpuSolver::GpuSolver(const Grid& grid, double nu, SolverParams params) : params_(params) {
+namespace {
+// Stored voxels and nodes of one level from its active-voxel flags. Fills the host lists and
+// uploads the maps; leaves everything empty (identity) if every voxel is active.
+void buildStorage(const Grid& g, const std::vector<uint8_t>& active, std::vector<int32_t>& elemAt, std::vector<int32_t>& elemOf,
+                  std::vector<int32_t>& nodeAt) {
+    elemAt.clear(); elemOf.clear(); nodeAt.clear();
+    size_t na = 0;
+    for (uint8_t a : active) na += a != 0;
+    if (na == active.size()) return;
+    elemOf.assign(active.size(), -1);
+    for (size_t e = 0; e < active.size(); ++e)
+        if (active[e]) { elemOf[e] = int32_t(elemAt.size()); elemAt.push_back(int32_t(e)); }
+    std::vector<uint8_t> nodeOn(g.numNodes(), 0);
+    for (int32_t e : elemAt) {
+        const int i = int(e % g.nx), j = int((e / g.nx) % g.ny), k = int(e / (size_t(g.nx) * g.ny));
+        for (int m = 0; m < 8; ++m) nodeOn[g.elemNode(i, j, k, m)] = 1;
+    }
+    for (size_t n = 0; n < nodeOn.size(); ++n) if (nodeOn[n]) nodeAt.push_back(int32_t(n));
+}
+} // namespace
+
+void GpuSolver::setModulusH(const std::vector<real>& EhGrid) {
+    Level& L = levels_[0];
+    if (L.hElemAt.empty()) { L.Eh.upload(EhGrid); return; }
+    std::vector<real> v(L.hElemAt.size());
+    for (size_t s = 0; s < v.size(); ++s) v[s] = EhGrid[L.hElemAt[s]];
+    L.Eh.upload(v);
+}
+
+GpuSolver::GpuSolver(const Grid& grid, double nu, SolverParams params, const std::vector<uint8_t>* activeElems) : params_(params) {
     ke_ = elementStiffness(nu);
     lmax_ = jacobiEigenBound(ke_);
     kdiag_ = ke_[0];
@@ -36,12 +65,43 @@ GpuSolver::GpuSolver(const Grid& grid, double nu, SolverParams params) : params_
         throw std::runtime_error("GpuSolver: coarsest level has " + std::to_string(gc.numDofs()) +
                                  " dofs; grid dimensions must be divisible by a higher power of two");
 
+    // Storage per level: the fine level from activeElems, each coarse voxel if any child is stored.
+    std::vector<uint8_t> active = activeElems ? *activeElems : std::vector<uint8_t>(grid.numElems(), 1);
+    if (active.size() != grid.numElems()) throw std::runtime_error("GpuSolver: activeElems has the wrong size");
     for (size_t l = 0; l < levels_.size(); ++l) {
         Level& L = levels_[l];
-        const size_t nn = L.grid.numNodes(), ne = L.grid.numElems();
+        const Grid& g = L.grid;
+        if (l > 0) {
+            const Grid& f = levels_[l - 1].grid;
+            std::vector<uint8_t> ca(g.numElems(), 0);
+            for (int k = 0; k < f.nz; ++k)
+                for (int j = 0; j < f.ny; ++j)
+                    for (int i = 0; i < f.nx; ++i)
+                        if (active[f.elem(i, j, k)]) ca[g.elem(i / 2, j / 2, k / 2)] = 1;
+            active.swap(ca);
+        }
+        std::vector<int32_t> elemOf;
+        buildStorage(g, active, L.hElemAt, elemOf, L.hNodeAt);
+        if (!L.hElemAt.empty()) {
+            std::vector<int32_t> nodeOf(g.numNodes(), -1);
+            for (size_t q = 0; q < L.hNodeAt.size(); ++q) nodeOf[L.hNodeAt[q]] = int32_t(q);
+            L.elemAt.resize(L.hElemAt.size()); L.elemAt.upload(L.hElemAt);
+            L.elemOf.resize(elemOf.size()); L.elemOf.upload(elemOf);
+            L.nodeAt.resize(L.hNodeAt.size()); L.nodeAt.upload(L.hNodeAt);
+            L.nodeOf.resize(nodeOf.size()); L.nodeOf.upload(nodeOf);
+            L.dims.nodeOf = L.nodeOf.data(); L.dims.nodeAt = L.nodeAt.data();
+            L.dims.elemOf = L.elemOf.data(); L.dims.elemAt = L.elemAt.data();
+            L.dims.storedNodes = (long long)L.hNodeAt.size();
+            L.dims.storedElems = (long long)L.hElemAt.size();
+            if (l == 0) L.hElemOf = std::move(elemOf);
+        }
+    }
+    for (size_t l = 0; l < levels_.size(); ++l) {
+        Level& L = levels_[l];
+        const size_t nn = size_t(L.dims.nodes()), ne = size_t(L.dims.elems());
         L.Eh.resize(ne);
         L.invDiag.resize(nn);
-        L.userMask.resize(nn);
+        L.userMask.resize(L.grid.numNodes());
         L.effMask.resize(nn);
         const bool coarsest = (l + 1 == levels_.size());
         if (l > 0) { L.x.resize(3 * nn); L.b.resize(3 * nn); }
@@ -50,7 +110,7 @@ GpuSolver::GpuSolver(const Grid& grid, double nu, SolverParams params) : params_
             setZero(3 * nn, L.d.data());
         }
     }
-    const size_t nd = grid.numDofs();
+    const size_t nd = 3 * size_t(levels_[0].dims.nodes());
     r_.resize(nd); p_.resize(nd); q_.resize(nd); rf_.resize(nd); z_.resize(nd);
     hostB_.resize(gc.numDofs());
     hostX_.resize(gc.numDofs());
@@ -64,17 +124,27 @@ void GpuSolver::setup() {
         Level& L = levels_[l];
         if (l > 0) {
             Level& F = levels_[l - 1];
-            coarsenEh(F.dims, F.Eh.data(), L.Eh.data());
+            coarsenEh(F.dims, L.dims, F.Eh.data(), L.Eh.data());
             if (masksDirty_) coarsenMask(F.dims, F.userMask.data(), L.userMask.data());
         }
         buildDiag(L.dims, L.Eh.data(), L.userMask.data(), real(kdiag_), L.effMask.data(), L.invDiag.data());
     }
     masksDirty_ = false;
     // Coarsest level: assemble + factorize on the CPU in double.
+    // (The coarsest level is assembled on its whole grid: stored values are scattered back, the
+    // nodes that are not stored are fixed, which is what they are in the operator anyway.)
     Level& C = levels_.back();
     const std::vector<real> EhR = C.Eh.download();
-    std::vector<double> Eh(EhR.begin(), EhR.end());
-    const std::vector<uint8_t> mask = C.effMask.download();
+    const std::vector<uint8_t> maskS = C.effMask.download();
+    std::vector<double> Eh(C.grid.numElems(), 0.0);
+    std::vector<uint8_t> mask(C.grid.numNodes(), uint8_t(7));
+    if (C.hElemAt.empty()) {
+        Eh.assign(EhR.begin(), EhR.end());
+        mask = maskS;
+    } else {
+        for (size_t q = 0; q < C.hElemAt.size(); ++q) Eh[C.hElemAt[q]] = EhR[q];
+        for (size_t q = 0; q < C.hNodeAt.size(); ++q) mask[C.hNodeAt[q]] = maskS[q];
+    }
     coarse_.reset(new RefFE(C.grid, ke_, Eh, mask));
     setupSeconds_ = now() - t0;
 }
@@ -84,7 +154,7 @@ void GpuSolver::smooth(Level& L, const real* b, real* x, bool zeroInit) {
     const double theta = 0.5 * (lmax_ + lmin), delta = 0.5 * (lmax_ - lmin);
     const double sigma = theta / delta;
     double rho = 1.0 / sigma;
-    const size_t nn = L.grid.numNodes();
+    const size_t nn = size_t(L.dims.nodes());
     if (zeroInit) {
         chebUpdate(nn, L.invDiag.data(), b, L.d.data(), x, 0, real(1.0 / theta), 1);
     } else {
@@ -103,24 +173,40 @@ void GpuSolver::vcycle(int l, const real* b, real* x) {
     Level& L = levels_[l];
     if (l + 1 == int(levels_.size())) {
         const size_t nd = L.grid.numDofs();
+        const size_t ns = 3 * size_t(L.dims.nodes());
+        std::vector<real> sb(ns), sx(ns);
+        deviceDownload(sb.data(), b, ns * sizeof(real));
+        // grid-ordered right-hand side (zero at nodes that are not stored)
+        auto toGrid = [&](const std::vector<real>& in, auto& out) {
+            std::fill(out.begin(), out.end(), 0);
+            if (L.hNodeAt.empty()) { for (size_t q = 0; q < ns; ++q) out[q] = in[q]; return; }
+            for (size_t q = 0; q < L.hNodeAt.size(); ++q)
+                for (int a = 0; a < 3; ++a) out[3 * size_t(L.hNodeAt[q]) + a] = in[3 * q + a];
+        };
+        auto fromGrid = [&](const auto& in, std::vector<real>& out) {
+            if (L.hNodeAt.empty()) { for (size_t q = 0; q < ns; ++q) out[q] = real(in[q]); return; }
+            for (size_t q = 0; q < L.hNodeAt.size(); ++q)
+                for (int a = 0; a < 3; ++a) out[3 * q + a] = real(in[3 * size_t(L.hNodeAt[q]) + a]);
+        };
 #ifdef TOPOPT_DOUBLE
         std::vector<double> tb(nd);
-        deviceDownload(tb.data(), b, nd * sizeof(real));
-        std::vector<double> tx = coarse_->solve(tb);
-        deviceUpload(x, tx.data(), nd * sizeof(real));
+        toGrid(sb, tb);
+        const std::vector<double> tx = coarse_->solve(tb);
+        fromGrid(tx, sx);
 #else
-        deviceDownload(hostB_.data(), b, nd * sizeof(real));
+        toGrid(sb, hostB_);
         coarse_->solve(hostB_.data(), hostX_.data());
-        deviceUpload(x, hostX_.data(), nd * sizeof(real));
+        fromGrid(hostX_, sx);
 #endif
+        deviceUpload(x, sx.data(), ns * sizeof(real));
         return;
     }
     Level& N = levels_[l + 1];
     smooth(L, b, x, true);
     applyK<real>(L.dims, L.Eh.data(), L.effMask.data(), x, b, L.r.data());
-    restrictResidual(L.dims, L.r.data(), N.effMask.data(), N.b.data());
+    restrictResidual(L.dims, N.dims, L.r.data(), N.effMask.data(), N.b.data());
     vcycle(l + 1, N.b.data(), N.x.data());
-    prolongAdd(L.dims, N.x.data(), L.effMask.data(), x);
+    prolongAdd(L.dims, N.dims, N.x.data(), L.effMask.data(), x);
     smooth(L, b, x, false);
 }
 
@@ -134,7 +220,7 @@ SolveStats GpuSolver::solve(const double* f, double* u) {
     SolveStats st;
     const double t0 = now();
     Level& L = levels_[0];
-    const size_t nn = L.grid.numNodes(), nd = 3 * nn;
+    const size_t nn = size_t(L.dims.nodes()), nd = 3 * nn;
 
     convert(nd, f, q_.data());
     maskVector(nn, L.effMask.data(), q_.data());
@@ -185,12 +271,23 @@ SolveStats GpuSolver::solve(const double* f, double* u) {
 
 SolveStats GpuSolver::solve(const std::vector<double>& f, std::vector<double>& u) {
     const size_t nd = grid().numDofs();
-    DeviceBuffer<double> fd(nd), ud(nd);
-    fd.upload(f);
+    const std::vector<int32_t>& at = levels_[0].hNodeAt;
     if (u.size() != nd) u.assign(nd, 0.0);
-    ud.upload(u);
+    const size_t ns = 3 * storedNodes();
+    std::vector<double> fs(ns), us(ns);
+    for (size_t q = 0; q < ns / 3; ++q)
+        for (int a = 0; a < 3; ++a) {
+            const size_t gq = 3 * (at.empty() ? q : size_t(at[q])) + a;
+            fs[3 * q + a] = f[gq]; us[3 * q + a] = u[gq];
+        }
+    DeviceBuffer<double> fd(ns), ud(ns);
+    fd.upload(fs);
+    ud.upload(us);
     SolveStats st = solve(fd.data(), ud.data());
-    ud.download(u.data());
+    ud.download(us.data());
+    std::fill(u.begin(), u.end(), 0.0);
+    for (size_t q = 0; q < ns / 3; ++q)
+        for (int a = 0; a < 3; ++a) u[3 * (at.empty() ? q : size_t(at[q])) + a] = us[3 * q + a];
     return st;
 }
 

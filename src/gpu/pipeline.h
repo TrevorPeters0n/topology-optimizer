@@ -26,20 +26,27 @@ public:
     Pipeline(const Problem& problem, const OptSettings& settings);
 
     const Problem& problem() const { return prob_; }
-    size_t numElems() const { return ne_; }
+    size_t numElems() const { return gne_; }        // voxels of the grid (host fields are grid-ordered)
+    // Device arrays (x(), dc(), dv(), ...) hold only the stored voxels: the part (class != Outside),
+    // in grid order (docs/THEORY.md section 16). numStored() is their length.
+    size_t numStored() const { return ne_; }
+    // Grid-ordered host copy of a stored per-voxel device array (zero outside the part).
+    std::vector<real> dense(const real* storedDevice) const;
+    // Stored index of grid voxel e, or -1 if it is not stored.
+    long long storedIndex(size_t e) const;
     size_t numInPart() const { return nInPart_; }
     // Part volume in voxels: the sum of fill fractions (= numInPart() without a fill field).
     double partVolumeVoxels() const { return partVol_; }
 
     void setDesign(const std::vector<real>& x);   // passive voxels are overwritten (1 / 0)
-    std::vector<real> design() const { return x_.download(); }
-    std::vector<real> physicalDensity() const { return xPhys_.download(); }
-    std::vector<real> filteredDensity() const { return xTilde_.download(); }
+    std::vector<real> design() const { return dense(x_.data()); }
+    std::vector<real> physicalDensity() const { return dense(xPhys_.data()); }
+    std::vector<real> filteredDensity() const { return dense(xTilde_.data()); }
     // Von Mises stress [MPa] and displacement magnitude [mm] per voxel for a load case, from the
     // displacements of the last evaluate(). Voxels with physical density below `threshold` get 0.
     // Uses the sensitivity buffers as scratch: call it between optimizer steps, not inside one.
     void stress(int loadCase, double threshold, std::vector<real>& vonMises, std::vector<real>& dispMag);
-    std::vector<double> displacement(int loadCase) const { return u_[loadCase].download(); }
+    std::vector<double> displacement(int loadCase) const; // grid-ordered, 3 per grid node
 
     // xTilde, xPhys from the design buffer `x` (default: current design). Returns volume fraction.
     double updatePhysical(double beta, const real* xDevice = nullptr);
@@ -63,7 +70,12 @@ public:
 private:
     Problem prob_;
     OptSettings set_;
-    size_t ne_ = 0, nn_ = 0, nInPart_ = 0;
+    size_t ne_ = 0, nn_ = 0, nInPart_ = 0;   // ne_, nn_: STORED voxels / nodes
+    size_t gne_ = 0, gnn_ = 0;                // grid voxels / nodes
+    template <class T> std::vector<T> toStored(const std::vector<T>& gridElems) const;
+    template <class T> std::vector<T> toGrid(const std::vector<T>& storedElems) const;
+    std::vector<double> dofsToStored(const std::vector<double>& gridDofs) const;
+    std::vector<double> dofsToGrid(const std::vector<double>& storedDofs) const;
     Dims dims_{};
     real R_ = 0; // filter radius in voxels
     DeviceBuffer<uint8_t> cls_;

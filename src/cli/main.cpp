@@ -266,7 +266,8 @@ int main(int argc, char** argv) {
             for (const auto& a : args) if (a == "--mma-cpu") o.mmaOnGpu = false;
             for (const auto& a : args) if (a == "--min-volume") { o.formulation = Formulation::MinVolume; o.optimizer = OptimizerKind::MMA; }
             for (const auto& a : args) if (a == "--partial-volume") o.partialVolume = true;
-            const std::string ps = option("--penal-start", ""), mv = option("--move", "");
+            const std::string ps = option("--penal-start", ""), mv = option("--move", ""), mi = option("--max-iter", "");
+            if (!mi.empty()) o.maxIter = std::stoi(mi);
             if (!ps.empty()) o.penalStart = std::stod(ps);
             if (!mv.empty()) o.move = std::stod(mv);
             const double cl = std::stod(option("--compliance-limit", "0"));
@@ -362,7 +363,7 @@ int main(int argc, char** argv) {
                         r.grid.ny, r.grid.nz, 1 << r.padPower, r.grid.numElems(), r.inside, now() - t1);
             std::printf("Voxel volume %.6g mm^3 (%+.3f %% vs mesh), %zu voxels decided by majority vote\n", r.voxelVolume,
                         100 * (r.voxelVolume - r.meshVolume) / r.meshVolume, r.disagreements);
-            std::printf("Estimated GPU buffers for 1 load case: %.0f MB\n", estimateGpuBytes(r.grid, 1) / 1048576.0);
+            std::printf("Estimated GPU buffers for 1 load case: %.0f MB\n", estimateGpuBytes(r.grid, 1, &r.cls) / 1048576.0);
             const std::string out = option("--out", "");
             if (!out.empty()) {
                 std::filesystem::create_directories(out);

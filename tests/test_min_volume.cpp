@@ -114,8 +114,7 @@ static void gradientCase(double penal, double beta) {
         tt::checkBelow(best, 1e-5, "CPU: compliance_i gradient vs central FD of compliance_i, worst rel. error at best step");
         tt::checkTrue(err[0] / err[1] >= 30.0 || err[1] <= 1e-6, "CPU: FD error falls >= 30x from h=1e-2 to h=1e-3 (or is below 1e-6 there)");
 
-        std::vector<gpu::real> dcc(ne);
-        gpu::deviceDownload(dcc.data(), pipe.dcCase(c), ne * sizeof(gpu::real));
+        const std::vector<gpu::real> dcc = pipe.dense(pipe.dcCase(c));
         double num = 0, den = 0;
         for (size_t e : design) { const double d = double(dcc[e]) - ref.dc[e]; num += d * d; den += ref.dc[e] * ref.dc[e]; }
         tt::checkRel(r.compliance[c], both.compliance[c], 1e-4, "GPU compliance_i vs CPU reference");

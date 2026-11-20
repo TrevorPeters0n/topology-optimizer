@@ -22,6 +22,7 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
         if (problem.cls[e] == Solid) nSolid += problem.fillAt(e);
     }
     if (designIdx_.empty()) throw std::runtime_error("Optimizer: no design voxels");
+    for (uint32_t e : designIdx_) designStored_.push_back(uint32_t(pipe_->storedIndex(e)));
     const bool minVol = set_.formulation == Formulation::MinVolume;
     const double minFrac = nSolid / pipe_->partVolumeVoxels();
     if (!minVol && set_.volfrac <= minFrac)
@@ -71,8 +72,8 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
         const int m = int(cons_.size());
         if (set_.mmaOnGpu) {
             gmma_.reset(new GpuMMA(designIdx_.size(), m));
-            designIdxDev_.resize(designIdx_.size());
-            designIdxDev_.upload(designIdx_);
+            designIdxDev_.resize(designStored_.size());
+            designIdxDev_.upload(designStored_);
         } else {
             mma_.reset(new MMA(int(designIdx_.size()), m));
         }
@@ -94,7 +95,7 @@ bool Optimizer::continuationDone() const {
 
 void Optimizer::updateOC() {
     Pipeline& p = *pipe_;
-    const size_t ne = p.numElems();
+    const size_t ne = p.numStored();
     // Bracket for the Lagrange multiplier, scaled so the bisection is unit-independent.
     const double scale = std::max(-sum(ne, p.dc()) / std::max(sum(ne, p.dv()), 1e-300), 1e-300);
     double l1 = 0, l2 = 1e9 * scale;
@@ -154,9 +155,10 @@ void Optimizer::updateMMA(const EvalResult& r) {
     const size_t ne = p.numElems();
     const int n = int(designIdx_.size());
     const bool minVol = set_.formulation == Formulation::MinVolume;
-    std::vector<real> dc(ne), dv(ne), tmp(ne);
-    deviceDownload(dc.data(), p.dc(), ne * sizeof(real));
-    deviceDownload(dv.data(), p.dv(), ne * sizeof(real));
+    const size_t ns = p.numStored();
+    std::vector<real> dc(ns), dv(ns), tmp(ns);
+    deviceDownload(dc.data(), p.dc(), ns * sizeof(real));
+    deviceDownload(dv.data(), p.dv(), ns * sizeof(real));
     const double odiv = objectiveDivisor(r);
     std::vector<double> div;
     const std::vector<double> g = constraintValues(r, div);
@@ -165,17 +167,16 @@ void Optimizer::updateMMA(const EvalResult& r) {
     std::vector<std::vector<double>> dg(m, std::vector<double>(n, 0.0));
     const std::vector<real>& obj = minVol ? dv : dc;
     for (int j = 0; j < n; ++j) {
-        const uint32_t e = designIdx_[j];
-        x[j] = xHost_[e];
-        df0[j] = double(obj[e]) / odiv;
+        x[j] = xHost_[designIdx_[j]];
+        df0[j] = double(obj[designStored_[j]]) / odiv;
     }
     for (int c = 0; c < m; ++c) {
         const Con& k = cons_[c];
         if (k.kind == Con::Volume) {
-            for (int j = 0; j < n; ++j) dg[c][j] = double(dv[designIdx_[j]]) / div[c];
+            for (int j = 0; j < n; ++j) dg[c][j] = double(dv[designStored_[j]]) / div[c];
         } else if (k.kind == Con::Compliance) {
-            deviceDownload(tmp.data(), p.dcCase(k.lc), ne * sizeof(real));
-            for (int j = 0; j < n; ++j) dg[c][j] = double(tmp[designIdx_[j]]) / div[c];
+            deviceDownload(tmp.data(), p.dcCase(k.lc), ns * sizeof(real));
+            for (int j = 0; j < n; ++j) dg[c][j] = double(tmp[designStored_[j]]) / div[c];
         } else {
             const std::vector<real>& ds = r.dStress[k.lc];
             const double sc = stressNorm_[k.k] / set_.stressLimit;
@@ -186,7 +187,7 @@ void Optimizer::updateMMA(const EvalResult& r) {
     mma_->update(x, df0, g, dg, xmin, xmax, moveLimit());
     std::vector<real> xn = xHost_;
     for (int j = 0; j < n; ++j) xn[designIdx_[j]] = real(x[j]);
-    deviceUpload(p.x(), xn.data(), ne * sizeof(real));
+    p.setDesign(xn);
 }
 
 void Optimizer::updateMMAGpu(const EvalResult& r) {

@@ -12,10 +12,27 @@ using real = double;
 using real = float;
 #endif
 
+#ifdef __CUDACC__
+#define TOPOPT_HD __host__ __device__
+#else
+#define TOPOPT_HD
+#endif
+
+// Logical grid of one multigrid level plus its compact storage (docs/THEORY.md section 16).
+// Node and voxel arrays hold only the STORED entries, in grid order: voxels of the part (the
+// fine level: class != Outside; coarse levels: any child stored) and the nodes touching them.
+// Null maps mean every grid node / voxel is stored (index = grid index).
 struct Dims {
-    int nx, ny, nz;
-    size_t nodes() const { return size_t(nx + 1) * (ny + 1) * (nz + 1); }
-    size_t elems() const { return size_t(nx) * ny * nz; }
+    int nx = 0, ny = 0, nz = 0;
+    const int32_t* nodeOf = nullptr; // grid node -> stored node, -1 if not stored
+    const int32_t* nodeAt = nullptr; // stored node -> grid node
+    const int32_t* elemOf = nullptr; // grid voxel -> stored voxel, -1 if not stored
+    const int32_t* elemAt = nullptr; // stored voxel -> grid voxel
+    long long storedNodes = 0, storedElems = 0;
+    TOPOPT_HD long long gridNodes() const { return (long long)(nx + 1) * (ny + 1) * (nz + 1); }
+    TOPOPT_HD long long gridElems() const { return (long long)nx * ny * nz; }
+    TOPOPT_HD long long nodes() const { return nodeAt ? storedNodes : gridNodes(); }   // stored counts
+    TOPOPT_HD long long elems() const { return elemAt ? storedElems : gridElems(); }
 };
 
 // Precision model (docs/THEORY.md section 3.5): `real` (float32) is used for the
@@ -37,17 +54,19 @@ void applyK(Dims d, const real* Eh, const uint8_t* mask, const T* x, const typen
 
 // effMask = userMask | (FixAll if no adjacent element has stiffness);
 // invDiag[n] = 1 / (kdiag * sum of adjacent Eh), 0 where there is none.
+// userMask is indexed by GRID node (it is kept for every grid node, 1 byte each); effMask and
+// invDiag by stored node.
 void buildDiag(Dims d, const real* Eh, const uint8_t* userMask, real kdiag, uint8_t* effMask, real* invDiag);
 
 // Coarse Eh = (1/4) * sum of the 8 children Eh  (= 2h * mean modulus).
-void coarsenEh(Dims fine, const real* EhFine, real* EhCoarse);
-// Coarse node fixed (per axis) if any of the 27 surrounding fine nodes is.
+void coarsenEh(Dims fine, Dims coarse, const real* EhFine, real* EhCoarse);
+// Coarse node fixed (per axis) if any of the 27 surrounding fine nodes is. Grid-indexed masks.
 void coarsenMask(Dims fine, const uint8_t* maskFine, uint8_t* maskCoarse);
 
 // bc = P^T rf  (then masked with the coarse mask)
-void restrictResidual(Dims fine, const real* rf, const uint8_t* maskCoarse, real* bc);
+void restrictResidual(Dims fine, Dims coarse, const real* rf, const uint8_t* maskCoarse, real* bc);
 // xf += P xc   (masked with the fine mask)
-void prolongAdd(Dims fine, const real* xc, const uint8_t* maskFine, real* xf);
+void prolongAdd(Dims fine, Dims coarse, const real* xc, const uint8_t* maskFine, real* xf);
 
 // Chebyshev/Jacobi update:  d = c1*d + c2*invDiag*r ;  x += d
 // mode 0: as written; mode 1: old d ignored and x = d (zero initial guess); mode 2: old d ignored, x += d.
