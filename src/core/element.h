@@ -19,6 +19,11 @@ std::array<double, 144> strainDisp(double xi, double eta, double zeta, double h)
 // (exact for this element).
 KE24 elementStiffness(double nu);
 
+// Unit-modulus stiffness of a box element with edges (ax, ay, az) (any length unit;
+// K = E * keBox for modulus E). keBox(1,1,1) equals elementStiffness up to round-off and
+// keBox(s,s,s) = s * keBox(1,1,1). Used for the semi-coarsened multigrid levels.
+KE24 elementStiffnessBox(double nu, double ax, double ay, double az);
+
 // Rigorous upper bound on the eigenvalues of D^-1 K for ANY non-negative
 // modulus distribution on the grid: lambda_max( diag(KE0)^-1 KE0 ).
 // (THEORY.md section 3.3.) Used by the Chebyshev smoother.

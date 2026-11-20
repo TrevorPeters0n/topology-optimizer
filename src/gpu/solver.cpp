@@ -1,5 +1,6 @@
 #include "solver.h"
 #include "../core/ref_fe.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -50,15 +51,52 @@ GpuSolver::GpuSolver(const Grid& grid, double nu, SolverParams params, const std
         if (std::abs(ke_[q * 24 + q] - kdiag_) > 1e-12 * kdiag_) throw std::runtime_error("KE0 diagonal not uniform");
     setElementStiffness(ke_.data());
 
-    // Level hierarchy: coarsen while possible.
+    // Level hierarchy: coarsen all three axes while possible (as before); if that stops with a
+    // large coarsest level (a thin plate: one axis odd early), keep halving the axes that can.
     Grid g = grid;
+    int halved = 7;
+    double edge[3] = {1, 1, 1};
     for (int l = 0; l < params_.maxLevels; ++l) {
         Level L;
         L.grid = g;
-        L.dims = Dims{g.nx, g.ny, g.nz};
+        L.dims.nx = g.nx; L.dims.ny = g.ny; L.dims.nz = g.nz;
+        L.dims.ke = l;
+        L.dims.halved = halved;
+        for (int a = 0; a < 3; ++a) L.edge[a] = edge[a];
         levels_.push_back(std::move(L));
-        if (!g.canCoarsen()) break;
-        g = g.coarsened();
+        int next = 0;
+        if (g.canCoarsen()) next = 7;
+        else if (g.numDofs() > params_.semiCoarsenAbove) {
+            const int n[3] = {g.nx, g.ny, g.nz};
+            for (int a = 0; a < 3; ++a) if (n[a] % 2 == 0 && n[a] >= 2) next |= 1 << a;
+        }
+        if (!next) break;
+        if (next & 1) { g.nx /= 2; edge[0] *= 2; }
+        if (next & 2) { g.ny /= 2; edge[1] *= 2; }
+        if (next & 4) { g.nz /= 2; edge[2] *= 2; }
+        g.h *= 2;
+        halved = next;
+    }
+    // Element matrices: a level whose elements are cubes uses KE0 with Eh = mean E * h * edge (the
+    // original rediscretization, bit for bit); a box level uses keBox(edge) / scale with scale = its
+    // longest edge, so Eh keeps the same meaning (mean E * h * scale).
+    for (size_t l = 0; l < levels_.size(); ++l) {
+        Level& L = levels_[l];
+        const bool cube = L.edge[0] == L.edge[1] && L.edge[1] == L.edge[2];
+        L.scale = std::max({L.edge[0], L.edge[1], L.edge[2]});
+        if (cube) {
+            L.ke = ke_;
+        } else {
+            L.ke = elementStiffnessBox(nu, L.edge[0], L.edge[1], L.edge[2]);
+            for (double& v : L.ke) v /= L.scale;
+        }
+        L.lmax = cube ? lmax_ : jacobiEigenBound(L.ke);
+        for (int a = 0; a < 3; ++a) {
+            L.kdiag[a] = L.ke[a * 24 + a];
+            for (int m = 0; m < 8; ++m)
+                if (std::abs(L.ke[(3 * m + a) * 25] - L.kdiag[a]) > 1e-12 * L.kdiag[a]) throw std::runtime_error("element diagonal not uniform per axis");
+        }
+        if (l > 0) setElementStiffness(L.ke.data(), int(l));
     }
     const Grid& gc = levels_.back().grid;
     if (gc.numDofs() > params_.maxCoarseDofs)
@@ -74,10 +112,11 @@ GpuSolver::GpuSolver(const Grid& grid, double nu, SolverParams params, const std
         if (l > 0) {
             const Grid& f = levels_[l - 1].grid;
             std::vector<uint8_t> ca(g.numElems(), 0);
+            const int hb = L.dims.halved;
             for (int k = 0; k < f.nz; ++k)
                 for (int j = 0; j < f.ny; ++j)
                     for (int i = 0; i < f.nx; ++i)
-                        if (active[f.elem(i, j, k)]) ca[g.elem(i / 2, j / 2, k / 2)] = 1;
+                        if (active[f.elem(i, j, k)]) ca[g.elem((hb & 1) ? i / 2 : i, (hb & 2) ? j / 2 : j, (hb & 4) ? k / 2 : k)] = 1;
             active.swap(ca);
         }
         std::vector<int32_t> elemOf;
@@ -124,10 +163,12 @@ void GpuSolver::setup() {
         Level& L = levels_[l];
         if (l > 0) {
             Level& F = levels_[l - 1];
-            coarsenEh(F.dims, L.dims, F.Eh.data(), L.Eh.data());
-            if (masksDirty_) coarsenMask(F.dims, F.userMask.data(), L.userMask.data());
+            // factor = (scale_c / scale_f) / (number of children): 2 / 8 = 1/4 for full coarsening.
+            const int nch = ((L.dims.halved & 1) ? 2 : 1) * ((L.dims.halved & 2) ? 2 : 1) * ((L.dims.halved & 4) ? 2 : 1);
+            coarsenEh(F.dims, L.dims, real((L.scale / F.scale) / nch), F.Eh.data(), L.Eh.data());
+            if (masksDirty_) coarsenMask(F.dims, L.dims, F.userMask.data(), L.userMask.data());
         }
-        buildDiag(L.dims, L.Eh.data(), L.userMask.data(), real(kdiag_), L.effMask.data(), L.invDiag.data());
+        buildDiag(L.dims, L.Eh.data(), L.userMask.data(), real(L.kdiag[0]), L.effMask.data(), L.invDiag.data());
     }
     masksDirty_ = false;
     // Coarsest level: assemble + factorize on the CPU in double.
@@ -145,26 +186,28 @@ void GpuSolver::setup() {
         for (size_t q = 0; q < C.hElemAt.size(); ++q) Eh[C.hElemAt[q]] = EhR[q];
         for (size_t q = 0; q < C.hNodeAt.size(); ++q) mask[C.hNodeAt[q]] = maskS[q];
     }
-    coarse_.reset(new RefFE(C.grid, ke_, Eh, mask));
+    coarse_.reset(new RefFE(C.grid, C.ke, Eh, mask));
     setupSeconds_ = now() - t0;
 }
 
 void GpuSolver::smooth(Level& L, const real* b, real* x, bool zeroInit) {
-    const double lmin = lmax_ / params_.chebRatio;
-    const double theta = 0.5 * (lmax_ + lmin), delta = 0.5 * (lmax_ - lmin);
+    const double lmin = L.lmax / params_.chebRatio;
+    const double theta = 0.5 * (L.lmax + lmin), delta = 0.5 * (L.lmax - lmin);
     const double sigma = theta / delta;
     double rho = 1.0 / sigma;
     const size_t nn = size_t(L.dims.nodes());
+    // invDiag holds 1 / (kdiag_x * sum Eh); the y and z diagonals differ on box levels.
+    const real sx = 1, sy = real(L.kdiag[0] / L.kdiag[1]), sz = real(L.kdiag[0] / L.kdiag[2]);
     if (zeroInit) {
-        chebUpdate(nn, L.invDiag.data(), b, L.d.data(), x, 0, real(1.0 / theta), 1);
+        chebUpdate(nn, L.invDiag.data(), b, L.d.data(), x, 0, real(1.0 / theta), 1, sx, sy, sz);
     } else {
         applyK<real>(L.dims, L.Eh.data(), L.effMask.data(), x, b, L.r.data());
-        chebUpdate(nn, L.invDiag.data(), L.r.data(), L.d.data(), x, 0, real(1.0 / theta), 2);
+        chebUpdate(nn, L.invDiag.data(), L.r.data(), L.d.data(), x, 0, real(1.0 / theta), 2, sx, sy, sz);
     }
     for (int it = 1; it < params_.chebDegree; ++it) {
         applyK<real>(L.dims, L.Eh.data(), L.effMask.data(), x, b, L.r.data());
         const double rhoNew = 1.0 / (2.0 * sigma - rho);
-        chebUpdate(nn, L.invDiag.data(), L.r.data(), L.d.data(), x, real(rhoNew * rho), real(2.0 * rhoNew / delta), 0);
+        chebUpdate(nn, L.invDiag.data(), L.r.data(), L.d.data(), x, real(rhoNew * rho), real(2.0 * rhoNew / delta), 0, sx, sy, sz);
         rho = rhoNew;
     }
 }

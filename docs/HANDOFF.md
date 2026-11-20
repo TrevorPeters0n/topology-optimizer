@@ -1,14 +1,24 @@
 # Remaining work
 
 State: all six milestones of `topopt_fable_prompt.md` are done, plus the
-final-part stress analysis (THEORY.md section 12). Fourteen test programs pass
-(`test.bat`, about 14 minutes). Read `docs/MILESTONES.md` for what was measured
-and `docs/PLAN.md` (top) for the deviations from the original prompt.
+final-part stress analysis (THEORY section 12) and the follow-up items of the
+previous version of this file (sections 13-16 and 3.6 of THEORY; results at the
+end of `docs/MILESTONES.md`):
 
-The items below are what is left. They are ordered by value to the user (a
-mechanical-engineering student who prints the parts), and each says what "done"
-means. None of them needs new theory; they need careful engineering against the
-existing tests.
+| Earlier item | Status |
+|---|---|
+| 1. Sparse voxel storage | done: 3.5x less GPU memory, 2x faster on the bracket |
+| 2. MMA on the GPU | done: same iterates as the CPU class to 3e-11, ~3x faster iterations |
+| 3. Lightest part that is strong enough | done: `--min-volume`, app "goal" |
+| 4. Fill fractions only where needed | done: 8^3 sampling at any size |
+| 5. Partial-volume voxels in the optimizer | done as an option (off by default; see below) |
+| 6. App work on the UI thread | surface extraction moved to a worker thread |
+| 6. Thin plates | semi-coarsening |
+| 6. Under-constrained supports | detected, free motion named |
+| 6. Face numbers in saved projects | fingerprints + re-matching |
+| 6. Pressure loads | done |
+
+Twenty-two test programs pass (`test.bat`, about 25 minutes).
 
 ## Ground rules this project has been run by
 
@@ -18,7 +28,8 @@ existing tests.
 - **Tolerances are written down before the first run.** When one fails, find
   out why before touching it. If it has to change, the test file records the
   old value, the measurement and the reason (see the headers of
-  `test_gradient.cpp`, `test_isosurface.cpp`, `test_surface_stress.cpp`).
+  `test_gradient.cpp`, `test_isosurface.cpp`, `test_surface_stress.cpp`,
+  `test_partial_volume.cpp`).
 - **Say what was not checked.** In particular the GUI: mouse interaction cannot
   be driven from a session. Use the scripted mode (`topopt_app --project ...
   --run --screenshot out.ppm`, see BUILDING.md), convert the PPM with PIL in
@@ -28,141 +39,56 @@ existing tests.
 - Build with `build.bat`, test with `test.bat`. The laptop sleeps when idle:
   wall-clock totals of long runs are unreliable, use per-iteration medians
   (`validation/summarize_history.py`).
+- Results of non-convex runs move with any change of floating-point summation
+  order (GPU MMA, sparse storage): compare to printed digits over the first
+  iterations, and treat later differences of ~0.1 % in compliance and a few
+  iterations as noise. MILESTONES.md documents how large they are.
 
-## 1. Sparse voxel storage (largest practical win)
+## What is left
 
-**Problem.** Memory and kernel work scale with the bounding box. The sample
-bracket fills 17 % of its grid; at 0.25 mm it needs 1.9 GB for 1.5 M part
-voxels in a 9.2 M-voxel box.
-
-**Approach that fits the code.** Keep the logical structured grid and its
-indexing, but store vectors only for active nodes (nodes touching an in-part
-voxel) and element fields only for in-part voxels, with a dense int32 map
-node -> compact index (and voxel -> compact index) per multigrid level. Kernels
-iterate over compact indices and look neighbours up through the map (27 lookups
-per node in `kApplyK`). Coarse levels: a coarse node is active if any of its
-voxels has non-zero coarse modulus (this is already how `buildDiag` decides).
-Host-side arrays (`Problem::cls`, densities in files, the app's fields) can stay
-dense; convert at the upload/download boundary in `Pipeline`.
-
-**Touches.** Every kernel in `src/gpu/kernels.cu`, `solver.cpp` (level buffers,
-transfers), `pipeline.cpp`, `analysis.cpp`; `estimateGpuBytes` in
-`voxelize.cpp`.
-
-**Done when.** All tests pass with identical numbers (iteration counts
-included; this is a storage change, not a numerical one); the bracket at 0.5 mm
-uses about a fifth of the GPU memory it uses now (246 MB estimated today);
-MILESTONES.md has before/after memory and time per iteration.
-
-**Pitfall.** Outside-of-part voxels are not the same as void design voxels:
-the former have exactly zero stiffness and no unknowns, the latter keep
-`E_min` and must stay in the system.
-
-## 2. MMA on the GPU
-
-**Problem.** MMA runs on the CPU (multithreaded, `src/core/mma.cpp`) and is the
-largest part of an iteration at 0.5-2 M voxels (about 0.8 s of a 1.05 s
-iteration at 512 k).
-
-**Approach.** With m <= 16 constraints the subproblem solver is elementwise
-operations over the design variables plus reductions (sums, max) and one dense
-(m+1)x(m+1) solve on the host per Newton step. Port the per-variable loops to
-kernels; keep the host loop structure of `MMA::subsolve`. Keep the CPU version:
-`test_mma` uses it and it is the reference.
-
-**Done when.** A GPU-vs-CPU test shows the same iterates to ~1e-10 on the
-`test_mma` problems and on one real iteration of the cantilever; `test_topopt`
-and `test_stress_opt` results are unchanged to the printed digits (or the
-differences are explained); time per iteration at 512 k and 2 M is reported.
-
-## 3. "Lightest part that is strong enough" formulation
-
-**Problem.** The stress constraint only exists as an add-on to compliance
-minimisation at a fixed volume. What the user usually wants is minimum mass
-subject to a stress limit (and perhaps a displacement/compliance limit).
-
-**Approach.** Objective = volume fraction; constraints = one stress p-norm per
-load case (already available, `EvalResult::stressPN`, `dStress`) and optionally
-compliance <= c_max per load case (gradient = the per-case compliance
-sensitivity; `Pipeline::evaluate` currently accumulates a weighted sum, it
-would need per-case arrays). `MMA` already takes general m.
-
-**Done when.** L-bracket benchmark in this formulation with the stress limit
-met at convergence; a gradient check for the new objective/constraint
-combination through the existing chain; option in CLI, app and project files.
-
-**Pitfall.** Minimum-volume problems drift to "no structure" if a constraint
-becomes inactive; start from a feasible design (volume fraction 1 is safest)
-and expect to need the adaptive-normalization damping already in
-`Optimizer::updateMMA`.
-
-## 4. Fill fractions only where needed
-
-**Problem.** `voxelFill` classifies sub^3 points for every voxel and caps the
-total at 3e8, so above about 600 k voxels the sampling gets coarser, into the
-range that was measured to be noisy (THEORY.md 12.2).
-
-**Approach.** Classify at voxel resolution first; supersample only voxels
-within one voxel of the surface (use `MeshDistance::closest` to find them).
-Interior and exterior voxels are exactly 1 and 0.
-
-**Done when.** Same results as now on `test_surface_stress` (to within
-sampling), 8^3 sampling at 2 M voxels, time and memory reported.
-
-## 5. Partial-volume voxels inside the optimizer
-
-**Problem.** The final-part analysis uses partial-volume voxels, but the
-optimizer's own model is all-or-nothing at the part boundary. So the stress
-constraint (section 11) sees staircase stresses at original CAD surfaces, and
-compliance is slightly off there too.
-
-**Approach.** Carry a per-voxel part fill fraction f in `Problem`; modulus
-`f * (E_min + rho^p (E0 - E_min))`; volume and its gradient weighted by f;
-stress constraint on voxels with f >= 0.5; the CPU reference (`chain_ref.cpp`)
-gets the same so the finite-difference tests still apply. With f = 1 everywhere
-every existing test must give identical numbers.
-
-**Done when.** Existing tests unchanged with f = 1; `test_surface_stress`-style
-check that the optimizer's own stress field at a hole now converges; the
-plate-with-hole compliance improves or is unchanged.
-
-## 6. Smaller items
-
-- **App at 1-2 M voxels.** Never run as a full session. The isosurface is
-  rebuilt on the UI thread (0.6 s at 2.1 M voxels): move it to the worker
-  thread. Check memory with two or three load cases.
-- **Thin plates with large in-plane size.** The multigrid hierarchy stops when
-  any dimension becomes odd, so a plate 320 x 320 x 2 voxels leaves a
-  155 k-DOF coarsest level and the solver refuses it. Needs semi-coarsening
-  (coarsen only the directions that still can), which means non-cubic coarse
-  elements and a per-level element matrix.
-- **PCG iteration counts on thin parts** are 5-10x those of blocky parts
-  (120-250 per iteration on the bracket with the stress constraint). A Galerkin
-  coarse operator instead of rediscretization is the standard remedy; it costs
-  memory (stored coarse stencils).
-- **Under-constrained supports** that allow a rotation are not detected; the
-  solver just fails to converge. Detect rigid-body modes of the supported node
-  set and say which motion is free.
-- **Saved projects and face numbers.** Face ids are tied to the mesh; a
-  re-exported STEP with a different face order silently points at the wrong
-  faces. Store a geometric fingerprint per selected face (centroid, area,
-  normal) and re-match or warn on load.
-- **Pressure loads** (the prompt lists them as optional): traction along the
-  face normal instead of a fixed direction.
-- **Published top3d numbers.** The benchmark reference is an independent
-  NumPy/SciPy implementation, not `top3d.m`. If MATLAB or Octave is available,
-  run `top3d(60,20,4,0.3,3,1.5)` and compare with
-  `validation/cantilever_reference.json`.
+1. **PCG iteration counts on thin parts** are still 5-10x those of blocky
+   parts (50-60 per solve on the bracket at 0.25-0.5 mm, more with the stress
+   constraint). A Galerkin coarse operator (stored 81-entry block stencils per
+   coarse node) or line smoothing along the thin direction are the standard
+   remedies. Done when the bracket's PCG count halves with all tests passing.
+2. **Minimum volume with a stress limit** needs a small move limit (0.05, see
+   MILESTONES); it converges in 200-300 iterations. If speed matters, a
+   move-limit continuation (start 0.2 while the stress is well below the limit)
+   could be tried, judged on the L-bracket of `test_min_volume`.
+3. **Partial-volume voxels in the optimizer** are validated (gradients, the
+   plate with a hole) but off by default because they change results and cost
+   ~40 % more time on the bracket at 1 mm for little gain there. Worth turning
+   on by default only after a case where the critical stress is at an original
+   hole or fillet shows a clear benefit in the final-part safety factor.
+4. **Memory**: the remaining per-node cost (~220 B with two load cases) and
+   the GPU MMA (136 B per design voxel with m = 1) dominate. Storing the load
+   vectors sparsely and running the MMA vectors in a mix of float and double
+   would roughly halve it; only worth doing if 4 GB cards are the target.
+5. **Published top3d numbers.** The benchmark reference is an independent
+   NumPy/SciPy implementation, not `top3d.m`. If MATLAB or Octave becomes
+   available, run `top3d(60,20,4,0.3,3,1.5)` and compare with
+   `validation/cantilever_reference.json`. (Installing Octave is the user's
+   decision.)
+6. **Saved sample project**: `samples/l_bracket.topopt.json` predates face
+   fingerprints. Running `make_samples` regenerates it with them (and rewrites
+   the STEP/STL, which should come out identical).
 
 ## Things that look like problems and are not
 
-- `test_gradient` and `test_stress_opt` are slow (2-7 minutes): they do
-  hundreds of CPU direct solves for the finite-difference studies.
+- `test_gradient`, `test_stress_opt`, `test_min_volume` and
+  `test_partial_volume` are slow (2-7 minutes): hundreds of CPU direct solves
+  for the finite-difference studies, and full optimizations.
 - The raw voxel stress table and the final-part numbers disagree by 20 % or
   more on parts with holes. That is the staircase error of the raw model
-  (THEORY.md 12.1); the final-part numbers are the ones to trust.
+  (THEORY 12.1); the final-part numbers are the ones to trust.
 - The stress-constraint status can say "met" while the final-part safety factor
   is lower: keep-solid voxels are excluded from the constraint, and the
-  constraint uses the raw model.
+  constraint uses the voxel model.
 - Compliance rises during a run while p and beta are increased. Compare
   designs only at equal p and beta.
+- A minimum-compliance run can end heavier than the minimum-volume run with the
+  same compliance limit (`test_min_volume` b): SIMP is non-convex, both are
+  local optima.
+- The free-motion warning treats voxels that touch only along an edge as
+  separate pieces (they are hinged): such a piece reports all six motions even
+  if the hinge holds its translations.

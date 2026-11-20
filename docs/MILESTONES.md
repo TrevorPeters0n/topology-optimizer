@@ -958,9 +958,9 @@ critical stress is at original holes or fillets.
   threshold or smoothing slider no longer freezes the window for the
   extraction time (0.6 s and up at 2 M voxels). Scripted screenshots wait for
   the current surface.
-- **Not done**: semi-coarsening for thin plates and a Galerkin coarse operator
-  (see the end of this file), and the comparison with MATLAB/Octave `top3d`
-  (neither is installed; installing one is the user's call).
+- **Not done**: a Galerkin coarse operator for the high PCG counts on thin
+  parts, and the comparison with MATLAB/Octave `top3d` (neither is installed;
+  installing one is the user's call). Semi-coarsening: see below.
 
 Sample bracket (`run-setup samples/l_bracket.topopt.json`, 1 mm voxels) with
 and without `--partial-volume`: weighted compliance 1091.0 vs 1092.1 N·mm,
@@ -1010,3 +1010,30 @@ iterations); `test_min_volume` case c 0.2049 → 0.2022 volume. These are the
 non-convex path amplifying round-off, as documented for the GPU MMA above; on
 the bracket at 0.5 and 0.25 mm the first 12 iterations agree to every printed
 digit.
+
+## Semi-coarsening for thin plates (HANDOFF item 6)
+
+When full coarsening stops with more than 20 000 coarsest dofs, the hierarchy
+keeps halving the axes that still can, with box-shaped coarse elements (own
+element matrix, per-axis Jacobi scaling, own eigenvalue bound; THEORY 3.6).
+Hierarchies that full coarsening handles are unchanged (all earlier tests give
+the same numbers).
+
+`tests/test_semicoarsen.cpp`:
+
+| | measured | criterion |
+|---|---:|---|
+| keBox(1,1,1) − KE0, keBox(2,2,2) − 2 KE0 (relative) | 0, 0 | 1e-13 |
+| keBox(4,4,1): zero-energy modes | exactly 6 (7th eigenvalue 1.2e-3 of the largest) | 6 |
+| plate 64×64×2 vs direct solve, full coarsening (2 levels) | 4.1e-10, 16 PCG its | 1e-7 |
+| same, semi-coarsening forced down to 2×2×1 (6 levels) | 4.2e-10, 196 PCG its | 1e-7 |
+| plate 320×320×2: full coarsening only | refused (155 526 coarsest dofs) | — |
+| same, default (levels 320² ×2, 160² ×1, 80² ×1, 40² ×1) | 37 PCG its to 1e-6, 0.68 s with setup | converges |
+
+Semi-coarsened levels are weaker smoothing levels: their elements are
+anisotropic (4:1 at 40×40×1 here, 32:1 in the forced case), and point Jacobi
+smooths poorly across the long direction. That is why semi-coarsening only
+starts when the coarsest level would otherwise be too big, and stops as soon
+as it is below 20 000 dofs. Line smoothing or a Galerkin operator would be the
+next step if thin plates turn out to be common.
+

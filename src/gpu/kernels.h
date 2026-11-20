@@ -24,6 +24,8 @@ using real = float;
 // Null maps mean every grid node / voxel is stored (index = grid index).
 struct Dims {
     int nx = 0, ny = 0, nz = 0;
+    int ke = 0;          // element-matrix slot of this level (setElementStiffness)
+    int halved = 7;      // axes (bit 0 x, 1 y, 2 z) halved from the next finer level (7 = all)
     const int32_t* nodeOf = nullptr; // grid node -> stored node, -1 if not stored
     const int32_t* nodeAt = nullptr; // stored node -> grid node
     const int32_t* elemOf = nullptr; // grid voxel -> stored voxel, -1 if not stored
@@ -42,8 +44,9 @@ struct Dims {
 // float and double (and the mixed combinations where noted).
 template <class T> struct Ident { using type = T; };
 
-// Upload the 24x24 unit element stiffness (row-major) to constant memory.
-void setElementStiffness(const double* ke576);
+// Upload a 24x24 unit element stiffness (row-major) to constant memory slot 0..7 (one per
+// multigrid level; slot 0 is the fine level and is also used by the energy kernels).
+void setElementStiffness(const double* ke576, int slot = 0);
 
 // y = K x          (b == nullptr)
 // y = b - K x      (b != nullptr)
@@ -58,10 +61,10 @@ void applyK(Dims d, const real* Eh, const uint8_t* mask, const T* x, const typen
 // invDiag by stored node.
 void buildDiag(Dims d, const real* Eh, const uint8_t* userMask, real kdiag, uint8_t* effMask, real* invDiag);
 
-// Coarse Eh = (1/4) * sum of the 8 children Eh  (= 2h * mean modulus).
-void coarsenEh(Dims fine, Dims coarse, const real* EhFine, real* EhCoarse);
+// Coarse Eh = factor * sum of the children Eh (factor 1/4 for full coarsening: 2h * mean modulus).
+void coarsenEh(Dims fine, Dims coarse, real factor, const real* EhFine, real* EhCoarse);
 // Coarse node fixed (per axis) if any of the 27 surrounding fine nodes is. Grid-indexed masks.
-void coarsenMask(Dims fine, const uint8_t* maskFine, uint8_t* maskCoarse);
+void coarsenMask(Dims fine, Dims coarse, const uint8_t* maskFine, uint8_t* maskCoarse);
 
 // bc = P^T rf  (then masked with the coarse mask)
 void restrictResidual(Dims fine, Dims coarse, const real* rf, const uint8_t* maskCoarse, real* bc);
@@ -70,7 +73,10 @@ void prolongAdd(Dims fine, Dims coarse, const real* xc, const uint8_t* maskFine,
 
 // Chebyshev/Jacobi update:  d = c1*d + c2*invDiag*r ;  x += d
 // mode 0: as written; mode 1: old d ignored and x = d (zero initial guess); mode 2: old d ignored, x += d.
-void chebUpdate(size_t nNodes, const real* invDiag, const real* r, real* d, real* x, real c1, real c2, int mode);
+// axisScale: per-component factor on invDiag (element diagonals differ per axis on
+// semi-coarsened levels; 1 otherwise).
+void chebUpdate(size_t nNodes, const real* invDiag, const real* r, real* d, real* x, real c1, real c2, int mode,
+                real sx = 1, real sy = 1, real sz = 1);
 
 // Level-1 BLAS on arrays of n scalars; float, double and mixed operands.
 // Dot products always accumulate in double.

@@ -59,6 +59,39 @@ KE24 elementStiffness(double nu) {
     return out;
 }
 
+KE24 elementStiffnessBox(double nu, double ax, double ay, double az) {
+    using Mat6 = Eigen::Matrix<double, 6, 6, Eigen::RowMajor>;
+    using MatB = Eigen::Matrix<double, 6, 24, Eigen::RowMajor>;
+    const auto Darr = isotropicD(1.0, nu);
+    const Mat6 D = Eigen::Map<const Mat6>(Darr.data());
+    Eigen::Matrix<double, 24, 24, Eigen::RowMajor> K = Eigen::Matrix<double, 24, 24, Eigen::RowMajor>::Zero();
+    const double g[2] = {0.5 - 0.5 / std::sqrt(3.0), 0.5 + 0.5 / std::sqrt(3.0)};
+    const double hh[3] = {ax, ay, az};
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 2; ++b)
+            for (int c = 0; c < 2; ++c) {
+                // strainDisp for a unit cube, then scale each derivative column by 1/h_axis.
+                auto Barr = strainDisp(g[a], g[b], g[c], 1.0);
+                // Rows: xx(dx), yy(dy), zz(dz), xy(dy | dx), yz(dz | dy), zx(dx | dz). Column 3m+k is
+                // displacement component k; the derivative it carries depends on the row.
+                for (int m = 0; m < 8; ++m) {
+                    const int col = 3 * m;
+                    Barr[0 * 24 + col + 0] /= hh[0];
+                    Barr[1 * 24 + col + 1] /= hh[1];
+                    Barr[2 * 24 + col + 2] /= hh[2];
+                    Barr[3 * 24 + col + 0] /= hh[1]; Barr[3 * 24 + col + 1] /= hh[0];
+                    Barr[4 * 24 + col + 1] /= hh[2]; Barr[4 * 24 + col + 2] /= hh[1];
+                    Barr[5 * 24 + col + 2] /= hh[0]; Barr[5 * 24 + col + 0] /= hh[2];
+                }
+                const MatB B = Eigen::Map<const MatB>(Barr.data());
+                K += B.transpose() * D * B * (0.125 * ax * ay * az);
+            }
+    K = 0.5 * (K + K.transpose().eval());
+    KE24 out;
+    Eigen::Map<Eigen::Matrix<double, 24, 24, Eigen::RowMajor>>(out.data()) = K;
+    return out;
+}
+
 double jacobiEigenBound(const KE24& ke) {
     Eigen::Matrix<double, 24, 24> K = Eigen::Map<const Eigen::Matrix<double, 24, 24, Eigen::RowMajor>>(ke.data());
     // Symmetric similarity transform D^-1/2 K D^-1/2 has the same eigenvalues as D^-1 K.

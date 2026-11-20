@@ -246,6 +246,37 @@ float). `-DTOPOPT_DOUBLE=ON` still builds everything in double for comparison.
 
 ---
 
+### 3.6 Semi-coarsening for thin parts
+
+Full coarsening halves all three axes and therefore stops as soon as one axis
+becomes odd. For a plate 320 x 320 x 2 voxels that happens after one level
+(160 x 160 x 1), leaving a 155 k-dof coarsest problem for the direct solver,
+which is refused. When full coarsening stops with more than
+`semiCoarsenAbove` (20 000) coarsest dofs, the hierarchy continues by halving
+only the axes that still can. Everything else in 3.4 carries over axis by
+axis:
+
+- **Elements become boxes** with edges `(a_x, a_y, a_z)` (in fine voxel
+  sizes). Their unit-modulus matrix `keBox(a)` is the same 2x2x2 Gauss
+  integral as KE0 with the derivative of each shape function divided by the
+  edge along its axis and the volume weight `a_x a_y a_z / 8`. Each level gets
+  its own matrix in constant memory. A level's `Eh` keeps the meaning
+  "mean modulus x h x scale" with scale = the longest edge, and its matrix is
+  `keBox(a) / scale`; for cubes this is exactly KE0 with `Eh = E (2h)`, i.e.
+  the original rediscretization. The coarse `Eh` is
+  `(scale_c / scale_f) / (number of children) x sum of the children's Eh`,
+  which is 1/4 for full coarsening as before.
+- **Transfers** interpolate trilinearly along halved axes and are the identity
+  along the others; the masks are OR-ed over the same stencils.
+- **Smoother.** On a box element the diagonal differs between the x, y and z
+  components (it is still the same for all eight nodes, by symmetry), so the
+  Jacobi scaling carries a per-axis factor, and the eigenvalue bound of 3.3 is
+  computed from that level's matrix.
+- The coarsest level is factorized with its own box matrix.
+
+Hierarchies that full coarsening already handles (every test case before this
+change) are built exactly as before, with the same arithmetic.
+
 ## 4. Design parametrisation (`src/gpu/pipeline.cpp`, kernels)
 
 ### 4.1 SIMP

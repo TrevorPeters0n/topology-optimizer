@@ -20,6 +20,9 @@ struct SolverParams {
     int chebDegree = 3;       // Chebyshev steps per pre/post smoothing
     double chebRatio = 4.0;   // smoother targets eigenvalues in [lmax/ratio, lmax]
     size_t maxCoarseDofs = 60000; // refuse a direct coarsest solve bigger than this
+    // When full coarsening stops (an axis became odd) with more coarsest dofs than this, keep
+    // halving the axes that still can (semi-coarsening, docs/THEORY.md section 3.6).
+    size_t semiCoarsenAbove = 20000;
     int maxLevels = 8;
     bool verbose = false;
 };
@@ -49,6 +52,12 @@ public:
     real* modulusH() { return levels_[0].Eh.data(); }          // Eh[e] = E_e * h  [N/mm], stored voxels
     void setModulusH(const std::vector<real>& EhGrid);         // grid-ordered host values
     void setDirichlet(const std::vector<uint8_t>& maskHost) { levels_[0].userMask.upload(maskHost); masksDirty_ = true; } // grid nodes
+
+    // Level summary for reports: grid size and how each level was coarsened.
+    int levelNx(int l) const { return levels_[l].grid.nx; }
+    int levelNy(int l) const { return levels_[l].grid.ny; }
+    int levelNz(int l) const { return levels_[l].grid.nz; }
+    int levelHalved(int l) const { return levels_[l].dims.halved; }
 
     // Storage of the fine level: dims (with the device maps), stored counts, host maps
     // (empty when everything is stored).
@@ -81,6 +90,10 @@ private:
         DeviceBuffer<real> Eh, invDiag;
         DeviceBuffer<uint8_t> userMask, effMask;              // userMask: grid nodes; effMask: stored
         DeviceBuffer<real> x, b, r, d; // level 0 only allocates r, d (x/b are PCG's z/r)
+        double edge[3] = {1, 1, 1};    // element edges in fine voxel sizes
+        double scale = 1;              // Eh of this level = mean modulus * h * scale
+        KE24 ke{};                     // unit element matrix with Eh (= keBox(edge) / scale)
+        double lmax = 0, kdiag[3] = {0, 0, 0};
     };
     void vcycle(int l, const real* b, real* x);
     void smooth(Level& L, const real* b, real* x, bool zeroInit);

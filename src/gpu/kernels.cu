@@ -8,10 +8,10 @@ namespace topopt::gpu {
 
 namespace {
 
-__constant__ float cKEf[576];
-__constant__ double cKEd[576];
-__device__ __forceinline__ const float* keOf(float) { return cKEf; }
-__device__ __forceinline__ const double* keOf(double) { return cKEd; }
+__constant__ float cKEf[8 * 576];
+__constant__ double cKEd[8 * 576];
+__device__ __forceinline__ const float* keOf(float, int slot) { return cKEf + 576 * slot; }
+__device__ __forceinline__ const double* keOf(double, int slot) { return cKEd + 576 * slot; }
 
 const int kThreads = 256;
 const int kDotBlocks = 512;
@@ -40,7 +40,7 @@ __global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __re
     const long long gn = gridNodeOf(d, n);
     const int i = int(gn % npx), j = int((gn / npx) % npy), k = int(gn / ((long long)npx * npy));
     const uint8_t m = mask[n];
-    const T* ke = keOf(T(0));
+    const T* ke = keOf(T(0), d.ke);
     T acc[3] = {0, 0, 0};
     if (m != 7) {
         for (int o = 0; o < 8; ++o) {
@@ -90,30 +90,36 @@ __global__ void kBuildDiag(Dims d, const real* __restrict__ Eh, const uint8_t* _
     else               { effMask[n] = 7;           invDiag[n] = 0; }
 }
 
-__global__ void kCoarsenEh(Dims f, Dims c, const real* __restrict__ Ef, real* __restrict__ Ec) {
+__global__ void kCoarsenEh(Dims f, Dims c, real factor, const real* __restrict__ Ef, real* __restrict__ Ec) {
     const int cx = c.nx, cy = c.ny;
+    const int hb = c.halved;
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= c.elems()) return;
     const long long ge = gridElemOf(c, e);
     const int I = int(ge % cx), J = int((ge / cx) % cy), K = int(ge / ((long long)cx * cy));
     real s = 0;
     for (int o = 0; o < 8; ++o) {
-        const long long fs = storedElemOf(f, (2 * I + (o & 1)) + (long long)f.nx * ((2 * J + ((o >> 1) & 1)) + (long long)f.ny * (2 * K + (o >> 2))));
+        const int ox = o & 1, oy = (o >> 1) & 1, oz = o >> 2;
+        if ((ox && !(hb & 1)) || (oy && !(hb & 2)) || (oz && !(hb & 4))) continue; // axis not halved: one child
+        const int fi = (hb & 1) ? 2 * I + ox : I, fj = (hb & 2) ? 2 * J + oy : J, fk = (hb & 4) ? 2 * K + oz : K;
+        const long long fs = storedElemOf(f, fi + (long long)f.nx * (fj + (long long)f.ny * fk));
         if (fs >= 0) s += Ef[fs];
     }
-    Ec[e] = real(0.25) * s;
+    Ec[e] = factor * s;
 }
 
-__global__ void kCoarsenMask(Dims f, const uint8_t* __restrict__ mf, uint8_t* __restrict__ mc) {
-    const int cpx = f.nx / 2 + 1, cpy = f.ny / 2 + 1, cpz = f.nz / 2 + 1;
+__global__ void kCoarsenMask(Dims f, Dims c, const uint8_t* __restrict__ mf, uint8_t* __restrict__ mc) {
+    const int cpx = c.nx + 1, cpy = c.ny + 1, cpz = c.nz + 1;
+    const int hb = c.halved;
     const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= (long long)cpx * cpy * cpz) return;
     const int I = int(n % cpx), J = int((n / cpx) % cpy), K = int(n / ((long long)cpx * cpy));
     uint8_t m = 0;
-    for (int dz = -1; dz <= 1; ++dz)
-        for (int dy = -1; dy <= 1; ++dy)
-            for (int dx = -1; dx <= 1; ++dx) {
-                const int i = 2 * I + dx, j = 2 * J + dy, k = 2 * K + dz;
+    const int rx = (hb & 1) ? 1 : 0, ry = (hb & 2) ? 1 : 0, rz = (hb & 4) ? 1 : 0;
+    for (int dz = -rz; dz <= rz; ++dz)
+        for (int dy = -ry; dy <= ry; ++dy)
+            for (int dx = -rx; dx <= rx; ++dx) {
+                const int i = rx ? 2 * I + dx : I, j = ry ? 2 * J + dy : J, k = rz ? 2 * K + dz : K;
                 if (i < 0 || j < 0 || k < 0 || i > f.nx || j > f.ny || k > f.nz) continue;
                 m |= mf[i + (long long)(f.nx + 1) * (j + (long long)(f.ny + 1) * k)];
             }
@@ -128,10 +134,12 @@ __global__ void kRestrict(Dims f, Dims c, const real* __restrict__ rf, const uin
     const long long gn = gridNodeOf(c, n);
     const int I = int(gn % cpx), J = int((gn / cpx) % cpy), K = int(gn / ((long long)cpx * cpy));
     real s[3] = {0, 0, 0};
-    for (int dz = -1; dz <= 1; ++dz)
-        for (int dy = -1; dy <= 1; ++dy)
-            for (int dx = -1; dx <= 1; ++dx) {
-                const int i = 2 * I + dx, j = 2 * J + dy, k = 2 * K + dz;
+    const int hb = c.halved;
+    const int rx = (hb & 1) ? 1 : 0, ry = (hb & 2) ? 1 : 0, rz = (hb & 4) ? 1 : 0;
+    for (int dz = -rz; dz <= rz; ++dz)
+        for (int dy = -ry; dy <= ry; ++dy)
+            for (int dx = -rx; dx <= rx; ++dx) {
+                const int i = rx ? 2 * I + dx : I, j = ry ? 2 * J + dy : J, k = rz ? 2 * K + dz : K;
                 if (i < 0 || j < 0 || k < 0 || i > f.nx || j > f.ny || k > f.nz) continue;
                 const real w = (dx ? real(0.5) : real(1)) * (dy ? real(0.5) : real(1)) * (dz ? real(0.5) : real(1));
                 const long long nf = storedNodeOf(f, i + (long long)(f.nx + 1) * (j + (long long)(f.ny + 1) * k));
@@ -149,9 +157,11 @@ __global__ void kProlongAdd(Dims f, Dims cd, const real* __restrict__ xc, const 
     if (n >= f.nodes()) return;
     const long long gn = gridNodeOf(f, n);
     const int i = int(gn % npx), j = int((gn / npx) % npy), k = int(gn / ((long long)npx * npy));
-    // Per axis: even index -> one coarse node, weight 1; odd -> two neighbours, weight 1/2 each.
-    const int i0 = i / 2, j0 = j / 2, k0 = k / 2;
-    const int ni = (i & 1) + 1, nj = (j & 1) + 1, nk = (k & 1) + 1;
+    // Per halved axis: even index -> one coarse node, weight 1; odd -> two neighbours, weight 1/2
+    // each. An axis that was not halved maps node i to coarse node i.
+    const int hb = cd.halved;
+    const int i0 = (hb & 1) ? i / 2 : i, j0 = (hb & 2) ? j / 2 : j, k0 = (hb & 4) ? k / 2 : k;
+    const int ni = (hb & 1) ? (i & 1) + 1 : 1, nj = (hb & 2) ? (j & 1) + 1 : 1, nk = (hb & 4) ? (k & 1) + 1 : 1;
     const real w = real(1) / real(ni * nj * nk);
     real s[3] = {0, 0, 0};
     for (int c = 0; c < nk; ++c)
@@ -168,13 +178,14 @@ __global__ void kProlongAdd(Dims f, Dims cd, const real* __restrict__ xc, const 
 
 // ---------------------------------------------------------------- smoother / BLAS
 __global__ void kChebUpdate(long long nNodes, const real* __restrict__ invDiag, const real* __restrict__ r,
-                            real* __restrict__ dd, real* __restrict__ x, real c1, real c2, int mode) {
+                            real* __restrict__ dd, real* __restrict__ x, real c1, real c2, int mode, real sx, real sy, real sz) {
     const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= nNodes) return;
     const real s = c2 * invDiag[n];
+    const real sa[3] = {sx, sy, sz};
     for (int a = 0; a < 3; ++a) {
         const long long q = 3 * n + a;
-        const real v = (mode ? real(0) : c1 * dd[q]) + s * r[q];
+        const real v = (mode ? real(0) : c1 * dd[q]) + (s * sa[a]) * r[q];
         dd[q] = v;
         x[q] = (mode == 1) ? v : x[q] + v;
     }
@@ -493,11 +504,12 @@ double* dotScratch() {
 } // namespace
 
 // ---------------------------------------------------------------- wrappers
-void setElementStiffness(const double* ke576) {
+void setElementStiffness(const double* ke576, int slot) {
+    if (slot < 0 || slot >= 8) throw std::runtime_error("setElementStiffness: slot out of range");
     float tmp[576];
     for (int q = 0; q < 576; ++q) tmp[q] = float(ke576[q]);
-    check(cudaMemcpyToSymbol(cKEf, tmp, sizeof(tmp)), "cudaMemcpyToSymbol(KE float)");
-    check(cudaMemcpyToSymbol(cKEd, ke576, 576 * sizeof(double)), "cudaMemcpyToSymbol(KE double)");
+    check(cudaMemcpyToSymbol(cKEf, tmp, sizeof(tmp), size_t(slot) * sizeof(tmp)), "cudaMemcpyToSymbol(KE float)");
+    check(cudaMemcpyToSymbol(cKEd, ke576, 576 * sizeof(double), size_t(slot) * 576 * sizeof(double)), "cudaMemcpyToSymbol(KE double)");
 }
 
 template <class T>
@@ -512,13 +524,12 @@ void buildDiag(Dims d, const real* Eh, const uint8_t* userMask, real kdiag, uint
     kBuildDiag<<<blocksFor(d.nodes()), kThreads>>>(d, Eh, userMask, kdiag, effMask, invDiag);
     checkLaunch("buildDiag");
 }
-void coarsenEh(Dims f, Dims c, const real* Ef, real* Ec) {
-    kCoarsenEh<<<blocksFor(c.elems()), kThreads>>>(f, c, Ef, Ec);
+void coarsenEh(Dims f, Dims c, real factor, const real* Ef, real* Ec) {
+    kCoarsenEh<<<blocksFor(c.elems()), kThreads>>>(f, c, factor, Ef, Ec);
     checkLaunch("coarsenEh");
 }
-void coarsenMask(Dims f, const uint8_t* mf, uint8_t* mc) {
-    const size_t nc = size_t(f.nx / 2 + 1) * (f.ny / 2 + 1) * (f.nz / 2 + 1);
-    kCoarsenMask<<<blocksFor(nc), kThreads>>>(f, mf, mc);
+void coarsenMask(Dims f, Dims c, const uint8_t* mf, uint8_t* mc) {
+    kCoarsenMask<<<blocksFor(c.gridNodes()), kThreads>>>(f, c, mf, mc);
     checkLaunch("coarsenMask");
 }
 void restrictResidual(Dims f, Dims c, const real* rf, const uint8_t* mc, real* bc) {
@@ -529,8 +540,8 @@ void prolongAdd(Dims f, Dims c, const real* xc, const uint8_t* mf, real* xf) {
     kProlongAdd<<<blocksFor(f.nodes()), kThreads>>>(f, c, xc, mf, xf);
     checkLaunch("prolongAdd");
 }
-void chebUpdate(size_t nNodes, const real* invDiag, const real* r, real* d, real* x, real c1, real c2, int mode) {
-    kChebUpdate<<<blocksFor(nNodes), kThreads>>>((long long)nNodes, invDiag, r, d, x, c1, c2, mode);
+void chebUpdate(size_t nNodes, const real* invDiag, const real* r, real* d, real* x, real c1, real c2, int mode, real sx, real sy, real sz) {
+    kChebUpdate<<<blocksFor(nNodes), kThreads>>>((long long)nNodes, invDiag, r, d, x, c1, c2, mode, sx, sy, sz);
     checkLaunch("chebUpdate");
 }
 template <class A, class B> double dot(size_t n, const A* a, const B* b) {
