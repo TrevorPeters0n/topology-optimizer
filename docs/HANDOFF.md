@@ -47,8 +47,9 @@ Twenty-two test programs pass (`test.bat`, about 25 minutes).
 ## What is left
 
 1. **PCG iteration counts on thin parts** are still 5-10x those of blocky
-   parts (50-60 per solve on the bracket at 0.25-0.5 mm, more with the stress
-   constraint). A Galerkin coarse operator (stored 81-entry block stencils per
+   parts (30-60 per solve on the bracket at 0.25-0.5 mm, more late in a run
+   and with the stress constraint; the smoother interval change in THEORY 3.3
+   took 17-20 % off). A Galerkin coarse operator (stored 81-entry block stencils per
    coarse node) or line smoothing along the thin direction are the standard
    remedies. Done when the bracket's PCG count halves with all tests passing.
 2. **Minimum volume with a stress limit** needs a small move limit (0.05, see

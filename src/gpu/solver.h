@@ -18,7 +18,9 @@ struct SolverParams {
     double rtol = 1e-5;       // stop when ||r|| / ||f|| <= rtol
     int maxIter = 400;
     int chebDegree = 3;       // Chebyshev steps per pre/post smoothing
-    double chebRatio = 4.0;   // smoother targets eigenvalues in [lmax/ratio, lmax]
+    // Smoother targets eigenvalues in [lmax/ratio, lmax]. 30 (was 4): measured 17-20 % fewer PCG
+    // iterations on the bracket mid-run and late in the run (tests/diag_smoother.cpp, MILESTONES).
+    double chebRatio = 30.0;
     size_t maxCoarseDofs = 60000; // refuse a direct coarsest solve bigger than this
     // When full coarsening stops (an axis became odd) with more coarsest dofs than this, keep
     // halving the axes that still can (semi-coarsening, docs/THEORY.md section 3.6).

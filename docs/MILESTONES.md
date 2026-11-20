@@ -1048,3 +1048,15 @@ estimate before the run: ~720 MB), whole session including the final-part
 analysis and the stress view 202 s. Checked by looking at the screenshot; the
 run was capped at 40 iterations (p = 2.75, still gray), so the numbers in it
 are not a design result.
+
+## Smoother interval (from HANDOFF "PCG iterations on thin parts")
+
+`tests/diag_smoother.cpp` measures PCG iterations and solve time against the
+Chebyshev degree and the interval ratio on the sample bracket part-way through
+a run. Ratio 4 → 30 (degree 3): 79 → 63 iterations at p = 2.75, 144 → 120 at
+β = 16 (solve time −20 % / −17 %); the dense 128×64×64 cantilever goes from 8
+to 6 iterations per solve. Higher degrees save iterations but not time. The
+default is now 30 (THEORY 3.3); all 22 test programs pass with it. Results of
+optimizations change by the usual solver-tolerance amount (the PCG stops at a
+different iterate within rtol).
+

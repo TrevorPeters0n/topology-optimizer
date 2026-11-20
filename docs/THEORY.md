@@ -162,6 +162,16 @@ it are the smooth ones the coarse grid handles. `chebRatio` is a performance
 knob, not a correctness one: the Chebyshev residual polynomial has magnitude
 < 1 on all of `(0, λ_hi]`, so the smoother never amplifies anything.
 
+`chebRatio` was 4 until it was measured (`tests/diag_smoother.cpp`, sample
+bracket at 0.5 mm, both load cases from a cold start): 79 → 63 PCG iterations
+mid-run (p = 2.75) and 144 → 120 late in the run (β = 16) with ratio 30, and
+6 instead of 8 iterations per solve on the dense 128 × 64 × 64 cantilever. A
+wider interval damps more of the intermediate spectrum per sweep, which matters
+here because high modulus contrast (void voxels at E_min) spreads the spectrum
+of `D⁻¹A`. Raising the degree from 3 to 4 or 6 saves iterations but not time.
+The default is now 30, the value commonly used for Chebyshev multigrid
+smoothers.
+
 ### 3.4 Geometric multigrid V-cycle
 
 Smoothing removes oscillatory error quickly but smooth error slowly; smooth
