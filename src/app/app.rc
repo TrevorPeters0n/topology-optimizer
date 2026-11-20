@@ -1,0 +1,3 @@
+// Windows resources of the desktop app. GLFW_ICON is the name GLFW looks for, so the
+// window and taskbar use it too; the first icon is also the one Explorer shows.
+GLFW_ICON ICON "app.ico"

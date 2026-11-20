@@ -158,3 +158,20 @@ build\topopt_cli run-setup samples\l_bracket.topopt.json --min-volume --stress-l
 `--out` writes `density.bin` (physical density, format in `src/core/project_io.h`),
 `history.csv` and `summary.json`. The project file format is documented at the
 top of `src/core/project_io.h`.
+
+## Installing the desktop app
+
+```powershell
+.\package.ps1            # after build.bat; -Build builds first
+.\package.ps1 -Uninstall
+```
+
+Copies the windowed program `TopologyOptimizer.exe` (the same app as
+`topopt_app.exe`, built without a console window), the console app and CLI,
+the vcpkg/OpenCASCADE DLLs, the MSVC runtime, the samples and these docs to
+`%LOCALAPPDATA%\Programs\Topology Optimizer` (per user, no administrator
+rights), and puts a "Topology Optimizer" shortcut on the Desktop and in the
+Start menu. Run it again after rebuilding to update the installed copy (close
+the app first). The CUDA runtime is linked statically; the NVIDIA driver is the
+only other requirement. The icon is drawn by `tools/make_icon.py`.
+
