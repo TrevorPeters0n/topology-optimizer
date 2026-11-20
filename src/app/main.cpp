@@ -12,6 +12,7 @@
 // <n> iterations are done (or the run has finished). --click / --ctrl-click
 // feed framebuffer pixel positions through the same picking code as the mouse.
 // Used to check the app without a person in front of it.
+#include "core/diagnose.h"
 #include "core/isosurface.h"
 #include "core/mesh.h"
 #include "core/mesh_query.h"
@@ -56,6 +57,17 @@
 using namespace topopt;
 
 namespace {
+
+// ---------------------------------------------------------------- look
+ImFont* gBold = nullptr;   // semibold UI font (titles); nullptr = default font
+float gScale = 1.0f;       // monitor content scale (DPI)
+
+namespace col {
+const ImVec4 text(0.90f, 0.92f, 0.95f, 1), muted(0.62f, 0.67f, 0.74f, 1), accent(0.36f, 0.62f, 0.98f, 1);
+const ImVec4 ok(0.38f, 0.82f, 0.52f, 1), warn(0.98f, 0.72f, 0.24f, 1), err(0.96f, 0.38f, 0.36f, 1), tip(0.45f, 0.70f, 1.00f, 1);
+}
+ImU32 u32(const ImVec4& c, float a = 1.0f) { return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * a)); }
+float S(float px) { return px * gScale; }
 
 double nowSeconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -345,6 +357,14 @@ struct App {
     bool showMesh = true, showVoxels = false, showEdges = false, showBox = true, showResult = true, showGlyphs = true;
     char pathInput[1024] = "";
     bool pressOutsideUi = false;
+    // setup checks ("Ready to run?"): instant ones every frame, voxel-based ones in the background
+    std::vector<Issue> quickIssues, fullIssues;
+    std::future<std::vector<Issue>> fullJob;
+    std::string sig, fullSig, jobSig;   // setup signature now / of fullIssues / of the running job
+    double sigChangedAt = 0;
+    Issue loadIssue;                    // last load/save error, shown as a card
+    bool haveLoadIssue = false;
+    std::string sampleProject;          // the bundled sample, if found
 };
 
 void pushLine(std::vector<gfx::Vertex>& v, const double a[3], const double b[3], float r, float g, float bl) {
@@ -654,8 +674,11 @@ void loadFile(App& app, const std::string& path, bool keepItems = false) {
         buildMeshBuffers(app);
         app.cam.fit(app.lo, app.hi);
         app.status = "Loaded " + path;
+        app.haveLoadIssue = false;
     } catch (const std::exception& e) {
-        app.status = std::string("Error: ") + e.what();
+        app.status.clear();
+        app.loadIssue = explainError(e.what());
+        app.haveLoadIssue = true;
     }
 }
 
@@ -681,7 +704,9 @@ void loadProject(App& app, const std::string& file) {
         for (const std::string& m : faceNotes) app.status += "\n" + m;
         loadSavedResult(app, file);
     } catch (const std::exception& e) {
-        app.status = std::string("Error: ") + e.what();
+        app.status.clear();
+        app.loadIssue = explainError(e.what());
+        app.haveLoadIssue = true;
     }
 }
 
@@ -709,7 +734,7 @@ bool doVoxelize(App& app) {
         return true;
     } catch (const std::exception& e) {
         app.haveVoxels = false;
-        app.status = std::string("Error: ") + e.what();
+        app.status = e.what();
         return false;
     }
 }
@@ -727,8 +752,11 @@ void saveProjectFiles(App& app, const std::string& file) {
             saveResult(file + ".result.bin", rf);
             app.status += " and the result (density fields)";
         }
+        app.haveLoadIssue = false;
     } catch (const std::exception& e) {
-        app.status = std::string("Error: ") + e.what();
+        app.status.clear();
+        app.loadIssue = explainError(e.what());
+        app.haveLoadIssue = true;
     }
 }
 
@@ -867,15 +895,260 @@ const char* kindName(ItemKind k) {
     return k == ItemKind::Support ? "Support" : k == ItemKind::Force ? "Force" : k == ItemKind::Pressure ? "Pressure" : k == ItemKind::KeepSolid ? "Keep solid" : "Keep void";
 }
 
+// ---------------------------------------------------------------- setup checks
+
+// Everything that changes what the checks would say.
+std::string setupSignature(const App& app) {
+    std::string sg;
+    char b[256];
+    std::snprintf(b, sizeof b, "%s|%zu|%u|%g|%g|%d|%g|%d|%g|%g|%d|%g|%g;", app.path.c_str(), app.mesh.tris.size(), app.mesh.numFaces, app.voxelSize,
+                  app.opt.volfrac, int(app.opt.formulation), app.opt.complianceLimit, int(app.opt.stressConstraint), app.opt.stressLimit,
+                  app.material.yield, int(app.opt.partialVolume), app.faceAngle, app.opt.rmin);
+    sg += b;
+    for (const auto& c : app.cases) { sg += c.name; sg += c.enabled ? "+" : "-"; }
+    for (const SetupItem& it : app.items) {
+        std::snprintf(b, sizeof b, "|%d,%d,%d%d%d,%g,%g,%g,%g,%g:", int(it.kind), it.loadCase, it.fix[0], it.fix[1], it.fix[2], it.force[0], it.force[1],
+                      it.force[2], it.pressure, it.depth);
+        sg += b;
+        for (uint32_t f : it.faces) sg += std::to_string(f) + ",";
+    }
+    return sg;
+}
+
+// Instant checks every frame; the voxel-based ones in the background, 0.4 s after the last edit.
+void updateChecks(App& app) {
+    if (!app.haveMesh) { app.quickIssues.clear(); app.fullIssues.clear(); return; }
+    const std::string sg = setupSignature(app);
+    if (sg != app.sig) { app.sig = sg; app.sigChangedAt = nowSeconds(); app.quickIssues = quickCheck(currentSetup(app), app.mesh, app.openEdges); }
+    if (app.fullJob.valid() && app.fullJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        app.fullIssues = app.fullJob.get();
+        app.fullSig = app.jobSig;
+    }
+    // The voxel checks only make sense once the instant ones pass, and not during a run.
+    if (app.fullJob.valid() || app.runner->active || app.fullSig == app.sig || hasErrors(app.quickIssues)) return;
+    if (nowSeconds() - app.sigChangedAt < 0.4) return;
+    app.jobSig = app.sig;
+    const Setup setup = currentSetup(app);
+    const TriMesh mesh = app.mesh;
+    const bool reuse = app.haveVoxels && app.vox.grid.h == app.voxelSize;
+    const VoxelizeResult vox = reuse ? app.vox : VoxelizeResult{};
+    app.fullJob = std::async(std::launch::async, [setup, mesh, vox, reuse]() {
+        try {
+            if (reuse) return fullCheck(setup, mesh, vox);
+            VoxelizeOptions o; o.h = setup.voxelSize;
+            return fullCheck(setup, mesh, voxelize(mesh, o));
+        } catch (const std::exception& e) {
+            return std::vector<Issue>{explainError(e.what())};
+        }
+    });
+}
+
+bool checksCurrent(const App& app) { return app.fullSig == app.sig; }
+
+// All issues that apply to the setup as it is now.
+std::vector<const Issue*> currentIssues(const App& app) {
+    std::vector<const Issue*> v;
+    for (const Issue& i : app.quickIssues) v.push_back(&i);
+    if (checksCurrent(app) && !hasErrors(app.quickIssues))
+        for (const Issue& i : app.fullIssues) v.push_back(&i);
+    std::stable_sort(v.begin(), v.end(), [](const Issue* a, const Issue* b) { return a->level < b->level; });
+    return v;
+}
+
+// 0 nothing to show, 1 done, 2 warning, 3 error
+int stepStatus(const App& app, int step) {
+    if (!app.haveMesh) return step == 1 ? 0 : 0;
+    int worst = 1;
+    for (const Issue* i : currentIssues(app)) {
+        if (i->step != step) continue;
+        if (i->level == Issue::Error) worst = 3;
+        else if (i->level == Issue::Warning) worst = std::max(worst, 2);
+    }
+    if (step == 4 && worst == 1 && app.items.empty()) return 0;
+    return worst;
+}
+
+// Status mark: a filled circle with a tick, an exclamation mark or a cross (drawn, so it does
+// not depend on the font having those glyphs).
+void drawMark(ImDrawList* dl, ImVec2 c, float r, int status) {
+    if (status <= 0) { dl->AddCircle(c, r, u32(col::muted, 0.7f), 0, S(1.5f)); return; }
+    const ImVec4 k = status == 1 ? col::ok : status == 2 ? col::warn : col::err;
+    dl->AddCircleFilled(c, r, u32(k));
+    const ImU32 w = IM_COL32(20, 22, 28, 255);
+    const float t = std::max(1.5f, r * 0.22f);
+    if (status == 1) {
+        dl->AddLine(ImVec2(c.x - r * 0.45f, c.y + r * 0.02f), ImVec2(c.x - r * 0.1f, c.y + r * 0.38f), w, t);
+        dl->AddLine(ImVec2(c.x - r * 0.1f, c.y + r * 0.38f), ImVec2(c.x + r * 0.48f, c.y - r * 0.36f), w, t);
+    } else if (status == 2) {
+        dl->AddLine(ImVec2(c.x, c.y - r * 0.5f), ImVec2(c.x, c.y + r * 0.12f), w, t);
+        dl->AddCircleFilled(ImVec2(c.x, c.y + r * 0.45f), t * 0.6f, w);
+    } else {
+        dl->AddLine(ImVec2(c.x - r * 0.38f, c.y - r * 0.38f), ImVec2(c.x + r * 0.38f, c.y + r * 0.38f), w, t);
+        dl->AddLine(ImVec2(c.x + r * 0.38f, c.y - r * 0.38f), ImVec2(c.x - r * 0.38f, c.y + r * 0.38f), w, t);
+    }
+}
+
+// A step header with its status mark on the right.
+bool stepHeader(const char* label, int status, bool defaultOpen = true) {
+    const bool open = ImGui::CollapsingHeader(label, defaultOpen ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+    const float r = (mx.y - mn.y) * 0.32f;
+    drawMark(ImGui::GetWindowDrawList(), ImVec2(mx.x - r - S(8), 0.5f * (mn.y + mx.y)), r, status);
+    return open;
+}
+
+void boldText(const char* txt, float scale = 1.0f) {
+    ImGui::PushFont(gBold, scale == 1.0f ? 0.0f : ImGui::GetStyle().FontSizeBase * scale);
+    ImGui::TextWrapped("%s", txt);
+    ImGui::PopFont();
+}
+
+// One problem as a card: what is wrong, why, how to fix it, and buttons that show where.
+// Returns true if the view needs recolouring (faces were selected).
+bool drawIssueCard(App& app, const Issue& is, int id) {
+    bool recolour = false;
+    const ImVec4 k = is.level == Issue::Error ? col::err : is.level == Issue::Warning ? col::warn : col::tip;
+    ImGui::PushID(id);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(k.x * 0.16f + 0.10f, k.y * 0.16f + 0.11f, k.z * 0.16f + 0.13f, 1));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(k.x, k.y, k.z, 0.45f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(6));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(10), S(8)));
+    ImGui::BeginChild("card", ImVec2(-FLT_MIN, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float r = S(8);
+    drawMark(ImGui::GetWindowDrawList(), ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f + S(1)), r,
+             is.level == Issue::Error ? 3 : is.level == Issue::Warning ? 2 : 1);
+    if (is.level == Issue::Tip) {
+        // a tip uses an "i" look: redraw the mark in blue
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f + S(1)), r, u32(col::tip));
+    }
+    ImGui::Indent(2 * r + S(8));
+    boldText(is.title.c_str());
+    if (!is.detail.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, col::muted);
+        ImGui::TextWrapped("%s", is.detail.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (!is.fixes.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, k);
+        ImGui::TextUnformatted(is.fixes.size() > 1 ? "How to fix it:" : "How to fix it");
+        ImGui::PopStyleColor();
+        for (size_t q = 0; q < is.fixes.size(); ++q) {
+            if (is.fixes.size() > 1) { ImGui::Text("%zu.", q + 1); ImGui::SameLine(); }
+            ImGui::TextWrapped("%s", is.fixes[q].c_str());
+        }
+    }
+    const bool canFaces = !is.faces.empty() && app.haveMesh;
+    const bool canCase = is.loadCase >= 0 && is.loadCase < int(app.cases.size());
+    if (canFaces || canCase) {
+        ImGui::Spacing();
+        if (canCase && ImGui::SmallButton(("Go to " + app.cases[is.loadCase].name).c_str())) {
+            app.activeCase = is.loadCase;
+            app.showMesh = true; app.showResult = false; app.showVoxels = false;
+            recolour = true;
+        }
+        if (canFaces) {
+            if (canCase) ImGui::SameLine();
+            if (ImGui::SmallButton("Show the faces")) {
+                app.selection.clear();
+                for (uint32_t f : is.faces) if (f < app.mesh.numFaces && std::find(app.selection.begin(), app.selection.end(), f) == app.selection.end()) app.selection.push_back(f);
+                if (canCase) app.activeCase = is.loadCase;
+                app.showMesh = true; app.showResult = false; app.showVoxels = false;
+                recolour = true;
+            }
+        }
+    }
+    ImGui::Unindent(2 * r + S(8));
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    ImGui::PopID();
+    ImGui::Spacing();
+    return recolour;
+}
+
+// What the user should do next, in one line, at the top of the setup panel.
+void drawNextStep(App& app) {
+    std::string title, line;
+    ImVec4 k = col::accent;
+    if (!app.haveMesh) { title = "Start here"; line = "Open your part (STEP or STL, in millimetres) with Browse... below."; }
+    else {
+        bool sup = false, load = false;
+        for (const SetupItem& it : app.items) {
+            if (it.loadCase != app.activeCase) continue;
+            sup = sup || it.kind == ItemKind::Support;
+            load = load || it.kind == ItemKind::Force || it.kind == ItemKind::Pressure;
+        }
+        const std::string lc = app.cases.empty() ? std::string() : "'" + app.cases[app.activeCase].name + "'";
+        const auto issues = currentIssues(app);
+        const Issue* firstErr = nullptr;
+        for (const Issue* i : issues) if (i->level == Issue::Error) { firstErr = i; break; }
+        if (app.runner->active || !app.hist.empty()) {
+            title = app.runner->active ? "Optimizing" : "Done";
+            line = app.runner->active ? "Watch the design form in the 3D view. You can pause or stop at any time."
+                                      : "See the results on the right; export the part as STL when you are happy with it.";
+            k = col::ok;
+        }
+        else if (!sup) { title = "Next: hold the part"; line = "Click the faces where the part is bolted or clamped (Ctrl+click for more), then press 'Add support' in step 4 (" + lc + ")."; }
+        else if (!load) { title = "Next: add the load"; line = "Click the face(s) where the load acts, enter the force in newtons and press 'Add force' in step 4 (" + lc + ")."; }
+        else if (firstErr) { title = "Almost there"; line = "Fix the problem marked in red under 'Ready to run?' on the right: " + firstErr->title + "."; k = col::err; }
+        else if (!checksCurrent(app)) { title = "Checking the setup..."; line = "The voxel model is being checked for supports that leave the part free to move."; }
+        else { title = "Ready to run"; line = "Choose the voxel size and the goal on the right, then press Run."; k = col::ok; }
+    }
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(k.x * 0.18f + 0.09f, k.y * 0.18f + 0.10f, k.z * 0.18f + 0.12f, 1));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(k.x, k.y, k.z, 0.55f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(6));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(10), S(8)));
+    ImGui::BeginChild("next", ImVec2(-FLT_MIN, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::PushStyleColor(ImGuiCol_Text, k);
+    boldText(title.c_str(), 1.08f);
+    ImGui::PopStyleColor();
+    ImGui::TextWrapped("%s", line.c_str());
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    ImGui::Spacing();
+}
+
+// "Ready to run?": the checklist at the top of the Optimize panel.
+bool drawChecklist(App& app) {
+    bool recolour = false;
+    const auto issues = currentIssues(app);
+    int nErr = 0, nWarn = 0;
+    for (const Issue* i : issues) { nErr += i->level == Issue::Error; nWarn += i->level == Issue::Warning; }
+    const int status = nErr ? 3 : (!checksCurrent(app) && !hasErrors(app.quickIssues)) ? 0 : nWarn ? 2 : 1;
+    if (stepHeader("Ready to run?", status)) {
+        if (nErr == 0 && nWarn == 0 && checksCurrent(app)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, col::ok);
+            ImGui::TextWrapped("All checks passed: every load case is held and loaded.");
+            ImGui::PopStyleColor();
+        } else if (nErr) {
+            ImGui::PushStyleColor(ImGuiCol_Text, col::err);
+            ImGui::TextWrapped("%d problem%s must be fixed before the run can start:", nErr, nErr == 1 ? "" : "s");
+            ImGui::PopStyleColor();
+        }
+        if (!checksCurrent(app) && !hasErrors(app.quickIssues)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, col::muted);
+            ImGui::TextWrapped(app.runner->active ? "The voxel checks run again when the optimization ends."
+                                                  : "Checking the voxel model (supports, separate pieces, keep-solid share)...");
+            ImGui::PopStyleColor();
+        }
+        int id = 0;
+        for (const Issue* i : issues) recolour |= drawIssueCard(app, *i, id++);
+    }
+    return recolour;
+}
+
 // ---------------------------------------------------------------- UI
 
 void drawSetupWindow(App& app, float height) {
-    ImGui::SetNextWindowPos(ImVec2(8, 8), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(420, height - 16), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(S(10), S(10)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(S(440), height - S(10) - S(40)), ImGuiCond_Always);
     ImGui::Begin("Setup", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
     bool recolour = false;
+    drawNextStep(app);
 
-    if (ImGui::CollapsingHeader("1. Geometry", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (stepHeader("1. Geometry", stepStatus(app, 1))) {
         ImGui::SetNextItemWidth(-90);
         ImGui::InputText("##path", app.pathInput, sizeof(app.pathInput));
         ImGui::SameLine();
@@ -884,13 +1157,14 @@ void drawSetupWindow(App& app, float height) {
         if (ImGui::Button("Load") && app.pathInput[0]) loadFile(app, app.pathInput);
         ImGui::SameLine();
         ImGui::TextDisabled(haveSTEPSupport() ? "STL, STEP" : "STL only (built without OpenCASCADE)");
-        if (!app.status.empty()) ImGui::TextWrapped("%s", app.status.c_str());
+        if (app.haveLoadIssue) recolour |= drawIssueCard(app, app.loadIssue, 9000);
+        if (!app.status.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, col::muted); ImGui::TextWrapped("%s", app.status.c_str()); ImGui::PopStyleColor(); }
         if (app.haveMesh) {
             ImGui::Text("%zu triangles, %u faces", app.mesh.tris.size(), app.mesh.numFaces);
             ImGui::Text("Size: %.3f x %.3f x %.3f mm", app.hi[0] - app.lo[0], app.hi[1] - app.lo[1], app.hi[2] - app.lo[2]);
             ImGui::Text("Volume: %.4g mm^3   area: %.4g mm^2", app.meshVolume, app.meshArea);
-            if (app.openEdges) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1), "Not watertight: %zu open edges (voxelizer votes).", app.openEdges);
-            else ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "Watertight surface");
+            if (app.openEdges) ImGui::TextColored(col::warn, "Not watertight: %zu open edges (see 'Ready to run?').", app.openEdges);
+            else ImGui::TextColored(col::ok, "Watertight surface");
             if (!app.isStep) {
                 ImGui::SetNextItemWidth(120);
                 ImGui::InputDouble("face angle [deg]", &app.faceAngle, 5, 10, "%.0f");
@@ -908,7 +1182,7 @@ void drawSetupWindow(App& app, float height) {
     }
     if (!app.haveMesh) { ImGui::End(); return; }
 
-    if (ImGui::CollapsingHeader("2. Material", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (stepHeader("2. Material", stepStatus(app, 2))) {
         const auto& lib = materialLibrary();
         ImGui::SetNextItemWidth(200);
         if (ImGui::BeginCombo("##mat", app.material.name.c_str())) {
@@ -925,7 +1199,7 @@ void drawSetupWindow(App& app, float height) {
         ImGui::TextDisabled("Isotropic, 100 %% infill assumed. Values are editable.");
     }
 
-    if (ImGui::CollapsingHeader("3. Load cases", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (stepHeader("3. Load cases", stepStatus(app, 3))) {
         int removeCase = -1;
         for (int c = 0; c < int(app.cases.size()); ++c) {
             ImGui::PushID(c);
@@ -957,10 +1231,15 @@ void drawSetupWindow(App& app, float height) {
             app.activeCase = int(app.cases.size()) - 1;
             recolour = true;
         }
-        ImGui::TextDisabled("The dot marks the case that new supports/forces go to\nand whose supports/forces are drawn.");
+        ImGui::TextDisabled("A load case is one situation the part must survive (e.g. 'pulled',\n'pushed sideways'). The dot marks the active case: new supports and\nloads go to it, and only its supports and loads are drawn.");
     }
 
-    if (ImGui::CollapsingHeader("4. Supports, forces, regions", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (stepHeader("4. Supports, forces, regions", stepStatus(app, 4))) {
+        if (!app.cases.empty()) {
+            ImGui::TextColored(col::muted, "Adding to load case:");
+            ImGui::SameLine();
+            ImGui::TextColored(col::accent, "%s", app.cases[app.activeCase].name.c_str());
+        }
         double selArea = 0, n[3] = {0, 0, 0};
         for (uint32_t f : app.selection) {
             selArea += app.faces[f].area;
@@ -969,7 +1248,7 @@ void drawSetupWindow(App& app, float height) {
         const double nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
         const bool flat = selArea > 0 && nl > 0.3 * selArea;
         if (app.selection.empty()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1), "Click a face in the 3D view to select it.");
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1), "Click a face of the part in the 3D view to select it.");
             ImGui::TextDisabled("Ctrl+click adds or removes a face.\nClick empty space to clear the selection.");
         } else {
             ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1), "%zu face(s) selected, %.4g mm^2", app.selection.size(), selArea);
@@ -986,7 +1265,7 @@ void drawSetupWindow(App& app, float height) {
             app.items.push_back(it);
         };
 
-        ImGui::SeparatorText("Fixed support");
+        ImGui::SeparatorText("Fixed support (where the part is held)");
         ImGui::Checkbox("X", &app.fix[0]); ImGui::SameLine(); ImGui::Checkbox("Y", &app.fix[1]); ImGui::SameLine(); ImGui::Checkbox("Z", &app.fix[2]);
         ImGui::SameLine();
         if (ImGui::Button("Add support") && (app.fix[0] || app.fix[1] || app.fix[2])) {
@@ -997,7 +1276,7 @@ void drawSetupWindow(App& app, float height) {
             app.selection.clear(); recolour = true;
         }
 
-        ImGui::SeparatorText("Force (total over the selected faces)");
+        ImGui::SeparatorText("Force (total over the selected faces, in newtons)");
         ImGui::RadioButton("vector", &app.forceMode, 0); ImGui::SameLine();
         ImGui::RadioButton("push on face", &app.forceMode, 1); ImGui::SameLine();
         ImGui::RadioButton("pull on face", &app.forceMode, 2);
@@ -1039,6 +1318,7 @@ void drawSetupWindow(App& app, float height) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Normal to every selected face, positive pushes on it\n(1 MPa = 1 N/mm^2; works on holes and curved faces).");
 
         ImGui::SeparatorText("Regions (use the depth above)");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep solid: material that must stay (around bolt holes, mating faces).\nKeep void: space that must stay empty (clearance for other parts).");
         if (ImGui::Button("Keep solid")) { addKeep(ItemKind::KeepSolid); app.selection.clear(); recolour = true; }
         ImGui::SameLine();
         if (ImGui::Button("Keep void")) { addKeep(ItemKind::KeepVoid); app.selection.clear(); recolour = true; }
@@ -1068,11 +1348,11 @@ void drawSetupWindow(App& app, float height) {
             if (ImGui::SmallButton("x")) removeItem = q;
             ImGui::PopID();
         }
-        if (app.items.empty()) ImGui::TextDisabled("Nothing yet.");
+        if (app.items.empty()) ImGui::TextDisabled("Nothing yet: start with a support, then a force.");
         if (removeItem >= 0) { app.items.erase(app.items.begin() + removeItem); recolour = true; }
     }
 
-    if (ImGui::CollapsingHeader("Project file")) {
+    if (ImGui::CollapsingHeader("Project file (save / open)")) {
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##proj", app.projectPath, sizeof(app.projectPath));
         if (ImGui::Button("Save project") && app.projectPath[0]) {
@@ -1087,12 +1367,13 @@ void drawSetupWindow(App& app, float height) {
 }
 
 void drawRunWindow(App& app, float width, float height) {
-    ImGui::SetNextWindowPos(ImVec2(width - 388, 8), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(380, height - 16), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(width - S(420) - S(10), S(10)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(S(420), height - S(10) - S(40)), ImGuiCond_Always);
     ImGui::Begin("Optimize", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
     const bool running = app.runner->active;
+    if (drawChecklist(app)) buildMeshBuffers(app);
 
-    if (ImGui::CollapsingHeader("5. Voxel grid", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (stepHeader("5. Voxel grid", stepStatus(app, 5))) {
         ImGui::SetNextItemWidth(120);
         ImGui::InputDouble("voxel size [mm]", &app.voxelSize, 0.05, 0.5, "%.4g");
         app.voxelSize = std::max(app.voxelSize, 1e-6);
@@ -1113,16 +1394,17 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::TextColored(col, "GPU memory: ~%.0f MB (+ ~400 MB CUDA)%s", mb, exact ? "" : ", estimate");
             if (mb > 3500) ImGui::TextColored(col, "Over the 4 GB budget: increase the voxel size.");
             const double thin = std::min({app.hi[0] - app.lo[0], app.hi[1] - app.lo[1], app.hi[2] - app.lo[2]}) / o.h;
-            if (thin < 4) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "Thinnest dimension is %.1f voxels;\nbending needs about 4 or more.", thin);
+            if (thin < 4) ImGui::TextColored(col::warn, "Thinnest dimension is %.1f voxels; bending needs\nabout 4 or more. Use a smaller voxel size.", thin);
+            ImGui::TextDisabled("Smaller voxels: finer detail, more memory and time\n(half the size = 8x the voxels).");
         } catch (const std::exception& e) {
-            ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", e.what());
+            drawIssueCard(app, explainError(e.what()), 9100);
         }
         if (ImGui::Button("Preview voxels")) { if (doVoxelize(app)) { app.showVoxels = true; app.showMesh = false; app.showResult = false; } }
         if (app.haveVoxels)
             ImGui::Text("%zu part voxels, volume %+.2f %% vs mesh", app.vox.inside, 100 * (app.vox.voxelVolume - app.vox.meshVolume) / app.vox.meshVolume);
     }
 
-    if (ImGui::CollapsingHeader("6. Optimization", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (stepHeader("6. Optimization", stepStatus(app, 6))) {
         ImGui::BeginDisabled(running);
         int formIdx = app.opt.formulation == Formulation::MinVolume ? 1 : 0;
         ImGui::SetNextItemWidth(220);
@@ -1136,6 +1418,7 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::SetNextItemWidth(120);
             ImGui::InputDouble("volume fraction [-]", &app.opt.volfrac, 0.05, 0.1, "%.2f");
             app.opt.volfrac = std::clamp(app.opt.volfrac, 0.02, 1.0);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Share of the part's volume the result may use, e.g. 0.40 = 40 %% of the material.");
         } else {
             ImGui::TextDisabled("Minimizes material, starting from the full part,\nsubject to the stress limit and/or a compliance\nlimit (one or both must be set below).");
             bool useC = app.opt.complianceLimit > 0;
@@ -1179,7 +1462,18 @@ void drawRunWindow(App& app, float width, float height) {
         ImGui::EndDisabled();
 
         if (!running) {
-            if (ImGui::Button(app.hist.empty() ? "Run" : "Run again", ImVec2(120, 0))) startRun(app);
+            const bool blocked = !currentIssues(app).empty() && currentIssues(app).front()->level == Issue::Error;
+            ImGui::Spacing();
+            ImGui::BeginDisabled(blocked);
+            ImGui::PushStyleColor(ImGuiCol_Button, blocked ? ImVec4(0.24f, 0.26f, 0.31f, 1) : ImVec4(0.20f, 0.48f, 0.90f, 1));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.56f, 0.98f, 1));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.40f, 0.80f, 1));
+            ImGui::PushFont(gBold, 0.0f);
+            if (ImGui::Button(app.hist.empty() ? "Run optimization" : "Run again", ImVec2(-FLT_MIN, S(34)))) startRun(app);
+            ImGui::PopFont();
+            ImGui::PopStyleColor(3);
+            ImGui::EndDisabled();
+            if (blocked) ImGui::TextColored(col::err, "Fix the problems under 'Ready to run?' first.");
         } else {
             const bool paused = app.runner->pause;
             if (ImGui::Button(paused ? "Resume" : "Pause", ImVec2(90, 0))) app.runner->pause = !paused;
@@ -1188,9 +1482,15 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::SameLine();
             ImGui::TextUnformatted(paused ? "paused" : (app.phase.empty() ? "working" : app.phase.c_str()));
         }
-        if (!app.runError.empty()) ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "%s", app.runError.c_str()), ImGui::Spacing();
-        for (const auto& w : app.warnings) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "%s", w.c_str());
-        if (!app.runNote.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.75f, 0.2f, 1)); ImGui::TextWrapped("%s", app.runNote.c_str()); ImGui::PopStyleColor(); }
+        if (!app.runError.empty()) { ImGui::Spacing(); if (drawIssueCard(app, explainError(app.runError), 9200)) buildMeshBuffers(app); }
+        if (!app.runNote.empty()) {
+            Issue n;
+            n.level = Issue::Warning;
+            n.title = "The stress limit cannot be met";
+            n.detail = app.runNote;
+            n.fixes = {"Raise the stress limit, reduce the load, or accept that the run gets as close as it can."};
+            drawIssueCard(app, n, 9201);
+        }
 
         if (!app.hist.empty()) {
             const IterRow& r = app.hist.back();
@@ -1219,7 +1519,7 @@ void drawRunWindow(App& app, float width, float height) {
         }
     }
 
-    if (app.haveAnalysis && ImGui::CollapsingHeader("7. Results", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (app.haveAnalysis && stepHeader("7. Results", app.haveVerify ? (app.material.yield > 0 && app.exportMinSF > 0 && app.exportMinSF < app.minSFLimit ? 2 : 1) : 0)) {
         ImGui::SetNextItemWidth(90);
         ImGui::InputDouble("minimum safety factor", &app.minSFLimit, 0, 0, "%.2f");
         if (ImGui::BeginTable("cases", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp)) {
@@ -1345,7 +1645,6 @@ void drawRunWindow(App& app, float width, float height) {
         ImGui::SameLine(); if (ImGui::Button("+X")) { app.cam.yaw = 0; app.cam.pitch = 0; }
         ImGui::SameLine(); if (ImGui::Button("-Y")) { app.cam.yaw = -1.5708f; app.cam.pitch = 0; }
         ImGui::SameLine(); if (ImGui::Button("+Z")) { app.cam.yaw = -1.5708f; app.cam.pitch = 1.55f; }
-        ImGui::TextDisabled("Left drag: orbit   right/middle: pan   wheel: zoom");
     }
     ImGui::End();
 }
@@ -1364,6 +1663,174 @@ void pickAt(App& app, float fx, float fy, float w, float h, bool ctrl) {
         else app.selection.assign(1, f);
     }
     buildMeshBuffers(app);
+}
+
+// ---------------------------------------------------------------- look: theme, fonts, overlays
+
+void applyTheme() {
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 8; st.ChildRounding = 6; st.FrameRounding = 5; st.PopupRounding = 6;
+    st.GrabRounding = 4; st.TabRounding = 5; st.ScrollbarRounding = 8;
+    st.WindowPadding = ImVec2(12, 10); st.FramePadding = ImVec2(8, 4); st.ItemSpacing = ImVec2(8, 6);
+    st.ItemInnerSpacing = ImVec2(6, 4); st.IndentSpacing = 16; st.ScrollbarSize = 12;
+    st.WindowBorderSize = 1; st.FrameBorderSize = 0; st.SeparatorTextBorderSize = 1;
+    st.SeparatorTextPadding = ImVec2(4, 4);
+    st.WindowTitleAlign = ImVec2(0.0f, 0.5f);
+    ImVec4* c = st.Colors;
+    const ImVec4 bg(0.105f, 0.115f, 0.140f, 0.97f), panel(0.150f, 0.165f, 0.200f, 1), frame(0.180f, 0.195f, 0.235f, 1);
+    const ImVec4 accent(0.30f, 0.56f, 0.96f, 1), accentHi(0.40f, 0.64f, 1.00f, 1);
+    c[ImGuiCol_Text] = col::text;
+    c[ImGuiCol_TextDisabled] = col::muted;
+    c[ImGuiCol_WindowBg] = bg;
+    c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_PopupBg] = ImVec4(0.12f, 0.13f, 0.16f, 0.98f);
+    c[ImGuiCol_Border] = ImVec4(0.26f, 0.29f, 0.35f, 0.70f);
+    c[ImGuiCol_FrameBg] = frame;
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.23f, 0.25f, 0.31f, 1);
+    c[ImGuiCol_FrameBgActive] = ImVec4(0.26f, 0.29f, 0.36f, 1);
+    c[ImGuiCol_TitleBg] = ImVec4(0.09f, 0.10f, 0.12f, 1);
+    c[ImGuiCol_TitleBgActive] = ImVec4(0.11f, 0.13f, 0.17f, 1);
+    c[ImGuiCol_TitleBgCollapsed] = c[ImGuiCol_TitleBg];
+    c[ImGuiCol_Header] = panel;
+    c[ImGuiCol_HeaderHovered] = ImVec4(0.21f, 0.25f, 0.33f, 1);
+    c[ImGuiCol_HeaderActive] = ImVec4(0.24f, 0.30f, 0.42f, 1);
+    c[ImGuiCol_Button] = ImVec4(0.22f, 0.25f, 0.31f, 1);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.28f, 0.33f, 0.42f, 1);
+    c[ImGuiCol_ButtonActive] = ImVec4(0.32f, 0.38f, 0.50f, 1);
+    c[ImGuiCol_CheckMark] = accentHi;
+    c[ImGuiCol_SliderGrab] = accent;
+    c[ImGuiCol_SliderGrabActive] = accentHi;
+    c[ImGuiCol_Separator] = ImVec4(0.28f, 0.31f, 0.38f, 1);
+    c[ImGuiCol_PlotLines] = accentHi;
+    c[ImGuiCol_PlotHistogram] = accent;
+    c[ImGuiCol_TableHeaderBg] = panel;
+    c[ImGuiCol_TableBorderStrong] = ImVec4(0.28f, 0.31f, 0.38f, 1);
+    c[ImGuiCol_TableBorderLight] = ImVec4(0.22f, 0.24f, 0.30f, 1);
+    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.26f, 0.29f, 0.36f, 1);
+    c[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, 0.35f);
+}
+
+// Segoe UI (regular + semibold) when available; the built-in font otherwise.
+void loadFonts(float scale) {
+    ImGuiIO& io = ImGui::GetIO();
+#ifdef _WIN32
+    const char* reg = "C:\\Windows\\Fonts\\segoeui.ttf";
+    const char* bold = "C:\\Windows\\Fonts\\seguisb.ttf";
+    if (std::filesystem::exists(reg)) {
+        io.Fonts->AddFontFromFileTTF(reg, 16.0f);
+        if (std::filesystem::exists(bold)) gBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f);
+    }
+#endif
+    if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault();
+    if (!gBold) gBold = io.Fonts->Fonts[0];
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.ScaleAllSizes(scale);
+    st.FontScaleDpi = scale;
+}
+
+// The folder of the running program (samples are found relative to it).
+std::filesystem::path exeDir() {
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return std::filesystem::path(buf).parent_path();
+#endif
+    return std::filesystem::current_path();
+}
+
+std::string findSampleProject() {
+    const std::filesystem::path d = exeDir();
+    for (const auto& p : {d / "samples" / "l_bracket.topopt.json", d.parent_path() / "samples" / "l_bracket.topopt.json"})
+        if (std::filesystem::exists(p)) return p.string();
+    return {};
+}
+
+// Shown in the middle of the window until a part is loaded.
+void drawWelcome(App& app, float w, float h) {
+    const float ww = S(520);
+    ImGui::SetNextWindowPos(ImVec2(0.5f * w, 0.45f * h), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(ww, 0), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(24), S(20)));
+    ImGui::Begin("##welcome", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PushFont(gBold, ImGui::GetStyle().FontSizeBase * 1.6f);
+    ImGui::TextUnformatted("Topology Optimizer");
+    ImGui::PopFont();
+    ImGui::TextColored(col::muted, "Find the lightest, stiffest shape for a 3D-printed part.");
+    ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+    const char* steps[] = {"Open your part (STEP or STL, in millimetres).",
+                           "Click faces to say where it is held (supports) and where it is loaded (forces).",
+                           "Pick a material and a goal, press Run, and watch the design form.",
+                           "Check the safety factor and export the result as STL for printing."};
+    for (int i = 0; i < 4; ++i) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float r = S(11), cy = p.y + 0.5f * ImGui::GetTextLineHeight();
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, cy), r, u32(col::accent));
+        char num[4]; std::snprintf(num, sizeof num, "%d", i + 1);
+        const ImVec2 ts = ImGui::CalcTextSize(num);
+        ImGui::GetWindowDrawList()->AddText(ImVec2(p.x + r - 0.5f * ts.x, cy - 0.5f * ts.y), IM_COL32(255, 255, 255, 255), num);
+        ImGui::Indent(2 * r + S(10));
+        ImGui::TextWrapped("%s", steps[i]);
+        ImGui::Unindent(2 * r + S(10));
+        ImGui::Dummy(ImVec2(0, S(2)));
+    }
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.48f, 0.90f, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.56f, 0.98f, 1));
+    ImGui::PushFont(gBold, 0.0f);
+    const float bw = app.sampleProject.empty() ? -FLT_MIN : 0.5f * (ImGui::GetContentRegionAvail().x - S(8));
+    if (ImGui::Button("Open a part...", ImVec2(bw, S(36))) &&
+        browseFile(app.pathInput, sizeof(app.pathInput), "Geometry (*.stl;*.step;*.stp)\0*.stl;*.step;*.stp\0All files\0*.*\0"))
+        loadFile(app, app.pathInput);
+    ImGui::PopFont();
+    ImGui::PopStyleColor(2);
+    if (!app.sampleProject.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Try the sample bracket", ImVec2(-FLT_MIN, S(36)))) {
+            loadProject(app, app.sampleProject);
+            std::snprintf(app.pathInput, sizeof(app.pathInput), "%s", app.path.c_str());
+        }
+    }
+    if (app.haveLoadIssue) { ImGui::Spacing(); drawIssueCard(app, app.loadIssue, 9300); }
+    ImGui::End();
+    ImGui::PopStyleVar();
+}
+
+// One line at the bottom: what is happening, or how to use the mouse.
+void drawStatusBar(App& app, float w, float h) {
+    const float bh = S(30);
+    ImGui::SetNextWindowPos(ImVec2(S(10), h - bh - S(4)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(w - S(20), bh), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(10), S(5)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(6));
+    ImGui::Begin("##status", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+    if (app.runner->active) {
+        // spinner
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float r = S(7), t = float(ImGui::GetTime());
+        const ImVec2 c(p.x + r, p.y + 0.5f * ImGui::GetTextLineHeight());
+        ImGui::GetWindowDrawList()->PathArcTo(c, r, t * 6.0f, t * 6.0f + 4.2f, 24);
+        ImGui::GetWindowDrawList()->PathStroke(u32(col::accent), 0, S(2.5f));
+        ImGui::Dummy(ImVec2(2 * r + S(4), 0)); ImGui::SameLine();
+        if (!app.hist.empty() && app.phase == "Optimizing") {
+            const IterRow& r0 = app.hist.back();
+            ImGui::Text("Optimizing: iteration %d of at most %d   volume %.3f   change %.3f   %.2f s per iteration%s", r0.iter, app.opt.maxIter, r0.volume,
+                        r0.change, r0.seconds, app.runner->pause ? "   (paused)" : "");
+        } else {
+            ImGui::Text("%s...", app.phase.empty() ? "Working" : app.phase.c_str());
+        }
+    } else if (app.haveMesh) {
+        ImGui::TextColored(col::muted, "Left drag: orbit     Right / middle drag: pan     Wheel: zoom     Click: select a face     Ctrl+click: add a face");
+        if (!app.cases.empty()) {
+            const std::string t = "Active load case: " + app.cases[app.activeCase].name;
+            ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::CalcTextSize(t.c_str()).x - S(14));
+            ImGui::TextColored(col::accent, "%s", t.c_str());
+        }
+    } else {
+        ImGui::TextColored(col::muted, "No part loaded.");
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
 }
 
 bool writePPM(const std::string& path, int w, int h) {
@@ -1421,6 +1888,13 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     ImGui::StyleColorsDark();
+    {
+        float sx = 1, sy = 1;
+        glfwGetWindowContentScale(win, &sx, &sy);
+        gScale = std::clamp(std::max(sx, sy), 1.0f, 3.0f);
+    }
+    applyTheme();
+    loadFonts(gScale);
     ImGui_ImplGlfw_InitForOpenGL(win, true);
     ImGui_ImplOpenGL3_Init("#version 330");
 
@@ -1433,6 +1907,14 @@ int main(int argc, char** argv) {
         } catch (const std::exception& e) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;
+        }
+        app.sampleProject = findSampleProject();
+        // Viewport background: a vertical gradient, drawn as a full-screen quad in clip space.
+        gfx::Buffer bgBuf;
+        {
+            const float top[3] = {0.20f, 0.23f, 0.29f}, bot[3] = {0.07f, 0.08f, 0.10f};
+            auto v = [&](float x, float y, const float* c) { return gfx::Vertex{{x, y, 0.0f}, {0, 0, 1}, {c[0], c[1], c[2]}}; };
+            bgBuf.upload({v(-1, -1, bot), v(1, -1, bot), v(1, 1, top), v(-1, -1, bot), v(1, 1, top), v(-1, 1, top)}, GL_TRIANGLES);
         }
         if (!projectArg.empty()) {
             loadProject(app, projectArg);
@@ -1456,6 +1938,7 @@ int main(int argc, char** argv) {
         while (!glfwWindowShouldClose(win)) {
             glfwPollEvents();
             pollRunner(app);
+            updateChecks(app);
             pumpResultMesh(app, !shotPath.empty()); // scripted screenshots wait for the current surface
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
@@ -1468,6 +1951,8 @@ int main(int argc, char** argv) {
             }
             drawSetupWindow(app, float(h));
             if (app.haveMesh) drawRunWindow(app, float(w), float(h));
+            else drawWelcome(app, float(w), float(h));
+            drawStatusBar(app, float(w), float(h));
 
             // Mouse: drag = camera, click without drag = pick a face.
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) app.pressOutsideUi = !io.WantCaptureMouse;
@@ -1489,8 +1974,15 @@ int main(int argc, char** argv) {
             }
 
             glViewport(0, 0, w, h);
-            glClearColor(0.13f, 0.14f, 0.16f, 1);
+            glClearColor(0.10f, 0.11f, 0.14f, 1);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            {
+                glDisable(GL_DEPTH_TEST);
+                const gfx::Mat4 identity;
+                const float eye0[3] = {0, 0, 1};
+                shader.use(identity, eye0, false);
+                bgBuf.draw();
+            }
             if (app.haveMesh && w > 0 && h > 0) {
                 glEnable(GL_DEPTH_TEST);
                 glEnable(GL_MULTISAMPLE);
@@ -1539,6 +2031,7 @@ int main(int argc, char** argv) {
                 if (autoRun || haveSaved || working)
                     ready = !app.runError.empty() || (shotIter > 0 && int(app.hist.size()) >= shotIter && app.haveResult) ||
                             (!working && app.haveAnalysis && exportArg.empty() && resultView.empty());
+                if (app.haveMesh && !app.runner->active && !checksCurrent(app) && !hasErrors(app.quickIssues) && frame < 600) ready = false;
                 if (ready && frame >= 5) {
                     // Draw one more frame so the UI reflects the final state, then capture.
                     static bool armed = false;

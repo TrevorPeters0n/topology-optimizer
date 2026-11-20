@@ -1060,3 +1060,32 @@ default is now 30 (THEORY 3.3); all 22 test programs pass with it. Results of
 optimizations change by the usual solver-tolerance amount (the PCG stops at a
 different iterate within rtol).
 
+
+## Setup checks and a clearer app
+
+The app now checks the setup while it is being made and explains problems in
+plain language, instead of reporting a one-line technical message after Run.
+
+- **"Ready to run?"** (top of the Optimize panel): instant checks on every
+  edit (each enabled load case has a support, all of X/Y/Z held, a load that
+  is not only on fixed faces, faces that still exist, goal settings), then,
+  0.4 s after the last edit, checks on the voxel model in the background
+  (everything building the problem would reject, supports that leave a motion
+  free, separate unsupported pieces, keep-solid regions that use up the volume
+  budget, regions too thin for the voxel size). Each problem is a card: what
+  is wrong, why it matters, numbered steps to fix it, and buttons that jump to
+  the load case or highlight the faces. Run stays disabled while errors remain.
+- Every error the program can raise (loading, voxelizing, solver, GPU) is
+  translated into the same kind of card (`explainError`).
+- Step headers carry a status mark (done / warning / problem); a banner at the
+  top of the setup panel says what to do next; a welcome screen with the four
+  steps and a "Try the sample bracket" button; a status bar with run progress
+  and the mouse controls; Segoe UI fonts, a new colour theme and a gradient
+  viewport background; DPI-aware sizes.
+
+`src/core/diagnose.{h,cpp}`, tested by `tests/test_diagnose.cpp`: eight
+scenarios with known verdicts (nothing defined, a support fixing only Z, a load
+on the fixed face, a correct setup, a separate unsupported piece, keep-solid
+share against two volume fractions, eleven of the program's error messages,
+and the sample project), all as expected. Checked in the app by screenshots of
+the welcome screen, a fresh part, two broken versions of the sample and a run.
