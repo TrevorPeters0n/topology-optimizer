@@ -69,9 +69,6 @@ Twenty-two test programs pass (`test.bat`, about 25 minutes).
    available, run `top3d(60,20,4,0.3,3,1.5)` and compare with
    `validation/cantilever_reference.json`. (Installing Octave is the user's
    decision.)
-6. **Saved sample project**: `samples/l_bracket.topopt.json` predates face
-   fingerprints. Running `make_samples` regenerates it with them (and rewrites
-   the STEP/STL, which should come out identical).
 
 ## Things that look like problems and are not
 

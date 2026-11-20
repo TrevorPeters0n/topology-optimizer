@@ -1037,3 +1037,14 @@ starts when the coarsest level would otherwise be too big, and stops as soon
 as it is below 20 000 dofs. Line smoothing or a Galerkin operator would be the
 next step if thin plates turn out to be common.
 
+
+## The app at 1.5 M voxels (HANDOFF item 6)
+
+Scripted full session (`topopt_app --project <bracket at 0.25 mm, max 40
+iterations> --run --result-view stress --screenshot …`): 9.18 M-voxel grid,
+1.56 M part voxels, two load cases. The window stayed responsive through the
+run, 3.65 s per iteration, 719 MB of GPU buffers as reported by the app (its
+estimate before the run: ~720 MB), whole session including the final-part
+analysis and the stress view 202 s. Checked by looking at the screenshot; the
+run was capped at 40 iterations (p = 2.75, still gray), so the numbers in it
+are not a design result.
