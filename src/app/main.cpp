@@ -389,6 +389,8 @@ struct App {
     // app.mesh then holds a preview of the features whose face ids are feature indices.
     bool genMode = false;
     GenerateSetup gen;                  // features, keep-outs, margins, loads (cases/material/settings live in the fields above)
+    QuadTemplate quadT;                 // template parameters (phase 7)
+    BracketTemplate bracketT;
     GenerateSetup genRun;               // the setup of the last run (for the final surface)
     int selFeature = -1, selKeepOut = -1;
     std::string genGeomSig, genColourSig;
@@ -1830,6 +1832,50 @@ void drawGenerateWindow(App& app, float height) {
     ImGui::Begin("Generate a part", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
     drawNextStep(app);
 
+    if (ImGui::CollapsingHeader("Start from a template")) {
+        ImGui::TextWrapped("Fills in features, keep-outs, rules and load cases from a few numbers. Replaces the current setup.");
+        if (ImGui::TreeNode("Multirotor frame")) {
+            QuadTemplate& t = app.quadT;
+            ImGui::SetNextItemWidth(S(110)); ImGui::InputInt("motors", &t.motors); t.motors = std::clamp(t.motors, 3, 8);
+            inputMm("wheelbase, motor to motor [mm]", &t.wheelbase, 20);
+            ImGui::SetNextItemWidth(S(150));
+            double mp[2] = {t.motorPatternA, t.motorPatternB};
+            if (ImGui::InputScalarN("motor bolt pattern [mm]", ImGuiDataType_Double, mp, 2, nullptr, nullptr, "%.3g")) { t.motorPatternA = mp[0]; t.motorPatternB = mp[1]; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("16 x 19 for 22xx-23xx motors, 12 x 12 for 14xx, 9 x 9 for 11xx.");
+            inputMm("motor screw hole [mm]", &t.motorHole, 0.5);
+            inputMm("flight stack pattern [mm]", &t.stackPattern, 5);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Square: 20, 25.5 or 30.5 mm.");
+            inputMm("prop diameter [mm]", &t.propDia, 10);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("5 inch = 127 mm, 3 inch = 76 mm.");
+            inputMm("plate thickness [mm]", &t.plate, 1);
+            ImGui::SetNextItemWidth(S(220));
+            double ms[3] = {t.motorMass, t.stackMass, t.batteryMass};
+            if (ImGui::InputScalarN("motor / stack / battery [g]", ImGuiDataType_Double, ms, 3, nullptr, nullptr, "%.4g")) { t.motorMass = ms[0]; t.stackMass = ms[1]; t.batteryMass = ms[2]; }
+            inputMm("full thrust per motor [N]", &t.thrust, 0);
+            inputMm("motor torque [N mm]", &t.motorTorque, 0);
+            inputMm("hard landing [g]", &t.landingG, 0);
+            inputMm("arm strike [N]", &t.strikeForce, 0);
+            if (ImGui::Button("Create the frame setup")) {
+                char msg[160];
+                std::snprintf(msg, sizeof msg, "Template: %d-motor frame, %.0f mm wheelbase.", t.motors, t.wheelbase);
+                enterGenerate(app, quadFrameTemplate(t), msg);
+            }
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Bracket between two bolt patterns")) {
+            BracketTemplate& t = app.bracketT;
+            input3("bolted pattern centre [mm]", t.posA); input3("its axis", t.axisA, "%.3g");
+            input3("loaded pattern centre [mm]", t.posB); input3("its axis##b", t.axisB, "%.3g");
+            inputMm("bolted pattern size [mm]", &t.spacingA, 0);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Square pattern; 0 = a single hole.");
+            inputMm("loaded pattern size [mm]", &t.spacingB, 0);
+            inputMm("screw hole [mm]", &t.hole, 0.5);
+            input3("force on the loaded pattern [N]", t.force);
+            if (ImGui::Button("Create the bracket setup")) enterGenerate(app, bracketTemplate(t), "Template: bracket between two bolt patterns.");
+            ImGui::TreePop();
+        }
+    }
+
     if (stepHeader("1. Features the part must have", stepStatus(app, 1))) {
         ImGui::TextColored(col::muted, "Add:");
         const FeatureKind kinds[5] = {FeatureKind::HoleMount, FeatureKind::BoltPattern, FeatureKind::Pad, FeatureKind::Tube, FeatureKind::Block};
@@ -1930,6 +1976,7 @@ void drawGenerateWindow(App& app, float height) {
             else {
                 double c[3];
                 symmetryCentre(currentGen(app), c);
+                for (double& v : c) if (std::abs(v) < 1e-9) v = 0; // round-off
                 ImGui::TextDisabled("  (%.4g, %.4g, %.4g) mm", c[0], c[1], c[2]);
             }
         }
@@ -2805,6 +2852,8 @@ void drawWelcome(App& app, float w, float h) {
     ImGui::PopStyleColor(2);
     ImGui::SameLine();
     if (ImGui::Button("Example: wall bracket", ImVec2(-FLT_MIN, S(36)))) enterGenerate(app, exampleBracket(), "Example: two wall bolts and a hanging 200 N load.");
+    if (ImGui::Button("Template: quadcopter frame", ImVec2(-FLT_MIN, S(36))))
+        enterGenerate(app, quadFrameTemplate(app.quadT), "Template: 4-motor frame, 250 mm wheelbase. Change the numbers under 'Start from a template'.");
     if (app.haveLoadIssue) { ImGui::Spacing(); drawIssueCard(app, app.loadIssue, 9300); }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -2877,6 +2926,7 @@ int main(int argc, char** argv) {
         else if (a == "--open" && i + 1 < argc) openPath = argv[++i];
         else if (a == "--project" && i + 1 < argc) projectArg = argv[++i];
         else if (a == "--generate-example") projectArg = "::example::";
+        else if (a == "--quad-template") projectArg = "::quad::";
         else if (a == "--screenshot" && i + 1 < argc) shotPath = argv[++i];
         else if (a == "--voxel" && i + 1 < argc) voxelArg = std::atof(argv[++i]);
         else if (a == "--result-view" && i + 1 < argc) resultView = argv[++i];
@@ -2936,6 +2986,9 @@ int main(int argc, char** argv) {
         }
         if (projectArg == "::example::") {
             enterGenerate(app, exampleBracket(), "Example: two wall bolts and a hanging 200 N load.");
+            syncGenPreview(app);
+        } else if (projectArg == "::quad::") {
+            enterGenerate(app, quadFrameTemplate(app.quadT), "Template: 4-motor frame, 250 mm wheelbase.");
             syncGenPreview(app);
         } else if (!projectArg.empty()) {
             loadProject(app, projectArg);

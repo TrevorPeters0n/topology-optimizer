@@ -187,6 +187,8 @@ build\topopt_cli generate samples\motor_arm.generate.json --export out\motor_arm
 build\topopt_cli generate samples\quad_free.generate.json --export out\quad_free.stl
 build\topopt_cli generate samples\wall_bracket_light.generate.json --export out\wall_bracket_light.stl
 build\topopt_cli generate samples\quad_plate.generate.json --export out\quad_plate.stl
+build\topopt_cli generate --quad out\my_quad.generate.json --motors 4 --wheelbase 250
+build\topopt_cli generate samples\quad_250.generate.json --export out\quad_250.stl
 ```
 
 Shape rules (`shape_rules` in the file, step 2 in the app): mirror planes,

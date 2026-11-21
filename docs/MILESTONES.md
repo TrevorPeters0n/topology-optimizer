@@ -1340,3 +1340,42 @@ Example (`samples/wall_bracket_printable.generate.json`: the wall bracket,
 printable along +Z): the arm's underside becomes 45-degree slopes and arches
 with short legs to the build plate; 186 iterations, compliance 30.8 N mm
 (29.7 without the rule).
+
+## Generate a part: phase 7 (templates, quad-frame demo)
+
+"Start from a template" in the generate window (and "Template: quadcopter
+frame" on the welcome screen): a multirotor frame (3-8 motors, wheelbase,
+motor and stack patterns, prop size, plate thickness, masses, thrust, motor
+torque, landing g, arm-strike force) and a bracket between two bolt patterns.
+CLI: `topopt_cli generate --quad <file> [--motors n] [--wheelbase mm]` writes
+the frame template. THEORY 17.13.
+
+`tests/test_templates.cpp` (CPU; tolerances fixed beforehand, none revised):
+3, 4, 6 and 8 motors pass the checks (4 motors without a single warning),
+motors on the wheelbase circle to 1e-13 mm, punch-out acceleration equal to
+(n T - M g)/M to 1e-14, alternating torques cancel (spin <= 2e-11 rad/s^2),
+landing supported, strike spins the frame; the bracket template's loads sum
+to the force to 1e-12 N; the frame survives the project file.
+
+Demo (`samples/quad_250.generate.json`, the default template: 250 mm
+wheelbase, 4 x 32 g motors on 16 x 19 patterns, 30.5 mm stack, 180 g battery,
+5-inch props, 5 mm PLA plate, 8 N thrust and 100 N mm torque per motor, 5 g
+landing, 20 N arm strike; 15 % of the envelope, 1 mm voxels):
+
+| | value |
+|---|---|
+| iterations, time | 179, 625 s (3.5 s / iteration, 3 load cases, 0.24 M voxels) |
+| part | 53.9 g PLA, watertight, export -1.3 % vs the optimized field |
+| final-part safety factor | 9.86 punch-out, 17.4 landing, 8.20 arm strike |
+| largest movement (relative to the stack) | 2.9 mm punch-out (motors), 0.84 mm arm strike, 0.38 mm landing |
+
+The frame is strong enough by a wide margin but flexible at full throttle
+(2.9 mm at the motors): a deflection limit on the motor pods (phase 4) or a
+stiffer material is the next step for a flyable frame.
+
+Observation, not investigated: both quad results (this one and the 2.5D
+`quad_plate` of phase 5) have a thin rail along the envelope's outer edge
+linking neighbouring motor pods. It may be a real stiffening ring (against the
+arm strike and motor torques) or a domain-boundary effect of the density
+filter (renormalised at the edge, which makes material there cheap); a run
+with a larger margin or a round envelope would tell.

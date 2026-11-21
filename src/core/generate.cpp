@@ -1477,6 +1477,112 @@ GenerateSetup loadGenerate(const std::string& path) {
     return s;
 }
 
+GenerateSetup quadFrameTemplate(const QuadTemplate& t) {
+    GenerateSetup s;
+    s.material = materialLibrary()[0];
+    s.voxelSize = 1.0;
+    const int n = std::clamp(t.motors, 3, 8);
+    const double R = 0.5 * t.wheelbase;
+    s.features.clear();
+    for (int q = 0; q < n; ++q) {
+        // X layout: the first motor at 45 degrees (front right for 4 motors), then evenly spaced.
+        const double a = (n == 4 ? 45.0 : 90.0) + 360.0 * q / n;
+        Feature m;
+        m.name = fmt("Motor %d", q + 1);
+        m.kind = FeatureKind::BoltPattern;
+        m.pos[0] = R * std::cos(a * kPi / 180); m.pos[1] = R * std::sin(a * kPi / 180); m.pos[2] = 0;
+        m.angleDeg = a;
+        m.holeDia = t.motorHole; m.bossDia = t.motorHole + 4; m.height = t.plate;
+        m.spacingA = t.motorPatternA; m.spacingB = t.motorPatternB;
+        s.features.push_back(m);
+    }
+    Feature st;
+    st.name = "Flight stack"; st.kind = FeatureKind::BoltPattern;
+    st.holeDia = t.stackHole; st.bossDia = t.stackHole + 4; st.height = t.plate;
+    st.spacingA = st.spacingB = t.stackPattern;
+    s.features.push_back(st);
+    const int stack = n;
+    for (int q = 0; q < n; ++q) {
+        KeepOut shaft;
+        shaft.name = fmt("Motor %d shaft", q + 1); shaft.kind = KeepOutKind::Cylinder;
+        for (int a = 0; a < 3; ++a) shaft.pos[a] = s.features[q].pos[a];
+        shaft.sizeA = t.shaftClearance; shaft.sizeC = 4 * t.plate;
+        s.keepOuts.push_back(shaft);
+        KeepOut prop;
+        prop.name = fmt("Prop %d", q + 1); prop.kind = KeepOutKind::Cylinder;
+        for (int a = 0; a < 2; ++a) prop.pos[a] = s.features[q].pos[a];
+        prop.pos[2] = 0.5 * t.plate + 15; // the prop spins above the motor
+        prop.sizeA = t.propDia; prop.sizeC = 10;
+        s.keepOuts.push_back(prop);
+    }
+    // The plate: the envelope is as thick as the bosses; 6 mm around the features.
+    for (int a = 0; a < 4; ++a) s.margin[a] = 6;
+    s.margin[4] = s.margin[5] = 0;
+    s.rules.flat = true; s.rules.flatAxis = 2;
+    s.rules.fold = n; s.rules.foldAxis = 2;
+    if (n == 4) s.rules.mirror[0] = s.rules.mirror[1] = true;
+    // Masses: motors above their mounts, the stack and the battery above the centre.
+    for (int q = 0; q < n; ++q) {
+        FeatureMass m; m.name = "Motor"; m.feature = q; m.grams = t.motorMass; m.offset[2] = 0.5 * t.plate + 12;
+        s.masses.push_back(m);
+    }
+    FeatureMass fc; fc.name = "Flight stack"; fc.feature = stack; fc.grams = t.stackMass; fc.offset[2] = 0.5 * t.plate + 10;
+    FeatureMass bat; bat.name = "Battery"; bat.feature = stack; bat.grams = t.batteryMass; bat.offset[2] = 0.5 * t.plate + 25;
+    s.masses.push_back(fc); s.masses.push_back(bat);
+    s.caseNames = {"Punch-out", "Hard landing", "Arm strike"};
+    s.caseWeights = {1, 1, 1};
+    s.caseEnabled = {1, 1, 1};
+    s.caseGLoad = {{0.0, 0.0, -1.0}, {0.0, 0.0, -t.landingG}, {0.0, 0.0, -1.0}};
+    s.loads.clear();
+    for (int q = 0; q < n; ++q) {
+        FeatureLoad f; f.kind = FeatureLoad::Force; f.feature = q; f.loadCase = 0; f.force[2] = t.thrust;
+        s.loads.push_back(f);
+        FeatureLoad tq; tq.kind = FeatureLoad::Torque; tq.feature = q; tq.loadCase = 0; tq.torque[2] = (q % 2 ? -1.0 : 1.0) * t.motorTorque;
+        s.loads.push_back(tq);
+        // Landing on the motor pods: the first one holds all directions, the others take the vertical load.
+        FeatureLoad sup; sup.kind = FeatureLoad::Support; sup.feature = q; sup.loadCase = 1;
+        sup.fix[0] = sup.fix[1] = q == 0; sup.fix[2] = true;
+        s.loads.push_back(sup);
+    }
+    // Arm strike: a side hit on motor 1, across its arm.
+    {
+        const double a = std::atan2(s.features[0].pos[1], s.features[0].pos[0]);
+        FeatureLoad hit; hit.kind = FeatureLoad::Force; hit.feature = 0; hit.loadCase = 2;
+        hit.force[0] = -std::sin(a) * t.strikeForce; hit.force[1] = std::cos(a) * t.strikeForce;
+        s.loads.push_back(hit);
+    }
+    s.referenceFeature = stack;
+    s.settings.volfrac = 0.15;
+    s.settings.rmin = 2.0;
+    s.settings.maxIter = 250;
+    return s;
+}
+
+GenerateSetup bracketTemplate(const BracketTemplate& t) {
+    GenerateSetup s;
+    s.material = materialLibrary()[0];
+    s.voxelSize = 1.0;
+    auto pattern = [&](const char* name, const double pos[3], const double axis[3], double spacing) {
+        Feature f;
+        f.name = name;
+        f.kind = spacing > 0 ? FeatureKind::BoltPattern : FeatureKind::HoleMount;
+        for (int a = 0; a < 3; ++a) { f.pos[a] = pos[a]; f.axis[a] = axis[a]; }
+        f.holeDia = t.hole; f.bossDia = t.hole + 5; f.height = t.plate;
+        f.spacingA = f.spacingB = spacing;
+        return f;
+    };
+    s.features = {pattern("Bolted pattern", t.posA, t.axisA, t.spacingA), pattern("Loaded pattern", t.posB, t.axisB, t.spacingB)};
+    for (double& m : s.margin) m = 8;
+    FeatureLoad sup; sup.kind = FeatureLoad::Support; sup.feature = 0;
+    FeatureLoad f; f.kind = FeatureLoad::Force; f.feature = 1;
+    for (int a = 0; a < 3; ++a) f.force[a] = t.force[a];
+    s.loads = {sup, f};
+    s.caseNames = {"Load"};
+    s.settings.volfrac = 0.15;
+    s.settings.rmin = 2.0;
+    return s;
+}
+
 GenerateSetup exampleBracket() {
     GenerateSetup s;
     s.material = materialLibrary()[0];

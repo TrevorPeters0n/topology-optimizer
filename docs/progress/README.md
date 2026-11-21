@@ -7,3 +7,14 @@ One page per phase, with a short recap and screenshots of the app.
 - [Phase 4: deflection limits and gram budgets](phase-4.md)
 - [Phase 5: symmetry and flat plate](phase-5.md)
 - [Phase 6: printable without supports (and an experimental robust option)](phase-6.md)
+- [Phase 7: templates and a 250 mm quad frame](phase-7.md)
+
+**Overnight summary (phases 3-7)**: all seven phases of the plan are in.
+Everything is validated against independent references with tolerances
+fixed before running, except one thing: the minimum-member-size guarantee of
+the erosion-robust option (phase 6) could not be shown and that option is
+marked experimental. Findings that changed earlier work: the export lost
+material where it touched the envelope (fixed in phase 3; every generated
+part is now within ~2 % of its optimized design), and "lightest part" with
+deflection limits only can cut off unlimited loads (now refused by the
+checker). 30 test programs pass; nothing is pushed.

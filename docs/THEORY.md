@@ -1328,4 +1328,15 @@ and the method gives no guarantee, and in the interior both designs are
 already ~3 mm wide (filter radius 3 mm). The option is therefore offered as
 "erosion-robust design (experimental)" without a size claim.
 
-Not yet: templates and the quad-frame demo (phase 7).
+### 17.13 Templates (phase 7)
+
+`quadFrameTemplate` builds a multirotor frame from a few numbers: motors on
+the wheelbase circle (X layout), bolt patterns turned with their arms, a
+flight stack in the centre, motor-shaft clearances and prop discs as
+keep-outs, a flat plate as thick as the bosses with N-fold (and for four
+motors mirror) symmetry, masses for motors, stack and battery, and three load
+cases: "Punch-out" (full thrust, alternating motor torques; free body),
+"Hard landing" (the landing g-load on the masses; standing on the motor
+pods, the first one holding all directions) and "Arm strike" (a side hit
+across the first arm; free body). `bracketTemplate` joins a bolted pattern
+to a loaded one. Both are ordinary setups, editable afterwards.

@@ -164,7 +164,7 @@ THEORY/MILESTONES.
    Tests: robust formulation's FD gradient; measured strut widths >= the set
    minimum on a benchmark; overhang filter FD gradient and a check that every
    solid voxel of the result is supported within 45 degrees.
-7. **Templates and the quad-frame demo.** Quad-frame and bracket templates,
+7. **Templates and the quad-frame demo.** *(Done 2026-11-21: THEORY 17.13, MILESTONES, `tests/test_templates.cpp`, `samples/quad_250.generate.json`.)* Quad-frame and bracket templates,
    prop-disc keep-outs, checklist rules, docs; a 250 mm-class quad frame
    generated under hover / landing / arm-strike cases, with final-part safety
    factors and deflections reported.

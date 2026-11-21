@@ -223,4 +223,38 @@ GenerateSetup loadGenerate(const std::string& path);
 // A ready-made example: a bracket joining two 2-hole patterns, one bolted, one loaded.
 GenerateSetup exampleBracket();
 
+// Templates (phase 7): a whole setup from a few numbers.
+// Multirotor frame: motors on a circle (X layout), a flight stack in the centre, prop discs and
+// motor-shaft clearances as keep-outs, a flat plate with N-fold and mirror symmetry, and three
+// load cases: "Punch-out" (full thrust and motor torques, in flight), "Hard landing" (the g-load
+// on the masses, standing on the motor pods) and "Arm strike" (a side hit on one motor, in flight).
+struct QuadTemplate {
+    int motors = 4;                     // 3 .. 8
+    double wheelbase = 250;             // motor-to-motor across the frame [mm]
+    double motorPatternA = 16, motorPatternB = 19; // motor bolt rectangle [mm] (e.g. 16 x 19 for 22xx-23xx)
+    double motorHole = 3.2;             // [mm]
+    double shaftClearance = 8;          // motor shaft / circlip clearance [mm]
+    double stackPattern = 30.5;         // flight stack, square [mm] (20, 25.5, 30.5)
+    double stackHole = 3.2;
+    double propDia = 127;               // [mm] (5 inch)
+    double plate = 5;                   // plate thickness [mm]
+    double motorMass = 32, stackMass = 20, batteryMass = 180; // [g]
+    double thrust = 8;                  // per motor at full throttle [N]
+    double motorTorque = 100;           // reaction torque per motor at full throttle [N mm]
+    double landingG = 5;                // hard landing [g]
+    double strikeForce = 20;            // side hit on one motor [N]
+};
+GenerateSetup quadFrameTemplate(const QuadTemplate& t);
+
+// Bracket between two bolt patterns: pattern A bolted (fixed), a force on pattern B.
+struct BracketTemplate {
+    double posA[3] = {0, 0, 0}, axisA[3] = {0, 0, 1};
+    double posB[3] = {80, 0, 30}, axisB[3] = {0, 0, 1};
+    double spacingA = 20, spacingB = 20; // square patterns [mm] (0: a single hole)
+    double hole = 4.3;                  // [mm] (M4 clearance)
+    double plate = 5;                   // boss height [mm]
+    double force[3] = {0, 0, -100};     // on B [N]
+};
+GenerateSetup bracketTemplate(const BracketTemplate& t);
+
 } // namespace topopt

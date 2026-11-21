@@ -359,6 +359,16 @@ int main(int argc, char** argv) {
                 std::printf("Wrote %s\n", f.c_str());
                 return 0;
             }
+            // "generate --quad <file> [--motors n] [--wheelbase mm]" writes the multirotor frame template.
+            if (args[1] == "--quad") {
+                const std::string f = args.size() >= 3 ? args[2] : "quad.generate.json";
+                QuadTemplate t;
+                t.motors = std::stoi(option("--motors", "4"));
+                t.wheelbase = std::stod(option("--wheelbase", "250"));
+                saveGenerate(f, quadFrameTemplate(t));
+                std::printf("Wrote %s (%d motors, %.4g mm wheelbase)\n", f.c_str(), t.motors, t.wheelbase);
+                return 0;
+            }
             GenerateSetup gs = loadGenerate(args[1]);
             const std::string hArg = option("--h", "");
             if (!hArg.empty()) gs.voxelSize = std::stod(hArg);
