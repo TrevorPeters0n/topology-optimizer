@@ -24,6 +24,8 @@ struct VoxelizeResult {
 
 // Grid dimensions (before classification) that voxelize() would use.
 Grid voxelGridFor(const TriMesh& mesh, const VoxelizeOptions& opt, int* padPower = nullptr);
+// The same for an axis-aligned box [lo, hi] (mm), e.g. a generated part's envelope.
+Grid voxelGridForBox(const double lo[3], const double hi[3], const VoxelizeOptions& opt, int* padPower = nullptr);
 
 // Inside/outside classification at voxel centres by signed ray crossings along
 // x, y and z with a 2-of-3 majority vote.

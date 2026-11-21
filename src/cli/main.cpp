@@ -18,9 +18,13 @@
 //   --penal-start <p>, --move <m>   SIMP continuation start, MMA move limit
 // bench also accepts "lbracket" (n t n voxels; leg width 0.4 n).
 //   topopt_cli voxelize <part.stl|.step> --h <mm> [--out <dir>]   import + voxelize report
+//   topopt_cli generate <file.generate.json> [--h mm] [--upsample n] [--smooth n] [--out dir] [--export part.stl]
+//   topopt_cli generate --example <file.generate.json>          write the example generate project
 #include "core/benchmarks.h"
 #include "core/project_io.h"
 #include "core/setup.h"
+#include "core/generate.h"
+#include <functional>
 #include "core/supports.h"
 #include "core/voxelize.h"
 #include "core/isosurface.h"
@@ -73,8 +77,10 @@ void printAnalysis(const Problem& prob, const gpu::Analysis& a, double minSF) {
     std::printf("\n");
 }
 
+using SurfaceFn = std::function<TriMesh(const std::vector<float>& filtered)>;
+
 int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10,
-                    const TriMesh* partMesh = nullptr) {
+                    const TriMesh* partMesh = nullptr, const SurfaceFn& surfaceFn = nullptr) {
     const Grid& g = prob.grid;
     std::printf("Grid %d x %d x %d voxels of %.4g mm (%zu elements, %zu dofs)\n", g.nx, g.ny, g.nz, g.h, g.numElems(), g.numDofs());
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
@@ -161,15 +167,16 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     {
         const double te = now();
         std::vector<float> ramp;
-        if (partMesh) ramp = insideRamp(*partMesh, g);
-        const TriMesh mesh = exportSurface(prob, filtF, 0.5f, smoothIters, ramp.empty() ? nullptr : &ramp);
+        if (partMesh && !surfaceFn) ramp = insideRamp(*partMesh, g);
+        const TriMesh mesh = surfaceFn ? surfaceFn(filtF) : exportSurface(prob, filtF, 0.5f, smoothIters, ramp.empty() ? nullptr : &ramp);
         if (!exportPath.empty()) {
             const std::filesystem::path parent = std::filesystem::path(exportPath).parent_path();
             if (!parent.empty()) std::filesystem::create_directories(parent);
             saveSTLBinary(exportPath, mesh);
         }
         const gpu::VerifyReport v = gpu::verifyExport(prob, set, mesh, analysis);
-        std::printf("Final part (%s; partial-volume voxels at %.4g mm; %.1f s):\n", partMesh ? "smooth surface clipped by the CAD geometry" : "smooth surface", g.h, now() - te);
+        std::printf("Final part (%s; partial-volume voxels at %.4g mm; %.1f s):\n",
+                    surfaceFn ? "generated part, exact feature surfaces" : partMesh ? "smooth surface clipped by the CAD geometry" : "smooth surface", g.h, now() - te);
         std::printf("  surface: %zu triangles, %s, enclosed volume %.5g mm^3 (%+.2f %% vs the optimized field)", v.triangles, v.openEdges == 0 ? "watertight" : "NOT watertight",
                     v.meshVolume, v.massChangePct);
         if (prob.material.density > 0) std::printf(", mass %.4g g", v.meshVolume * prob.material.density / 1000.0);
@@ -328,6 +335,33 @@ int main(int argc, char** argv) {
             std::printf("%s: %zu triangles, %u faces; %zu part voxels of %.4g mm\n", s.geometryPath.c_str(), mesh.tris.size(), mesh.numFaces, vox.inside, vo.h);
             for (const auto& w : rep.warnings) std::printf("warning: %s\n", w.c_str());
             return runOptimization(p, s.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")), &mesh);
+        }
+        if (args[0] == "generate" && args.size() >= 2) {
+            // Generate a part from features (docs/GENERATE_PLAN.md). "generate --example <file>" writes the example project.
+            if (args[1] == "--example") {
+                const std::string f = args.size() >= 3 ? args[2] : "example.generate.json";
+                saveGenerate(f, exampleBracket());
+                std::printf("Wrote %s\n", f.c_str());
+                return 0;
+            }
+            GenerateSetup gs = loadGenerate(args[1]);
+            const std::string hArg = option("--h", "");
+            if (!hArg.empty()) gs.voxelSize = std::stod(hArg);
+            applyStress(gs.settings);
+            for (const Issue& i : checkGenerate(gs))
+                std::printf("%s: %s%s%s\n", i.level == Issue::Error ? "ERROR" : i.level == Issue::Warning ? "WARNING" : "NOTE", i.title.c_str(),
+                            i.detail.empty() ? "" : ". ", i.detail.c_str());
+            if (hasErrors(checkGenerate(gs))) return 2;
+            const GenerateModel gm = buildGenerated(gs);
+            for (const std::string& w : gm.warnings) std::printf("WARNING: %s\n", w.c_str());
+            size_t nd = 0, ns = 0;
+            for (uint8_t c : gm.problem.cls) { nd += c == Design; ns += c == Solid; }
+            std::printf("Generate: %zu features, %zu keep-outs; envelope voxels: %zu design + %zu feature voxels of %.4g mm\n", gs.features.size(), gs.keepOuts.size(), nd, ns,
+                        gs.voxelSize);
+            const int up = std::stoi(option("--upsample", std::to_string(gs.exportUpsample).c_str()));
+            const int sm = std::stoi(option("--smooth", std::to_string(gs.smoothIters).c_str()));
+            const SurfaceFn fn = [&gs, &gm, up, sm](const std::vector<float>& filt) { return generatedSurface(gs, gm.problem.grid, filt, 0.5f, up, sm); };
+            return runOptimization(gm.problem, gs.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), sm, nullptr, fn);
         }
         if (args[0] == "isosurface" && args.size() >= 2) {
             // topopt_cli isosurface <density.bin> [--iso 0.5] [--smooth n] [--out file.stl]

@@ -175,3 +175,18 @@ Start menu. Run it again after rebuilding to update the installed copy (close
 the app first). The CUDA runtime is linked statically; the NVIDIA driver is the
 only other requirement. The icon is drawn by `tools/make_icon.py`.
 
+## Generating a part
+
+In the app: "Generate a part" (or "Example: wall bracket") on the welcome
+screen. From the command line:
+
+```bat
+build\topopt_cli generate --example out\my_part.generate.json
+build\topopt_cli generate samples\wall_bracket.generate.json --export out\wall_bracket.stl
+```
+
+Options: `--h <mm>` voxel size, `--upsample <n>` export resolution (voxel
+size / n, default 2), `--smooth <n>` smoothing passes, plus the run options
+above (`--stress-limit`, `--min-volume`, `--max-iter`, ...). The app's
+scripted mode accepts `--generate-example`.
+

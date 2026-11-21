@@ -138,7 +138,7 @@ Each phase ends usable, tested against something independent with tolerances
 fixed beforehand (as the rest of the project), committed, and documented in
 THEORY/MILESTONES.
 
-1. **Features, envelope, keep-outs to a voxel problem.** SDF primitives,
+1. **Features, envelope, keep-outs to a voxel problem.** *(Done 2026-11-20: THEORY 17, MILESTONES, `tests/test_generate.cpp`.)* SDF primitives,
    rasterization to classes and fill fractions, interface node sets, forces
    and bolted supports on features, export clipped by feature SDFs. App mode
    with numeric feature editing. Uses the existing optimizer.

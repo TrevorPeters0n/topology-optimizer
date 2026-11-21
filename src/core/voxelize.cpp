@@ -6,10 +6,14 @@
 namespace topopt {
 
 Grid voxelGridFor(const TriMesh& mesh, const VoxelizeOptions& opt, int* padPower) {
-    if (!(opt.h > 0)) throw std::runtime_error("voxelize: voxel size must be positive");
     if (mesh.tris.empty()) throw std::runtime_error("voxelize: empty mesh");
     double lo[3], hi[3];
     mesh.bounds(lo, hi);
+    return voxelGridForBox(lo, hi, opt, padPower);
+}
+
+Grid voxelGridForBox(const double lo[3], const double hi[3], const VoxelizeOptions& opt, int* padPower) {
+    if (!(opt.h > 0)) throw std::runtime_error("voxelize: voxel size must be positive");
     long long raw[3];
     int minDim = 1 << 30;
     for (int a = 0; a < 3; ++a) {

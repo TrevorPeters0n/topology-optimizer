@@ -1,0 +1,179 @@
+{
+  "export_upsample": 2,
+  "features": [
+    {
+      "angle_deg": 0.0,
+      "axis": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "boss_mm": 10.0,
+      "circle_mm": 20.0,
+      "circular": false,
+      "count": 4,
+      "end_mm": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "height_mm": 6.0,
+      "hole_mm": 4.3,
+      "keep_clear": true,
+      "kind": "hole_mount",
+      "name": "Wall bolt top",
+      "pos_mm": [
+        0.0,
+        0.0,
+        15.0
+      ],
+      "size_a_mm": 20.0,
+      "size_b_mm": 20.0,
+      "spacing_a_mm": 16.0,
+      "spacing_b_mm": 19.0
+    },
+    {
+      "angle_deg": 0.0,
+      "axis": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "boss_mm": 10.0,
+      "circle_mm": 20.0,
+      "circular": false,
+      "count": 4,
+      "end_mm": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "height_mm": 6.0,
+      "hole_mm": 4.3,
+      "keep_clear": true,
+      "kind": "hole_mount",
+      "name": "Wall bolt bottom",
+      "pos_mm": [
+        0.0,
+        0.0,
+        -15.0
+      ],
+      "size_a_mm": 20.0,
+      "size_b_mm": 20.0,
+      "spacing_a_mm": 16.0,
+      "spacing_b_mm": 19.0
+    },
+    {
+      "angle_deg": 0.0,
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "boss_mm": 12.0,
+      "circle_mm": 20.0,
+      "circular": false,
+      "count": 4,
+      "end_mm": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "height_mm": 8.0,
+      "hole_mm": 5.3,
+      "keep_clear": true,
+      "kind": "hole_mount",
+      "name": "Load hole",
+      "pos_mm": [
+        60.0,
+        0.0,
+        -30.0
+      ],
+      "size_a_mm": 20.0,
+      "size_b_mm": 20.0,
+      "spacing_a_mm": 16.0,
+      "spacing_b_mm": 19.0
+    }
+  ],
+  "format": "topopt-generate-1",
+  "load_cases": [
+    {
+      "enabled": true,
+      "name": "Hanging load",
+      "weight": 1.0
+    }
+  ],
+  "loads": [
+    {
+      "feature": 0,
+      "fix": [
+        true,
+        true,
+        true
+      ],
+      "force_N": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "kind": "support",
+      "load_case": 0
+    },
+    {
+      "feature": 1,
+      "fix": [
+        true,
+        true,
+        true
+      ],
+      "force_N": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "kind": "support",
+      "load_case": 0
+    },
+    {
+      "feature": 2,
+      "fix": [
+        true,
+        true,
+        true
+      ],
+      "force_N": [
+        0.0,
+        0.0,
+        -200.0
+      ],
+      "kind": "force",
+      "load_case": 0
+    }
+  ],
+  "margin_mm": [
+    0.0,
+    6.0,
+    6.0,
+    6.0,
+    6.0,
+    6.0
+  ],
+  "material": {
+    "E_MPa": 3500.0,
+    "density_g_cm3": 1.24,
+    "name": "PLA",
+    "nu": 0.36,
+    "yield_MPa": 50.0
+  },
+  "settings": {
+    "compliance_limit_Nmm": 0.0,
+    "formulation": "min_compliance",
+    "max_iter": 300,
+    "rmin_mm": 2.0,
+    "stress_constraint": false,
+    "stress_limit_MPa": 0.0,
+    "volfrac": 0.15
+  },
+  "smooth_iters": 10,
+  "voxel_size_mm": 1.0
+}

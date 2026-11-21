@@ -1055,3 +1055,62 @@ Outside voxels are not the same as keep-void design voxels: the latter keep
 before; only the order of the floating-point sums in the dot products changes
 (the partial sums run over different index ranges), which is the size of
 difference documented for the GPU MMA (section 6.2).
+
+---
+
+## 17. Generating a part from features (`src/core/generate.cpp`)
+
+Phase 1 of `docs/GENERATE_PLAN.md`. Instead of an imported part, the design
+space is built from parametric features the part must contain and the space
+around them.
+
+**Shapes as signed distance functions.** Every feature (hole mount, bolt
+pattern, pad, tube, block) and every keep-out (box, cylinder, sphere) is an
+exact signed distance function `d(x)` (negative inside) in its own frame
+(position, axis, rotation about the axis). A feature has a *body* (the boss
+ring, pad, tube wall, block) and a *void* (its hole; with "keep clear" the hole
+continues along its axis through the whole envelope so the bolt fits, and a
+pad keeps the space in front of its face empty). The envelope is the bounding
+box of the feature bodies enlarged by a margin per side.
+
+**Voxel model.** At each voxel centre, in order of priority: inside any void
+or keep-out → no material (`Outside`); inside a feature body → `Solid`
+(keep-solid, with the feature recorded); inside the envelope → `Design`;
+otherwise `Outside`. The grid is sized like an imported part's
+(`voxelGridForBox`), so the solver's multigrid and sparse storage apply
+unchanged.
+
+**Where loads act.** Each feature has an *interface*: for holes the nodes on
+the voxel faces between the boss and its hole (the hole wall), for pads the
+nodes on the front face, for tubes and blocks every node of the body. A
+support fixes the chosen directions there; a force is spread uniformly over
+those nodes, so the resultant is exact. Because loads refer to features, not
+to mesh faces, editing a dimension keeps them.
+
+**The exported surface.** With `ρ̃` the filtered density (interpolated
+trilinearly between voxel centres), `s(x)` the union of feature bodies and
+`v(x)` the union of voids, keep-outs and the outside of the envelope, the
+exported field is
+
+    φ(x) = min( max( ρ̃(x), ramp(−s) ), ramp(v) ),    ramp(d) = clamp(0.5 + d/(2h'), 0, 1)
+
+on a grid `upsample` (default 2) times finer than the voxels (`h' = h/2`), and
+the part is its 0.5 isosurface. Feature surfaces and holes therefore come from
+the exact shapes (a hole of radius 4 mm exports at 3.9994 ± 0.0018 mm), while
+the generated members follow the density. Taubin smoothing then removes the
+voxel facets of the members; vertices whose position the exact shapes decide
+are held, the passes are counted at voxel scale (applied `upsample²` times on
+the finer mesh, since a diffusion length grows like √passes × edge length),
+and any vertex that smoothing pushed into a feature's material or a hole is
+projected back onto that surface along the gradient of the material's
+distance function `max(s, −v)`.
+
+What the smoothing can and cannot do was measured (`test_generate`, part 4):
+on what the optimizer actually exports (filtered density), double resolution
+plus smoothing reduces the facet error of a 3 mm rod at 1 mm voxels from 4.9°
+to 3.6° (normals vs the true surface) without shrinking it. It cannot turn a
+member that the voxel model resolves as a polygon into a cylinder; finer
+voxels and a larger filter radius (thicker, rounder members) do that.
+
+Not yet in phase 1: torques and masses under g-loads (phase 2), free bodies
+(phase 3), deflection limits (phase 4), shape rules (phases 5-6).

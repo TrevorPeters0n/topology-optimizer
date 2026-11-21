@@ -13,6 +13,8 @@
 // feed framebuffer pixel positions through the same picking code as the mouse.
 // Used to check the app without a person in front of it.
 #include "core/diagnose.h"
+#include "core/generate.h"
+#include <functional>
 #include "core/isosurface.h"
 #include "core/mesh.h"
 #include "core/mesh_query.h"
@@ -117,6 +119,16 @@ struct Runner {
     ~Runner() { stop = true; if (th.joinable()) th.join(); }
 
     // The original geometry, so the final surface can follow the true CAD surface. Call before start*.
+    // Generated parts: the exported surface comes from the features' exact shapes (generate.h).
+    // Empty: the usual isosurface, clipped by the part mesh when known.
+    using SurfaceFn = std::function<TriMesh(const std::vector<float>& filtered, int smooth)>;
+    SurfaceFn surfaceFn;
+    void setSurface(SurfaceFn fn) {
+        if (th.joinable()) { stop = true; th.join(); }
+        std::lock_guard<std::mutex> lk(mu);
+        surfaceFn = std::move(fn);
+    }
+
     void setPartMesh(const TriMesh& m) {
         if (th.joinable()) { stop = true; th.join(); }
         std::lock_guard<std::mutex> lk(mu);
@@ -250,11 +262,11 @@ struct Runner {
     // Builds the final surface (clipped by the CAD geometry when known), writes it if a path is
     // given, and analyses the final part with partial-volume voxels.
     void exportAndVerify(const std::string& path, int smooth) {
-        Problem p; OptSettings o; std::vector<float> filt, ramp; gpu::Analysis a; TriMesh pm;
-        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; filt = rhoFilt; a = analysis; ramp = partRamp; pm = partMesh; }
+        Problem p; OptSettings o; std::vector<float> filt, ramp; gpu::Analysis a; TriMesh pm; SurfaceFn sf;
+        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; filt = rhoFilt; a = analysis; ramp = partRamp; pm = partMesh; sf = surfaceFn; }
         if (ramp.size() != p.grid.numElems()) ramp.clear();
-        if (ramp.empty() && !pm.tris.empty()) ramp = insideRamp(pm, p.grid);
-        const TriMesh mesh = exportSurface(p, filt, 0.5f, smooth, ramp.empty() ? nullptr : &ramp);
+        if (!sf && ramp.empty() && !pm.tris.empty()) ramp = insideRamp(pm, p.grid);
+        const TriMesh mesh = sf ? sf(filt, smooth) : exportSurface(p, filt, 0.5f, smooth, ramp.empty() ? nullptr : &ramp);
         if (!path.empty()) saveSTLBinary(path, mesh);
         const gpu::VerifyReport v = gpu::verifyExport(p, o, mesh, a);
         std::lock_guard<std::mutex> lk(mu);
@@ -365,6 +377,15 @@ struct App {
     Issue loadIssue;                    // last load/save error, shown as a card
     bool haveLoadIssue = false;
     std::string sampleProject;          // the bundled sample, if found
+    // Generate mode (docs/GENERATE_PLAN.md): the part is generated from features instead of imported.
+    // app.mesh then holds a preview of the features whose face ids are feature indices.
+    bool genMode = false;
+    GenerateSetup gen;                  // features, keep-outs, margins, loads (cases/material/settings live in the fields above)
+    GenerateSetup genRun;               // the setup of the last run (for the final surface)
+    int selFeature = -1, selKeepOut = -1;
+    std::string genGeomSig, genColourSig;
+    bool genFitted = false;
+    char genPath[1024] = "generated_part.generate.json";
 };
 
 void pushLine(std::vector<gfx::Vertex>& v, const double a[3], const double b[3], float r, float g, float bl) {
@@ -378,6 +399,16 @@ const float kColDefault[3] = {0.62f, 0.70f, 0.80f}, kColSelected[3] = {1.00f, 0.
 // Colours: selection > force > support (of the active load case) > keep-solid > keep-void.
 void faceColours(const App& app, std::vector<const float*>& col) {
     col.assign(app.mesh.numFaces, kColDefault);
+    if (app.genMode) {
+        // Faces are features: supports of the active load case blue, loaded ones red, selected yellow.
+        for (const FeatureLoad& l : app.gen.loads)
+            if (l.loadCase == app.activeCase && l.kind == FeatureLoad::Support && l.feature < int(col.size())) col[l.feature] = kColSupport;
+        for (const FeatureLoad& l : app.gen.loads)
+            if (l.loadCase == app.activeCase && l.kind == FeatureLoad::Force && l.feature < int(col.size()) &&
+                (l.force[0] != 0 || l.force[1] != 0 || l.force[2] != 0)) col[l.feature] = kColForce;
+        if (app.selFeature >= 0 && app.selFeature < int(col.size())) col[app.selFeature] = kColSelected;
+        return;
+    }
     auto paint = [&](ItemKind kind, const float* c) {
         for (const SetupItem& it : app.items) {
             if (it.kind != kind) continue;
@@ -400,6 +431,9 @@ void buildMeshBuffers(App& app) {
     std::vector<gfx::Vertex> tri, edge, glyph;
     tri.reserve(m.tris.size() * 3);
     std::vector<std::array<double, 3>> tn(m.tris.size());
+    // The generate-mode preview is an isosurface of smooth shapes: shade it smoothly.
+    std::vector<std::array<float, 3>> vn;
+    if (app.genMode) vn = vertexNormals(m);
     for (size_t t = 0; t < m.tris.size(); ++t) {
         const auto& tr = m.tris[t];
         const auto& a = m.verts[tr[0]]; const auto& b = m.verts[tr[1]]; const auto& c = m.verts[tr[2]];
@@ -411,7 +445,8 @@ void buildMeshBuffers(App& app) {
         const float* cc = m.face.size() == m.tris.size() ? col[m.face[t]] : kColDefault;
         for (int k = 0; k < 3; ++k) {
             const auto& p = m.verts[tr[k]];
-            tri.push_back(gfx::Vertex{{float(p[0]), float(p[1]), float(p[2])}, {float(n[0]), float(n[1]), float(n[2])}, {cc[0], cc[1], cc[2]}});
+            if (!vn.empty()) tri.push_back(gfx::Vertex{{float(p[0]), float(p[1]), float(p[2])}, {vn[tr[k]][0], vn[tr[k]][1], vn[tr[k]][2]}, {cc[0], cc[1], cc[2]}});
+            else tri.push_back(gfx::Vertex{{float(p[0]), float(p[1]), float(p[2])}, {float(n[0]), float(n[1]), float(n[2])}, {cc[0], cc[1], cc[2]}});
             const auto& q = m.verts[tr[(k + 1) % 3]];
             pushLine(edge, p.data(), q.data(), 0.10f, 0.12f, 0.16f);
         }
@@ -422,6 +457,29 @@ void buildMeshBuffers(App& app) {
     // Glyphs for the active load case: an arrow per force (pointing along the force, tip at the
     // face centroid) and short pins along the normal on supported faces.
     const double L = 0.18 * app.diag;
+    auto arrow = [&](const double c[3], const double dir[3]) {
+        double d[3] = {dir[0], dir[1], dir[2]};
+        const double l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (l == 0) return;
+        for (double& x : d) x /= l;
+        double sv[3] = {d[1], -d[0], 0};
+        if (std::abs(d[2]) > 0.9) { sv[0] = 1; sv[1] = 0; sv[2] = 0; }
+        const double sl = std::sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]);
+        for (double& x : sv) x /= sl;
+        const double t2[3] = {d[1] * sv[2] - d[2] * sv[1], d[2] * sv[0] - d[0] * sv[2], d[0] * sv[1] - d[1] * sv[0]};
+        const double tail[3] = {c[0] - L * d[0], c[1] - L * d[1], c[2] - L * d[2]};
+        pushLine(glyph, tail, c, 1.0f, 0.25f, 0.2f);
+        for (int k = 0; k < 4; ++k) {
+            const double sx = (k < 2 ? (k == 0 ? 1 : -1) : 0), tx = (k >= 2 ? (k == 2 ? 1 : -1) : 0);
+            double hh[3];
+            for (int a = 0; a < 3; ++a) hh[a] = c[a] - 0.25 * L * d[a] + 0.08 * L * (sx * sv[a] + tx * t2[a]);
+            pushLine(glyph, hh, c, 1.0f, 0.25f, 0.2f);
+        }
+    };
+    if (app.genMode)
+        for (const FeatureLoad& l : app.gen.loads)
+            if (l.loadCase == app.activeCase && l.kind == FeatureLoad::Force && l.feature >= 0 && l.feature < int(app.gen.features.size()))
+                arrow(app.gen.features[l.feature].pos, l.force);
     for (const SetupItem& it : app.items) {
         if (it.loadCase != app.activeCase) continue;
         if (it.kind == ItemKind::Force) {
@@ -477,6 +535,13 @@ void buildMeshBuffers(App& app) {
         }
         pushLine(box, a, b, 0.45f, 0.45f, 0.45f);
     }
+    if (app.genMode)
+        for (size_t q = 0; q < app.gen.keepOuts.size(); ++q) {
+            const auto seg = keepOutWireframe(app.gen.keepOuts[q]);
+            const bool sel = int(q) == app.selKeepOut;
+            for (size_t k = 0; k + 1 < seg.size(); k += 2)
+                pushLine(box, seg[k].data(), seg[k + 1].data(), sel ? 1.0f : 0.85f, sel ? 0.85f : 0.45f, sel ? 0.2f : 0.85f);
+        }
     const double len = 0.25 * std::max({app.hi[0] - app.lo[0], app.hi[1] - app.lo[1], app.hi[2] - app.lo[2]});
     for (int k = 0; k < 3; ++k) {
         double b[3] = {app.lo[0], app.lo[1], app.lo[2]};
@@ -485,6 +550,140 @@ void buildMeshBuffers(App& app) {
     }
     app.boxBuf.upload(box, GL_LINES);
     app.axisBuf.upload(axis, GL_LINES);
+}
+
+// ---------------------------------------------------------------- generate mode: state
+
+// The full generate setup as the app holds it (load cases, material, settings, voxel size live in
+// the same fields as for imported parts).
+GenerateSetup currentGen(const App& app) {
+    GenerateSetup g = app.gen;
+    g.voxelSize = app.voxelSize;
+    g.material = app.material;
+    g.settings = app.opt;
+    g.smoothIters = app.smoothIters;
+    g.caseNames.clear(); g.caseWeights.clear(); g.caseEnabled.clear();
+    for (const auto& c : app.cases) { g.caseNames.push_back(c.name); g.caseWeights.push_back(c.weight); g.caseEnabled.push_back(c.enabled ? 1 : 0); }
+    return g;
+}
+
+std::string genSignature(const App& app, bool geometryOnly) {
+    std::string sg;
+    char b[320];
+    auto add3 = [&](const double* p) { std::snprintf(b, sizeof b, "%g,%g,%g;", p[0], p[1], p[2]); sg += b; };
+    for (const Feature& f : app.gen.features) {
+        std::snprintf(b, sizeof b, "F%d,%g,%g,%g,%g,%d,%d,%g,%g,%g,%g,%g,%d;", int(f.kind), f.angleDeg, f.holeDia, f.bossDia, f.height, int(f.circular), f.count,
+                      f.spacingA, f.spacingB, f.circleDia, f.sizeA, f.sizeB, int(f.keepClear));
+        sg += b; add3(f.pos); add3(f.axis); add3(f.end);
+    }
+    for (const KeepOut& k : app.gen.keepOuts) {
+        std::snprintf(b, sizeof b, "K%d,%g,%g,%g,%g;", int(k.kind), k.angleDeg, k.sizeA, k.sizeB, k.sizeC);
+        sg += b; add3(k.pos); add3(k.axis);
+    }
+    for (double m : app.gen.margin) { std::snprintf(b, sizeof b, "%g,", m); sg += b; }
+    std::snprintf(b, sizeof b, "|%g", app.voxelSize);
+    sg += b;
+    if (geometryOnly) return sg;
+    for (const FeatureLoad& l : app.gen.loads) {
+        std::snprintf(b, sizeof b, "L%d,%d,%d,%d%d%d,%g,%g,%g;", int(l.kind), l.feature, l.loadCase, l.fix[0], l.fix[1], l.fix[2], l.force[0], l.force[1], l.force[2]);
+        sg += b;
+    }
+    std::snprintf(b, sizeof b, "|%d|%d|%d", app.activeCase, app.selFeature, app.selKeepOut);
+    sg += b;
+    return sg;
+}
+
+// Rebuilds the feature preview (an isosurface of the exact feature shapes, faces = features) when
+// the geometry changed, and the colours when loads or the selection changed.
+void syncGenPreview(App& app) {
+    if (!app.genMode) return;
+    const std::string gs = genSignature(app, true);
+    if (gs != app.genGeomSig) {
+        app.genGeomSig = gs;
+        const GenerateSetup g = currentGen(app);
+        TriMesh m;
+        if (!g.features.empty()) {
+            double lo[3], hi[3];
+            envelopeBox(g, lo, hi);
+            const double ext = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+            VoxelizeOptions o;
+            o.h = std::max(app.voxelSize, ext / 110.0);
+            try {
+                const Grid grid = voxelGridForBox(lo, hi, o);
+                m = generatedSurface(g, grid, std::vector<float>(grid.numElems(), 0.0f), 0.5f, 1, 0);
+            } catch (const std::exception&) {
+                m = TriMesh{};
+            }
+            m.face.resize(m.tris.size());
+            for (size_t t = 0; t < m.tris.size(); ++t) {
+                double c[3];
+                for (int a = 0; a < 3; ++a) c[a] = (m.verts[m.tris[t][0]][a] + m.verts[m.tris[t][1]][a] + m.verts[m.tris[t][2]][a]) / 3;
+                m.face[t] = uint32_t(std::max(0, nearestFeature(g, c)));
+            }
+            m.numFaces = uint32_t(g.features.size());
+            for (int a = 0; a < 3; ++a) { app.lo[a] = lo[a]; app.hi[a] = hi[a]; }
+        } else {
+            for (int a = 0; a < 3; ++a) { app.lo[a] = -20; app.hi[a] = 20; }
+        }
+        app.diag = std::sqrt((app.hi[0] - app.lo[0]) * (app.hi[0] - app.lo[0]) + (app.hi[1] - app.lo[1]) * (app.hi[1] - app.lo[1]) +
+                             (app.hi[2] - app.lo[2]) * (app.hi[2] - app.lo[2]));
+        app.mesh = std::move(m);
+        app.haveMesh = !app.mesh.tris.empty();
+        app.faces = faceInfos(app.mesh);
+        app.openEdges = 0;
+        app.meshVolume = 0;
+        app.genColourSig.clear();
+        if (!app.genFitted && app.haveMesh) { app.cam.fit(app.lo, app.hi); app.genFitted = true; }
+    }
+    const std::string cs = genSignature(app, false);
+    if (cs != app.genColourSig) { app.genColourSig = cs; buildMeshBuffers(app); }
+}
+
+// Switch to generate mode with a setup (empty or an example).
+void enterGenerate(App& app, const GenerateSetup& g, const std::string& status) {
+    if (app.runner->active) { app.runner->stop = true; }
+    app.genMode = true;
+    app.gen = g;
+    app.voxelSize = g.voxelSize;
+    app.material = g.material;
+    app.opt = g.settings;
+    app.smoothIters = g.smoothIters;
+    app.cases.clear();
+    for (size_t c = 0; c < g.caseNames.size(); ++c)
+        app.cases.push_back(LoadCaseDef{g.caseNames[c], c < g.caseWeights.size() ? g.caseWeights[c] : 1.0, c < g.caseEnabled.size() ? g.caseEnabled[c] != 0 : true});
+    if (app.cases.empty()) app.cases.push_back(LoadCaseDef{});
+    app.activeCase = 0;
+    app.items.clear();
+    app.selection.clear();
+    app.selFeature = g.features.empty() ? -1 : 0;
+    app.selKeepOut = -1;
+    app.path.clear();
+    app.hist.clear();
+    app.haveResult = false; app.haveAnalysis = false; app.haveVerify = false; app.haveVoxels = false;
+    app.runError.clear(); app.runMessage.clear();
+    app.showMesh = true; app.showResult = false; app.showVoxels = false;
+    app.genGeomSig.clear(); app.genColourSig.clear(); app.genFitted = false;
+    app.haveLoadIssue = false;
+    app.status = status;
+    std::snprintf(app.exportPath, sizeof(app.exportPath), "%s", "generated_part.stl");
+    syncGenPreview(app);
+}
+
+// Leave generate mode (opening a part to optimize).
+void leaveGenerate(App& app) {
+    if (!app.genMode) return;
+    app.genMode = false;
+    app.mesh = TriMesh{};
+    app.haveMesh = false;
+    app.cases.assign(1, LoadCaseDef{});
+    app.activeCase = 0;
+}
+
+// The load of a feature in a load case (nullptr if none).
+FeatureLoad* findLoad(App& app, int feature, int lc, FeatureLoad::Kind kind) {
+    for (FeatureLoad& l : app.gen.loads)
+        if (l.feature == feature && l.loadCase == lc && l.kind == kind) return &l;
+    return nullptr;
 }
 
 // Surface of a voxel set: one quad for every face between a voxel that satisfies
@@ -613,7 +812,16 @@ void pumpResultMesh(App& app, bool wait = false) {
         const Grid g = app.resultGrid;
         const float iso = app.isoLevel;
         const int smooth = app.smoothIters;
-        if (app.haveAnalysis && app.rhoFilt.size() == g.numElems()) {
+        if (app.genMode && app.haveAnalysis && app.rhoFilt.size() == g.numElems()) {
+            std::vector<float> field = app.rhoFilt;
+            const GenerateSetup gs = app.genRun;
+            app.meshJob = std::async(std::launch::async, [gs, g, field = std::move(field), iso, smooth] {
+                App::MeshResult r;
+                r.mesh = generatedSurface(gs, g, field, iso, gs.exportUpsample, smooth);
+                r.normals = vertexNormals(r.mesh);
+                return r;
+            });
+        } else if (app.haveAnalysis && app.rhoFilt.size() == g.numElems()) {
             Problem tmp;
             tmp.grid = g;
             tmp.cls = app.resultCls;
@@ -647,6 +855,7 @@ void refreshFaces(App& app) {
 void loadFile(App& app, const std::string& path, bool keepItems = false) {
     try {
         TriMesh m = loadMesh(path);
+        leaveGenerate(app);
         app.isStep = m.numFaces > 0;
         app.mesh = std::move(m);
         app.haveMesh = true;
@@ -687,6 +896,16 @@ void saveProjectFiles(App& app, const std::string& file);
 
 void loadProject(App& app, const std::string& file) {
     try {
+        {
+            std::ifstream pf(file);
+            std::string head((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+            if (head.find("topopt-generate-1") != std::string::npos) {
+                enterGenerate(app, loadGenerate(file), "Loaded " + file);
+                std::snprintf(app.genPath, sizeof(app.genPath), "%s", file.c_str());
+                return;
+            }
+        }
+        leaveGenerate(app);
         Setup s = loadSetup(file);
         app.faceAngle = s.faceAngleDeg;
         loadFile(app, s.geometryPath, true);
@@ -778,6 +997,32 @@ bool prepareProblem(App& app, Problem& p) {
 }
 
 void startRun(App& app) {
+    if (app.genMode) {
+        app.runError.clear();
+        app.warnings.clear();
+        const GenerateSetup g = currentGen(app);
+        GenerateModel gm;
+        try {
+            gm = buildGenerated(g);
+        } catch (const std::exception& e) {
+            app.runError = e.what();
+            return;
+        }
+        app.genRun = g;
+        app.resultGrid = gm.problem.grid;
+        app.resultCls = gm.problem.cls;
+        app.hist.clear();
+        app.haveResult = false; app.haveAnalysis = false; app.haveVerify = false;
+        app.runFinished = false;
+        app.runMessage.clear();
+        app.partRamp.clear();
+        app.runner->setPartMesh(TriMesh{});
+        const Grid grid = gm.problem.grid;
+        app.runner->setSurface([g, grid](const std::vector<float>& f, int smooth) { return generatedSurface(g, grid, f, 0.5f, g.exportUpsample, smooth); });
+        app.runner->startOptimize(std::move(gm.problem), app.opt, app.previewEvery);
+        return;
+    }
+    app.runner->setSurface(nullptr);
     Problem p;
     if (!prepareProblem(app, p)) return;
     app.resultGrid = p.grid;
@@ -917,9 +1162,13 @@ std::string setupSignature(const App& app) {
 
 // Instant checks every frame; the voxel-based ones in the background, 0.4 s after the last edit.
 void updateChecks(App& app) {
-    if (!app.haveMesh) { app.quickIssues.clear(); app.fullIssues.clear(); return; }
-    const std::string sg = setupSignature(app);
-    if (sg != app.sig) { app.sig = sg; app.sigChangedAt = nowSeconds(); app.quickIssues = quickCheck(currentSetup(app), app.mesh, app.openEdges); }
+    if (!app.haveMesh && !app.genMode) { app.quickIssues.clear(); app.fullIssues.clear(); return; }
+    const std::string sg = app.genMode ? "G" + genSignature(app, false) + setupSignature(app) : setupSignature(app);
+    if (sg != app.sig) {
+        app.sig = sg;
+        app.sigChangedAt = nowSeconds();
+        app.quickIssues = app.genMode ? checkGenerate(currentGen(app)) : quickCheck(currentSetup(app), app.mesh, app.openEdges);
+    }
     if (app.fullJob.valid() && app.fullJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         app.fullIssues = app.fullJob.get();
         app.fullSig = app.jobSig;
@@ -928,6 +1177,13 @@ void updateChecks(App& app) {
     if (app.fullJob.valid() || app.runner->active || app.fullSig == app.sig || hasErrors(app.quickIssues)) return;
     if (nowSeconds() - app.sigChangedAt < 0.4) return;
     app.jobSig = app.sig;
+    if (app.genMode) {
+        const GenerateSetup g = currentGen(app);
+        app.fullJob = std::async(std::launch::async, [g]() {
+            try { return checkGenerateFull(g); } catch (const std::exception& e) { return std::vector<Issue>{explainError(e.what())}; }
+        });
+        return;
+    }
     const Setup setup = currentSetup(app);
     const TriMesh mesh = app.mesh;
     const bool reuse = app.haveVoxels && app.vox.grid.h == app.voxelSize;
@@ -957,14 +1213,15 @@ std::vector<const Issue*> currentIssues(const App& app) {
 
 // 0 nothing to show, 1 done, 2 warning, 3 error
 int stepStatus(const App& app, int step) {
-    if (!app.haveMesh) return step == 1 ? 0 : 0;
+    if (!app.haveMesh && !app.genMode) return 0;
     int worst = 1;
     for (const Issue* i : currentIssues(app)) {
         if (i->step != step) continue;
         if (i->level == Issue::Error) worst = 3;
         else if (i->level == Issue::Warning) worst = std::max(worst, 2);
     }
-    if (step == 4 && worst == 1 && app.items.empty()) return 0;
+    if (!app.genMode && step == 4 && worst == 1 && app.items.empty()) return 0;
+    if (app.genMode && step == 1 && worst == 1 && app.gen.features.empty()) return 0;
     return worst;
 }
 
@@ -1071,7 +1328,28 @@ bool drawIssueCard(App& app, const Issue& is, int id) {
 void drawNextStep(App& app) {
     std::string title, line;
     ImVec4 k = col::accent;
-    if (!app.haveMesh) { title = "Start here"; line = "Open your part (STEP or STL, in millimetres) with Browse... below."; }
+    if (app.genMode) {
+        bool sup = false, load = false;
+        for (const FeatureLoad& l : app.gen.loads) {
+            if (l.loadCase != app.activeCase) continue;
+            sup = sup || l.kind == FeatureLoad::Support;
+            load = load || (l.kind == FeatureLoad::Force && (l.force[0] != 0 || l.force[1] != 0 || l.force[2] != 0));
+        }
+        const std::string lc = app.cases.empty() ? std::string() : "'" + app.cases[app.activeCase].name + "'";
+        const Issue* firstErr = nullptr;
+        for (const Issue* i : currentIssues(app)) if (i->level == Issue::Error) { firstErr = i; break; }
+        if (app.runner->active || !app.hist.empty()) {
+            title = app.runner->active ? "Generating" : "Done";
+            line = app.runner->active ? "The part grows into shape in the 3D view. You can pause or stop at any time."
+                                      : "See the results on the right; export the part as STL when you are happy with it.";
+            k = col::ok;
+        } else if (app.gen.features.empty()) { title = "Start here: add the first feature"; line = "Press 'Hole mount', 'Bolt pattern', 'Pad', 'Tube' or 'Block' below and enter where it is (mm)."; }
+        else if (!sup) { title = "Next: say what holds the part"; line = "Select a feature (click it, or in the list) and tick 'Fixed support' under 'In load case " + lc + "'."; }
+        else if (!load) { title = "Next: add the load"; line = "Select the feature the load acts on and enter the force in newtons under 'In load case " + lc + "'."; }
+        else if (firstErr) { title = "Almost there"; line = "Fix the problem marked in red under 'Ready to run?': " + firstErr->title + "."; k = col::err; }
+        else if (!checksCurrent(app)) { title = "Checking the setup..."; line = "The voxel model is being checked."; }
+        else { title = "Ready to generate"; line = "Check the space around the features (step 2), then press 'Generate part' on the right."; k = col::ok; }
+    } else if (!app.haveMesh) { title = "Start here"; line = "Open your part (STEP or STL, in millimetres) with Browse... below."; }
     else {
         bool sup = false, load = false;
         for (const SetupItem& it : app.items) {
@@ -1139,9 +1417,328 @@ bool drawChecklist(App& app) {
     return recolour;
 }
 
+// ---------------------------------------------------------------- UI: generate mode
+
+// Three numbers in mm with one label.
+bool input3(const char* label, double* v, const char* fmt = "%.4g") {
+    ImGui::SetNextItemWidth(S(230));
+    return ImGui::InputScalarN(label, ImGuiDataType_Double, v, 3, nullptr, nullptr, fmt);
+}
+bool inputMm(const char* label, double* v, double minV = 0.0) {
+    ImGui::SetNextItemWidth(S(110));
+    const bool ch = ImGui::InputDouble(label, v, 0, 0, "%.4g");
+    if (*v < minV) *v = minV;
+    return ch;
+}
+// Axis presets next to an axis input.
+void axisButtons(double* axis, const char* id) {
+    ImGui::PushID(id);
+    const char* names[6] = {"+X", "-X", "+Y", "-Y", "+Z", "-Z"};
+    for (int q = 0; q < 6; ++q) {
+        if (q) ImGui::SameLine(0, S(3));
+        if (ImGui::SmallButton(names[q])) { axis[0] = axis[1] = axis[2] = 0; axis[q / 2] = (q % 2) ? -1 : 1; }
+    }
+    ImGui::PopID();
+}
+
+void addFeature(App& app, FeatureKind k) {
+    Feature f;
+    f.kind = k;
+    // Place it next to the existing features so it is visible and does not overlap.
+    double lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+    if (!app.gen.features.empty()) { envelopeBox(currentGen(app), lo, hi); f.pos[0] = hi[0] + 10; f.pos[1] = 0.5 * (lo[1] + hi[1]); f.pos[2] = 0.5 * (lo[2] + hi[2]); }
+    if (k == FeatureKind::BoltPattern) { f.holeDia = 3.2; f.bossDia = 6.5; f.height = 4; }
+    if (k == FeatureKind::Pad) { f.sizeA = 20; f.sizeB = 20; f.height = 3; }
+    if (k == FeatureKind::Block) { f.sizeA = 10; f.sizeB = 10; f.height = 10; f.keepClear = false; }
+    if (k == FeatureKind::Tube) { f.bossDia = 10; f.holeDia = 0; for (int a = 0; a < 3; ++a) f.end[a] = f.pos[a]; f.end[0] += 40; }
+    char nm[64];
+    std::snprintf(nm, sizeof nm, "%s %zu", featureKindName(k), app.gen.features.size() + 1);
+    f.name = nm;
+    app.gen.features.push_back(f);
+    app.selFeature = int(app.gen.features.size()) - 1;
+    app.selKeepOut = -1;
+}
+
+void removeFeature(App& app, int q) {
+    app.gen.features.erase(app.gen.features.begin() + q);
+    std::vector<FeatureLoad> keep;
+    for (FeatureLoad l : app.gen.loads) {
+        if (l.feature == q) continue;
+        if (l.feature > q) --l.feature;
+        keep.push_back(l);
+    }
+    app.gen.loads = keep;
+    app.selFeature = app.gen.features.empty() ? -1 : std::min(q, int(app.gen.features.size()) - 1);
+}
+
+// Editor of the selected feature: shape, and its support / load in the active load case.
+void drawFeatureEditor(App& app, Feature& f, int q) {
+    ImGui::PushID(q);
+    char nm[96];
+    std::snprintf(nm, sizeof nm, "%s", f.name.c_str());
+    ImGui::SetNextItemWidth(S(230));
+    if (ImGui::InputText("name", nm, sizeof nm)) f.name = nm;
+    ImGui::TextColored(col::muted, "%s", featureKindName(f.kind));
+    if (f.kind == FeatureKind::Tube) {
+        input3("start [mm]", f.pos);
+        input3("end [mm]", f.end);
+        inputMm("outer diameter [mm]", &f.bossDia, 0.1);
+        inputMm("inner diameter [mm]", &f.holeDia, 0.0);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("0 = solid rod");
+        if (f.holeDia > 0) ImGui::Checkbox("keep the bore open", &f.keepClear);
+    } else {
+        input3("centre [mm]", f.pos);
+        input3("axis", f.axis, "%.3g");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(f.kind == FeatureKind::Pad ? "Normal of the pad's face (the side that must stay clear)" :
+                                                       f.kind == FeatureKind::Block ? "Direction of the block's height" : "Direction of the hole / bolt");
+        axisButtons(f.axis, "ax");
+        if (f.kind != FeatureKind::HoleMount) {
+            ImGui::SetNextItemWidth(S(110));
+            ImGui::InputDouble("rotation about the axis [deg]", &f.angleDeg, 5, 15, "%.3g");
+        }
+    }
+    if (f.kind == FeatureKind::HoleMount || f.kind == FeatureKind::BoltPattern) {
+        inputMm("hole diameter [mm]", &f.holeDia, 0.0);
+        inputMm("boss diameter [mm]", &f.bossDia, 0.1);
+        inputMm("boss height [mm]", &f.height, 0.1);
+        if (f.kind == FeatureKind::BoltPattern) {
+            int lay = f.circular ? 1 : 0;
+            ImGui::SetNextItemWidth(S(150));
+            if (ImGui::Combo("layout", &lay, "Rectangle (4 holes)\0Circle\0")) f.circular = lay == 1;
+            if (f.circular) {
+                inputMm("circle diameter [mm]", &f.circleDia, 0.1);
+                ImGui::SetNextItemWidth(S(110));
+                ImGui::InputInt("holes", &f.count);
+                f.count = std::clamp(f.count, 2, 32);
+            } else {
+                inputMm("spacing A [mm]", &f.spacingA, 0.1);
+                inputMm("spacing B [mm]", &f.spacingB, 0.1);
+                ImGui::TextDisabled("e.g. motor 16 x 19, flight stack 30.5 x 30.5");
+            }
+        }
+        ImGui::Checkbox("keep the bolt path clear", &f.keepClear);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("No material along the hole's axis anywhere in the envelope,\nso the bolt or screw can go through.");
+    } else if (f.kind == FeatureKind::Pad || f.kind == FeatureKind::Block) {
+        inputMm("size A [mm]", &f.sizeA, 0.1);
+        inputMm("size B [mm]", &f.sizeB, 0.1);
+        inputMm(f.kind == FeatureKind::Pad ? "thickness [mm]" : "height [mm]", &f.height, 0.1);
+        if (f.kind == FeatureKind::Pad) {
+            ImGui::Checkbox("keep the space in front clear", &f.keepClear);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("No material over the face (+axis side): the mating part sits there.");
+        }
+    }
+
+    // Support and load of this feature in the active load case.
+    if (!app.cases.empty()) {
+        const int lc = app.activeCase;
+        ImGui::SeparatorText(("In load case '" + app.cases[lc].name + "'").c_str());
+        FeatureLoad* sup = findLoad(app, q, lc, FeatureLoad::Support);
+        bool isSup = sup != nullptr;
+        if (ImGui::Checkbox("Fixed support", &isSup)) {
+            if (isSup) { FeatureLoad l; l.kind = FeatureLoad::Support; l.feature = q; l.loadCase = lc; app.gen.loads.push_back(l); }
+            else app.gen.loads.erase(std::remove_if(app.gen.loads.begin(), app.gen.loads.end(), [&](const FeatureLoad& l) {
+                                         return l.feature == q && l.loadCase == lc && l.kind == FeatureLoad::Support; }), app.gen.loads.end());
+            sup = findLoad(app, q, lc, FeatureLoad::Support);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The part is bolted or clamped here: the hole wall (or pad face, tube, block) cannot move.");
+        if (sup) {
+            ImGui::SameLine(); ImGui::Checkbox("X", &sup->fix[0]);
+            ImGui::SameLine(); ImGui::Checkbox("Y", &sup->fix[1]);
+            ImGui::SameLine(); ImGui::Checkbox("Z", &sup->fix[2]);
+        }
+        FeatureLoad* fl = findLoad(app, q, lc, FeatureLoad::Force);
+        double F[3] = {0, 0, 0};
+        if (fl) for (int a = 0; a < 3; ++a) F[a] = fl->force[a];
+        ImGui::SetNextItemWidth(S(230));
+        if (ImGui::InputScalarN("force [N]", ImGuiDataType_Double, F, 3, nullptr, nullptr, "%.4g")) {
+            if (!fl) { FeatureLoad l; l.kind = FeatureLoad::Force; l.feature = q; l.loadCase = lc; app.gen.loads.push_back(l); fl = &app.gen.loads.back(); }
+            for (int a = 0; a < 3; ++a) fl->force[a] = F[a];
+            if (F[0] == 0 && F[1] == 0 && F[2] == 0)
+                app.gen.loads.erase(std::remove_if(app.gen.loads.begin(), app.gen.loads.end(), [&](const FeatureLoad& l) {
+                                        return l.feature == q && l.loadCase == lc && l.kind == FeatureLoad::Force; }), app.gen.loads.end());
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Total force on this feature (Fx, Fy, Fz in newtons; 10 N is about 1 kg).\nIt is spread over the hole wall / face.");
+    }
+    ImGui::Spacing();
+    if (ImGui::SmallButton("Duplicate")) {
+        Feature c = f;
+        c.name += " copy";
+        c.pos[0] += 2 * std::max({c.bossDia, c.sizeA, 10.0});
+        if (c.kind == FeatureKind::Tube) c.end[0] += 2 * std::max(c.bossDia, 10.0);
+        app.gen.features.push_back(c);
+        app.selFeature = int(app.gen.features.size()) - 1;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Delete")) removeFeature(app, q);
+    ImGui::PopID();
+}
+
+void drawKeepOutEditor(App& app, KeepOut& k, int q) {
+    ImGui::PushID(1000 + q);
+    char nm[96];
+    std::snprintf(nm, sizeof nm, "%s", k.name.c_str());
+    ImGui::SetNextItemWidth(S(230));
+    if (ImGui::InputText("name", nm, sizeof nm)) k.name = nm;
+    int kind = int(k.kind);
+    ImGui::SetNextItemWidth(S(150));
+    if (ImGui::Combo("shape", &kind, "Box\0Cylinder\0Sphere\0")) k.kind = KeepOutKind(kind);
+    input3("centre [mm]", k.pos);
+    if (k.kind != KeepOutKind::Sphere) { input3("axis", k.axis, "%.3g"); axisButtons(k.axis, "kax"); }
+    if (k.kind == KeepOutKind::Box) {
+        ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("rotation about the axis [deg]", &k.angleDeg, 5, 15, "%.3g");
+        inputMm("size A [mm]", &k.sizeA, 0.1); inputMm("size B [mm]", &k.sizeB, 0.1); inputMm("size along the axis [mm]", &k.sizeC, 0.1);
+    } else if (k.kind == KeepOutKind::Cylinder) {
+        inputMm("diameter [mm]", &k.sizeA, 0.1); inputMm("length [mm]", &k.sizeC, 0.1);
+    } else {
+        inputMm("diameter [mm]", &k.sizeA, 0.1);
+    }
+    if (ImGui::SmallButton("Delete")) { app.gen.keepOuts.erase(app.gen.keepOuts.begin() + q); app.selKeepOut = -1; }
+    ImGui::PopID();
+}
+
+void drawGenerateWindow(App& app, float height) {
+    ImGui::SetNextWindowPos(ImVec2(S(10), S(10)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(S(440), height - S(10) - S(40)), ImGuiCond_Always);
+    ImGui::Begin("Generate a part", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+    drawNextStep(app);
+
+    if (stepHeader("1. Features the part must have", stepStatus(app, 1))) {
+        ImGui::TextColored(col::muted, "Add:");
+        const FeatureKind kinds[5] = {FeatureKind::HoleMount, FeatureKind::BoltPattern, FeatureKind::Pad, FeatureKind::Tube, FeatureKind::Block};
+        const char* labels[5] = {"Hole mount", "Bolt pattern", "Pad", "Tube", "Block"};
+        for (int q = 0; q < 5; ++q) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(labels[q])) addFeature(app, kinds[q]);
+        }
+        for (int q = 0; q < int(app.gen.features.size()); ++q) {
+            const Feature& f = app.gen.features[q];
+            bool hasSup = false, hasLoad = false;
+            for (const FeatureLoad& l : app.gen.loads)
+                if (l.feature == q && l.loadCase == app.activeCase) { hasSup = hasSup || l.kind == FeatureLoad::Support; hasLoad = hasLoad || l.kind == FeatureLoad::Force; }
+            char line[160];
+            std::snprintf(line, sizeof line, "%s   (%s)%s%s##f%d", f.name.c_str(), featureKindName(f.kind), hasSup ? "   support" : "", hasLoad ? "   load" : "", q);
+            if (ImGui::Selectable(line, app.selFeature == q)) { app.selFeature = q; app.selKeepOut = -1; }
+        }
+        if (app.gen.features.empty()) ImGui::TextDisabled("No features yet.");
+        if (app.selFeature >= 0 && app.selFeature < int(app.gen.features.size())) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.155f, 0.19f, 1));
+            ImGui::BeginChild("feat", ImVec2(-FLT_MIN, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+            drawFeatureEditor(app, app.gen.features[app.selFeature], app.selFeature);
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+    }
+
+    if (stepHeader("2. Space around the features", stepStatus(app, 2))) {
+        ImGui::TextWrapped("Material may only be generated inside the box around the features, enlarged by these margins:");
+        double uni = app.gen.margin[0];
+        bool same = true;
+        for (double m : app.gen.margin) same = same && m == uni;
+        ImGui::SetNextItemWidth(S(110));
+        if (ImGui::InputDouble(same ? "margin, all sides [mm]" : "set all sides [mm]", &uni, 1, 5, "%.3g")) for (double& m : app.gen.margin) m = std::max(0.0, uni);
+        if (ImGui::TreeNode("per side")) {
+            const char* sides[6] = {"-X [mm]", "+X [mm]", "-Y [mm]", "+Y [mm]", "-Z [mm]", "+Z [mm]"};
+            for (int k = 0; k < 6; ++k) {
+                if (k % 2) ImGui::SameLine();
+                ImGui::SetNextItemWidth(S(80));
+                ImGui::InputDouble(sides[k], &app.gen.margin[k], 0, 0, "%.3g");
+                app.gen.margin[k] = std::max(0.0, app.gen.margin[k]);
+            }
+            ImGui::TreePop();
+        }
+        ImGui::TextColored(col::muted, "Keep-outs (space that must stay empty):");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Add keep-out")) {
+            KeepOut k;
+            double lo[3], hi[3];
+            envelopeBox(currentGen(app), lo, hi);
+            for (int a = 0; a < 3; ++a) k.pos[a] = 0.5 * (lo[a] + hi[a]);
+            char nm[48]; std::snprintf(nm, sizeof nm, "Keep-out %zu", app.gen.keepOuts.size() + 1);
+            k.name = nm;
+            app.gen.keepOuts.push_back(k);
+            app.selKeepOut = int(app.gen.keepOuts.size()) - 1;
+        }
+        for (int q = 0; q < int(app.gen.keepOuts.size()); ++q) {
+            char line[128];
+            std::snprintf(line, sizeof line, "%s##k%d", app.gen.keepOuts[q].name.c_str(), q);
+            if (ImGui::Selectable(line, app.selKeepOut == q)) app.selKeepOut = app.selKeepOut == q ? -1 : q;
+        }
+        if (app.selKeepOut >= 0 && app.selKeepOut < int(app.gen.keepOuts.size())) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.155f, 0.19f, 1));
+            ImGui::BeginChild("ko", ImVec2(-FLT_MIN, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+            drawKeepOutEditor(app, app.gen.keepOuts[app.selKeepOut], app.selKeepOut);
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+        ImGui::TextDisabled("Drawn as purple outlines; the envelope is the grey box.");
+    }
+
+    if (stepHeader("3. Load cases and material", stepStatus(app, 3))) {
+        int removeCase = -1;
+        for (int c = 0; c < int(app.cases.size()); ++c) {
+            ImGui::PushID(c);
+            if (ImGui::RadioButton("##active", app.activeCase == c)) app.activeCase = c;
+            ImGui::SameLine();
+            char name[128];
+            std::snprintf(name, sizeof(name), "%s", app.cases[c].name.c_str());
+            ImGui::SetNextItemWidth(S(140));
+            if (ImGui::InputText("##name", name, sizeof(name))) app.cases[c].name = name;
+            ImGui::SameLine(); ImGui::SetNextItemWidth(S(60));
+            ImGui::InputDouble("weight", &app.cases[c].weight, 0, 0, "%.2f");
+            ImGui::SameLine(); ImGui::Checkbox("on", &app.cases[c].enabled);
+            if (app.cases.size() > 1) { ImGui::SameLine(); if (ImGui::SmallButton("x")) removeCase = c; }
+            ImGui::PopID();
+        }
+        if (removeCase >= 0) {
+            app.cases.erase(app.cases.begin() + removeCase);
+            std::vector<FeatureLoad> keep;
+            for (FeatureLoad l : app.gen.loads) {
+                if (l.loadCase == removeCase) continue;
+                if (l.loadCase > removeCase) --l.loadCase;
+                keep.push_back(l);
+            }
+            app.gen.loads = keep;
+            app.activeCase = std::min(app.activeCase, int(app.cases.size()) - 1);
+        }
+        if (ImGui::Button("Add load case")) {
+            app.cases.push_back(LoadCaseDef{"Load case " + std::to_string(app.cases.size() + 1), 1.0, true});
+            app.activeCase = int(app.cases.size()) - 1;
+        }
+        ImGui::TextDisabled("The dot marks the active case: the support and force\nfields of a feature edit that case.");
+        const auto& lib = materialLibrary();
+        ImGui::SetNextItemWidth(S(200));
+        if (ImGui::BeginCombo("material", app.material.name.c_str())) {
+            for (int i = 0; i < int(lib.size()); ++i)
+                if (ImGui::Selectable(lib[i].name.c_str(), i == app.materialIndex)) { app.materialIndex = i; app.material = lib[i]; }
+            ImGui::EndCombo();
+        }
+        ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("E [MPa]", &app.material.E, 0, 0, "%.0f"); ImGui::SameLine();
+        ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("yield [MPa]", &app.material.yield, 0, 0, "%.0f");
+    }
+
+    if (ImGui::CollapsingHeader("Project file (save / open)")) {
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##gproj", app.genPath, sizeof(app.genPath));
+        if (ImGui::Button("Save project") && app.genPath[0]) {
+            try { saveGenerate(app.genPath, currentGen(app)); app.status = std::string("Saved ") + app.genPath; app.haveLoadIssue = false; }
+            catch (const std::exception& e) { app.loadIssue = explainError(e.what()); app.haveLoadIssue = true; }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Open project...") && browseFile(app.genPath, sizeof(app.genPath), "Project (*.json)\0*.json\0All files\0*.*\0"))
+            loadProject(app, app.genPath);
+        if (app.haveLoadIssue) drawIssueCard(app, app.loadIssue, 9400);
+        if (!app.status.empty()) ImGui::TextColored(col::muted, "%s", app.status.c_str());
+    }
+    ImGui::Spacing();
+    if (ImGui::SmallButton("Back to optimizing an existing part")) { leaveGenerate(app); app.status.clear(); }
+    ImGui::End();
+}
+
 // ---------------------------------------------------------------- UI
 
 void drawSetupWindow(App& app, float height) {
+    if (app.genMode) { drawGenerateWindow(app, height); return; }
     ImGui::SetNextWindowPos(ImVec2(S(10), S(10)), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(S(440), height - S(10) - S(40)), ImGuiCond_Always);
     ImGui::Begin("Setup", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
@@ -1373,14 +1970,17 @@ void drawRunWindow(App& app, float width, float height) {
     const bool running = app.runner->active;
     if (drawChecklist(app)) buildMeshBuffers(app);
 
-    if (stepHeader("5. Voxel grid", stepStatus(app, 5))) {
+    const int vStep = app.genMode ? 4 : 5, oStep = app.genMode ? 5 : 6;
+    if (stepHeader(app.genMode ? "4. Voxel grid" : "5. Voxel grid", stepStatus(app, vStep))) {
         ImGui::SetNextItemWidth(120);
         ImGui::InputDouble("voxel size [mm]", &app.voxelSize, 0.05, 0.5, "%.4g");
         app.voxelSize = std::max(app.voxelSize, 1e-6);
         try {
             VoxelizeOptions o; o.h = app.voxelSize;
             int pad = 0;
-            const Grid g = voxelGridFor(app.mesh, o, &pad);
+            Grid g;
+            if (app.genMode) { double lo[3], hi[3]; envelopeBox(currentGen(app), lo, hi); g = voxelGridForBox(lo, hi, o, &pad); }
+            else g = voxelGridFor(app.mesh, o, &pad);
             int nCases = 0;
             for (const auto& c : app.cases) nCases += c.enabled;
             const size_t partVox = size_t(app.meshVolume / (o.h * o.h * o.h));
@@ -1389,22 +1989,28 @@ void drawRunWindow(App& app, float width, float height) {
             const bool exact = app.haveVoxels && app.vox.grid.nx == g.nx && app.vox.grid.ny == g.ny && app.vox.grid.nz == g.nz && app.vox.grid.h == g.h;
             const double mb = estimateGpuBytes(g, std::max(1, nCases), exact ? &app.vox.cls : nullptr, partVox, mmaM) / 1048576.0;
             ImGui::Text("Grid %d x %d x %d = %.2f M voxels", g.nx, g.ny, g.nz, g.numElems() / 1e6);
-            ImGui::Text("Part: about %.2f M voxels", app.meshVolume / (o.h * o.h * o.h) / 1e6);
+            if (app.genMode) ImGui::Text("Envelope: up to %.2f M voxels to design", g.numElems() / 1e6);
+            else ImGui::Text("Part: about %.2f M voxels", app.meshVolume / (o.h * o.h * o.h) / 1e6);
             const ImVec4 col = mb > 3500 ? ImVec4(1, 0.3f, 0.3f, 1) : (mb > 2500 ? ImVec4(1, 0.75f, 0.2f, 1) : ImVec4(0.8f, 0.8f, 0.8f, 1));
             ImGui::TextColored(col, "GPU memory: ~%.0f MB (+ ~400 MB CUDA)%s", mb, exact ? "" : ", estimate");
             if (mb > 3500) ImGui::TextColored(col, "Over the 4 GB budget: increase the voxel size.");
             const double thin = std::min({app.hi[0] - app.lo[0], app.hi[1] - app.lo[1], app.hi[2] - app.lo[2]}) / o.h;
-            if (thin < 4) ImGui::TextColored(col::warn, "Thinnest dimension is %.1f voxels; bending needs\nabout 4 or more. Use a smaller voxel size.", thin);
+            if (thin < 4 && !app.genMode) ImGui::TextColored(col::warn, "Thinnest dimension is %.1f voxels; bending needs\nabout 4 or more. Use a smaller voxel size.", thin);
             ImGui::TextDisabled("Smaller voxels: finer detail, more memory and time\n(half the size = 8x the voxels).");
         } catch (const std::exception& e) {
             drawIssueCard(app, explainError(e.what()), 9100);
         }
-        if (ImGui::Button("Preview voxels")) { if (doVoxelize(app)) { app.showVoxels = true; app.showMesh = false; app.showResult = false; } }
+        if (!app.genMode && ImGui::Button("Preview voxels")) { if (doVoxelize(app)) { app.showVoxels = true; app.showMesh = false; app.showResult = false; } }
+        if (app.genMode) {
+            ImGui::SetNextItemWidth(S(110));
+            ImGui::SliderInt("export detail", &app.gen.exportUpsample, 1, 3, "%dx");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The exported surface is built at voxel size / this:\nsmoother, at the cost of a larger STL.");
+        }
         if (app.haveVoxels)
             ImGui::Text("%zu part voxels, volume %+.2f %% vs mesh", app.vox.inside, 100 * (app.vox.voxelVolume - app.vox.meshVolume) / app.vox.meshVolume);
     }
 
-    if (stepHeader("6. Optimization", stepStatus(app, 6))) {
+    if (stepHeader(app.genMode ? "5. Goal and limits" : "6. Optimization", stepStatus(app, oStep))) {
         ImGui::BeginDisabled(running);
         int formIdx = app.opt.formulation == Formulation::MinVolume ? 1 : 0;
         ImGui::SetNextItemWidth(220);
@@ -1435,7 +2041,7 @@ void drawRunWindow(App& app, float width, float height) {
         app.opt.rmin = std::max(app.opt.rmin, 0.0);
         ImGui::SameLine(); ImGui::TextDisabled("= %.1f voxels", app.opt.rmin / app.voxelSize);
         if (app.opt.rmin < 1.5 * app.voxelSize) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "Below 1.5 voxels the filter does little;\n2 or more keeps members resolvable.");
-        ImGui::Checkbox("partial-volume boundary", &app.opt.partialVolume);
+        if (!app.genMode) ImGui::Checkbox("partial-volume boundary", &app.opt.partialVolume);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Voxels cut by the part's surface get stiffness and volume\nin proportion to how much of them is inside. Removes the\nvoxel staircase at holes and curved faces from the\noptimizer's own stresses (THEORY.md section 14).");
         int optIdx = app.opt.optimizer == OptimizerKind::MMA ? 0 : 1;
@@ -1469,7 +2075,7 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.56f, 0.98f, 1));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.40f, 0.80f, 1));
             ImGui::PushFont(gBold, 0.0f);
-            if (ImGui::Button(app.hist.empty() ? "Run optimization" : "Run again", ImVec2(-FLT_MIN, S(34)))) startRun(app);
+            if (ImGui::Button(app.genMode ? (app.hist.empty() ? "Generate part" : "Generate again") : (app.hist.empty() ? "Run optimization" : "Run again"), ImVec2(-FLT_MIN, S(34)))) startRun(app);
             ImGui::PopFont();
             ImGui::PopStyleColor(3);
             ImGui::EndDisabled();
@@ -1654,6 +2260,10 @@ void pickAt(App& app, float fx, float fy, float w, float h, bool ctrl) {
     double o[3], d[3];
     app.cam.ray(fx, fy, w, h, o, d);
     const long long tri = pickTriangle(app.mesh, o, d);
+    if (app.genMode) {
+        if (tri >= 0 && size_t(tri) < app.mesh.face.size()) { app.selFeature = int(app.mesh.face[size_t(tri)]); app.selKeepOut = -1; }
+        return; // colours follow via syncGenPreview
+    }
     if (tri < 0) {
         if (!ctrl) app.selection.clear();
     } else {
@@ -1791,6 +2401,24 @@ void drawWelcome(App& app, float w, float h) {
             std::snprintf(app.pathInput, sizeof(app.pathInput), "%s", app.path.c_str());
         }
     }
+    ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+    ImGui::PushFont(gBold, 0.0f);
+    ImGui::TextUnformatted("Or generate a whole part");
+    ImGui::PopFont();
+    ImGui::TextColored(col::muted, "Place the mounting holes and pads it needs, add the loads, and the\nprogram grows the lightest stiff part that connects them.");
+    const float hw = 0.5f * (ImGui::GetContentRegionAvail().x - S(8));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.48f, 0.90f, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.56f, 0.98f, 1));
+    ImGui::PushFont(gBold, 0.0f);
+    if (ImGui::Button("Generate a part", ImVec2(hw, S(36)))) {
+        GenerateSetup g;
+        g.material = materialLibrary()[0];
+        enterGenerate(app, g, "");
+    }
+    ImGui::PopFont();
+    ImGui::PopStyleColor(2);
+    ImGui::SameLine();
+    if (ImGui::Button("Example: wall bracket", ImVec2(-FLT_MIN, S(36)))) enterGenerate(app, exampleBracket(), "Example: two wall bolts and a hanging 200 N load.");
     if (app.haveLoadIssue) { ImGui::Spacing(); drawIssueCard(app, app.loadIssue, 9300); }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -1820,7 +2448,8 @@ void drawStatusBar(App& app, float w, float h) {
             ImGui::Text("%s...", app.phase.empty() ? "Working" : app.phase.c_str());
         }
     } else if (app.haveMesh) {
-        ImGui::TextColored(col::muted, "Left drag: orbit     Right / middle drag: pan     Wheel: zoom     Click: select a face     Ctrl+click: add a face");
+        if (app.genMode) ImGui::TextColored(col::muted, "Left drag: orbit     Right / middle drag: pan     Wheel: zoom     Click: select a feature");
+        else ImGui::TextColored(col::muted, "Left drag: orbit     Right / middle drag: pan     Wheel: zoom     Click: select a face     Ctrl+click: add a face");
         if (!app.cases.empty()) {
             const std::string t = "Active load case: " + app.cases[app.activeCase].name;
             ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::CalcTextSize(t.c_str()).x - S(14));
@@ -1860,6 +2489,7 @@ int main(int argc, char** argv) {
         if (a == "--run") autoRun = true;
         else if (a == "--open" && i + 1 < argc) openPath = argv[++i];
         else if (a == "--project" && i + 1 < argc) projectArg = argv[++i];
+        else if (a == "--generate-example") projectArg = "::example::";
         else if (a == "--screenshot" && i + 1 < argc) shotPath = argv[++i];
         else if (a == "--voxel" && i + 1 < argc) voxelArg = std::atof(argv[++i]);
         else if (a == "--result-view" && i + 1 < argc) resultView = argv[++i];
@@ -1916,8 +2546,12 @@ int main(int argc, char** argv) {
             auto v = [&](float x, float y, const float* c) { return gfx::Vertex{{x, y, 0.0f}, {0, 0, 1}, {c[0], c[1], c[2]}}; };
             bgBuf.upload({v(-1, -1, bot), v(1, -1, bot), v(1, 1, top), v(-1, -1, bot), v(1, 1, top), v(-1, 1, top)}, GL_TRIANGLES);
         }
-        if (!projectArg.empty()) {
+        if (projectArg == "::example::") {
+            enterGenerate(app, exampleBracket(), "Example: two wall bolts and a hanging 200 N load.");
+            syncGenPreview(app);
+        } else if (!projectArg.empty()) {
             loadProject(app, projectArg);
+            syncGenPreview(app);
             std::snprintf(app.pathInput, sizeof(app.pathInput), "%s", app.path.c_str());
         } else if (!openPath.empty()) {
             std::snprintf(app.pathInput, sizeof(app.pathInput), "%s", openPath.c_str());
@@ -1938,6 +2572,7 @@ int main(int argc, char** argv) {
         while (!glfwWindowShouldClose(win)) {
             glfwPollEvents();
             pollRunner(app);
+            syncGenPreview(app);
             updateChecks(app);
             pumpResultMesh(app, !shotPath.empty()); // scripted screenshots wait for the current surface
             ImGui_ImplOpenGL3_NewFrame();
@@ -1950,7 +2585,7 @@ int main(int argc, char** argv) {
                 clicks.clear();
             }
             drawSetupWindow(app, float(h));
-            if (app.haveMesh) drawRunWindow(app, float(w), float(h));
+            if (app.haveMesh || app.genMode) drawRunWindow(app, float(w), float(h));
             else drawWelcome(app, float(w), float(h));
             drawStatusBar(app, float(w), float(h));
 
