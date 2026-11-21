@@ -246,9 +246,67 @@ void validate(const GenerateSetup& s) {
         if (l.feature < 0 || l.feature >= int(s.features.size())) throw std::runtime_error("generate: a support or load refers to a feature that does not exist.");
         if (l.loadCase < 0 || l.loadCase >= int(nc)) throw std::runtime_error("A support or load refers to a load case that does not exist.");
     }
+    for (const FeatureMass& m : s.masses)
+        if (m.feature < 0 || m.feature >= int(s.features.size())) throw std::runtime_error("generate: mass '" + m.name + "' is attached to a feature that does not exist.");
 }
 
 } // namespace
+
+std::array<double, 3> caseGLoadOf(const GenerateSetup& s, size_t c) {
+    return c < s.caseGLoad.size() ? s.caseGLoad[c] : std::array<double, 3>{0.0, 0.0, -1.0};
+}
+
+std::array<double, 3> massForce(const GenerateSetup& s, const FeatureMass& m, size_t c) {
+    const auto gl = caseGLoadOf(s, c);
+    const double k = m.grams * 1e-3 * kStandardGravity; // N per g of load
+    return {k * gl[0], k * gl[1], k * gl[2]};
+}
+
+std::array<double, 3> massCentre(const GenerateSetup& s, const FeatureMass& m) {
+    const Feature& f = s.features.at(m.feature);
+    return {f.pos[0] + m.offset[0], f.pos[1] + m.offset[1], f.pos[2] + m.offset[2]};
+}
+
+void distributeLoad(const std::vector<std::array<double, 3>>& pts, const double F[3], const double M[3], const double about[3],
+                    std::vector<std::array<double, 3>>& out) {
+    const size_t n = pts.size();
+    out.assign(n, {0.0, 0.0, 0.0});
+    if (n == 0) throw std::runtime_error("distributeLoad: no points");
+    V c{0, 0, 0};
+    for (const auto& p : pts) c = c + (1.0 / double(n)) * V{p[0], p[1], p[2]};
+    // Moment the nodal forces must have about the centroid.
+    const V rhs = vec(M) + cross(vec(about) - c, vec(F));
+    V b{0, 0, 0};
+    if (dot(rhs, rhs) > 0) {
+        double J[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+        for (const auto& p : pts) {
+            const double r[3] = {p[0] - c.x, p[1] - c.y, p[2] - c.z};
+            const double r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) J[i][j] += (i == j ? r2 : 0.0) - r[i] * r[j];
+        }
+        auto det3 = [](const double A[3][3]) {
+            return A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+                   A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+        };
+        const double det = det3(J);
+        const double tr = J[0][0] + J[1][1] + J[2][2];
+        if (!(tr > 0) || std::abs(det) <= 1e-9 * tr * tr * tr) throw std::runtime_error("distributeLoad: points are collinear; a moment cannot be applied");
+        const double R[3] = {rhs.x, rhs.y, rhs.z};
+        double x[3];
+        for (int col = 0; col < 3; ++col) { // Cramer's rule
+            double A[3][3];
+            for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) A[i][j] = j == col ? R[i] : J[i][j];
+            x[col] = det3(A) / det;
+        }
+        b = {x[0], x[1], x[2]};
+    }
+    for (size_t k = 0; k < n; ++k) {
+        const V r = V{pts[k][0], pts[k][1], pts[k][2]} - c;
+        const V fk = (1.0 / double(n)) * vec(F) + cross(b, r);
+        out[k] = {fk.x, fk.y, fk.z};
+    }
+}
 
 GenerateModel buildGenerated(const GenerateSetup& s) {
     validate(s);
@@ -354,6 +412,19 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
     out.interfaceNodes.resize(iface.size());
     for (size_t q = 0; q < iface.size(); ++q) out.interfaceNodes[q] = iface[q].size();
 
+    // Interface node coordinates, for distributing forces, torques and mass loads.
+    std::vector<std::vector<std::array<double, 3>>> ipts(iface.size());
+    for (size_t q = 0; q < iface.size(); ++q)
+        for (uint32_t n : iface[q]) {
+            const size_t sx = size_t(g.nx) + 1, sy = size_t(g.ny) + 1;
+            const size_t ni = n % sx, nj = (n / sx) % sy, nk = n / (sx * sy);
+            ipts[q].push_back({g.origin[0] + double(ni) * g.h, g.origin[1] + double(nj) * g.h, g.origin[2] + double(nk) * g.h});
+        }
+    auto centroid = [&](int q) {
+        std::array<double, 3> c{0, 0, 0};
+        for (const auto& p : ipts[q]) for (int a = 0; a < 3; ++a) c[a] += p[a] / double(ipts[q].size());
+        return c;
+    };
     for (size_t c = 0; c < s.caseNames.size(); ++c) {
         LoadCase lc;
         lc.name = s.caseNames[c];
@@ -361,16 +432,38 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
         lc.enabled = s.caseEnabled[c] != 0;
         lc.fixed.assign(nn, 0);
         std::vector<double> f(3 * nn, 0.0);
+        auto apply = [&](int q, const double F[3], const double M[3], const double about[3], const std::string& what) {
+            std::vector<std::array<double, 3>> nf;
+            try {
+                distributeLoad(ipts[q], F, M, about, nf);
+            } catch (const std::exception&) {
+                throw std::runtime_error(fmt("generate: %s on '%s' cannot be applied: the feature's hole wall or face is a single row of nodes "
+                                             "at this voxel size, which cannot take a moment. Use a smaller voxel size.", what.c_str(), s.features[q].name.c_str()));
+            }
+            for (size_t k = 0; k < iface[q].size(); ++k)
+                for (int a = 0; a < 3; ++a) f[3 * size_t(iface[q][k]) + a] += nf[k][a];
+        };
+        const double zero[3] = {0, 0, 0};
         for (const FeatureLoad& l : s.loads) {
             if (l.loadCase != int(c)) continue;
             const auto& nodes = iface[l.feature];
             if (l.kind == FeatureLoad::Support) {
                 const uint8_t bits = uint8_t((l.fix[0] ? FixX : 0) | (l.fix[1] ? FixY : 0) | (l.fix[2] ? FixZ : 0));
                 for (uint32_t n : nodes) lc.fixed[n] |= bits;
+            } else if (l.kind == FeatureLoad::Force) {
+                if (l.force[0] == 0 && l.force[1] == 0 && l.force[2] == 0) continue;
+                const auto ctr = centroid(l.feature);
+                apply(l.feature, l.force, zero, ctr.data(), "a force");
             } else {
-                for (uint32_t n : nodes)
-                    for (int a = 0; a < 3; ++a) f[3 * size_t(n) + a] += l.force[a] / double(nodes.size());
+                if (l.torque[0] == 0 && l.torque[1] == 0 && l.torque[2] == 0) continue;
+                apply(l.feature, zero, l.torque, zero, "a torque");
             }
+        }
+        for (const FeatureMass& m : s.masses) {
+            const auto F = massForce(s, m, c);
+            if (F[0] == 0 && F[1] == 0 && F[2] == 0) continue;
+            const auto P = massCentre(s, m);
+            apply(m.feature, F.data(), zero, P.data(), "mass '" + m.name + "'");
         }
         for (size_t d = 0; d < f.size(); ++d) if (f[d] != 0) lc.load.emplace_back(uint32_t(d), f[d]);
         p.cases.push_back(std::move(lc));
@@ -561,14 +654,22 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
         {
             double blo[3] = {1e300, 1e300, 1e300}, bhi[3] = {-1e300, -1e300, -1e300};
             featureBounds(f, blo, bhi);
-            std::vector<uint8_t> cut(s.features.size(), 0);
+            std::vector<uint8_t> cut(s.features.size(), 0), inKo(s.keepOuts.size(), 0);
             const int N = 12;
             for (int k = 0; k <= N; ++k) for (int j = 0; j <= N; ++j) for (int i = 0; i <= N; ++i) {
                 const double pt[3] = {blo[0] + (bhi[0] - blo[0]) * i / N, blo[1] + (bhi[1] - blo[1]) * j / N, blo[2] + (bhi[2] - blo[2]) * k / N};
                 if (featureSolidSdf(f, pt) >= 0 || featureVoidSdf(f, pt) < 0) continue; // not this feature's material
                 for (size_t r = 0; r < s.features.size(); ++r)
                     if (r != q && featureVoidSdf(s.features[r], pt) < 0) cut[r] = 1;
+                for (size_t r = 0; r < s.keepOuts.size(); ++r)
+                    if (keepOutSdf(s.keepOuts[r], pt) < 0) inKo[r] = 1;
             }
+            // (Tested on the feature's material, not its centre: a bolt pattern's centre is empty.)
+            for (size_t r = 0; r < s.keepOuts.size(); ++r)
+                if (inKo[r])
+                    out.push_back(issue(Issue::Warning, fmt("Keep-out '%s' cuts into '%s'", s.keepOuts[r].name.c_str(), f.name.c_str()),
+                                        "Keep-outs win over features: the part of the feature inside the keep-out is left out.",
+                                        {"Move or shrink the keep-out, or move the feature."}, 2));
             for (size_t r = 0; r < s.features.size(); ++r)
                 if (cut[r])
                     out.push_back(issue(Issue::Warning, fmt("The clear zone of '%s' cuts through '%s'", s.features[r].name.c_str(), f.name.c_str()),
@@ -576,10 +677,14 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
                                         "through this feature.",
                                         {"Move one of the features so the bolt path misses the other, or untick 'keep clear' on '" + s.features[r].name + "'."}, 1));
         }
-        for (const KeepOut& k : s.keepOuts)
-            if (keepOutSdf(k, f.pos) < 0)
-                out.push_back(issue(Issue::Warning, fmt("'%s' lies inside keep-out '%s'", f.name.c_str(), k.name.c_str()), "",
-                                    {"Move the feature or the keep-out."}, 2));
+    }
+
+    for (const FeatureMass& m : s.masses) {
+        if (m.feature < 0 || m.feature >= int(s.features.size()))
+            out.push_back(issue(Issue::Error, fmt("Mass '%s' is not attached to a feature", m.name.c_str()), "", {"Delete the mass and add it again on a feature."}, 1));
+        else if (!(m.grams > 0))
+            out.push_back(issue(Issue::Error, fmt("Mass '%s' has no weight", m.name.c_str()), "",
+                                {fmt("Enter its mass in grams on feature '%s' in step 1, or delete it.", s.features[m.feature].name.c_str())}, 1));
     }
 
     int enabled = 0;
@@ -599,10 +704,16 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
                 const int bits = (l.fix[0] ? 1 : 0) | (l.fix[1] ? 2 : 0) | (l.fix[2] ? 4 : 0);
                 axes |= bits;
                 featFix[l.feature] |= bits;
-            } else if (l.force[0] != 0 || l.force[1] != 0 || l.force[2] != 0) {
+            } else if ((l.kind == FeatureLoad::Force && (l.force[0] != 0 || l.force[1] != 0 || l.force[2] != 0)) ||
+                       (l.kind == FeatureLoad::Torque && (l.torque[0] != 0 || l.torque[1] != 0 || l.torque[2] != 0))) {
                 ++nLoad;
                 loadFeat.push_back(l.feature);
             }
+        }
+        for (const FeatureMass& m : s.masses) {
+            if (m.feature < 0 || m.feature >= int(s.features.size())) continue;
+            const auto F = massForce(s, m, c);
+            if (F[0] != 0 || F[1] != 0 || F[2] != 0) { ++nLoad; loadFeat.push_back(m.feature); }
         }
         const std::string multi = s.caseNames.size() > 1 ? " Make sure " + name + " is the active load case (the dot in step 3)." : "";
         if (nSup == 0)
@@ -619,13 +730,14 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
         if (nLoad == 0)
             out.push_back(issue(Issue::Error, "No load acts in " + name,
                                 "The part is made stiff against its loads; without one there is nothing to design for.",
-                                {"Select the feature the load acts on and enter the force (N) under 'In the active load case'." + multi}, 3, int(c)));
+                                {"Select the feature the load acts on and enter the force (N) or torque (N mm) under 'In load case ...'." + multi,
+                                 "Or attach a mass (motor, battery) to a feature in step 1; the load case's g-load (step 3) then pushes on it."}, 3, int(c)));
         else {
             bool all = true;
             for (int f : loadFeat) all = all && featFix.count(f) && featFix[f] == 7;
             if (all)
                 out.push_back(issue(Issue::Error, "The load in " + name + " acts only on fixed features",
-                                    "A force on a fixed feature goes straight into the support.",
+                                    "A force, torque or mass on a fixed feature goes straight into the support.",
                                     {"Put the load on a feature that is not a support."}, 3, int(c)));
         }
     }
@@ -718,11 +830,15 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
     for (const KeepOut& k : s.keepOuts)
         j["keep_outs"].push_back({{"name", k.name}, {"kind", k.kind == KeepOutKind::Box ? "box" : k.kind == KeepOutKind::Cylinder ? "cylinder" : "sphere"},
                                   {"pos_mm", v3(k.pos)}, {"axis", v3(k.axis)}, {"angle_deg", k.angleDeg}, {"size_a_mm", k.sizeA}, {"size_b_mm", k.sizeB}, {"size_c_mm", k.sizeC}});
-    for (size_t c = 0; c < s.caseNames.size(); ++c)
-        j["load_cases"].push_back({{"name", s.caseNames[c]}, {"weight", s.caseWeights[c]}, {"enabled", s.caseEnabled[c] != 0}});
+    for (size_t c = 0; c < s.caseNames.size(); ++c) {
+        const auto gl = caseGLoadOf(s, c);
+        j["load_cases"].push_back({{"name", s.caseNames[c]}, {"weight", s.caseWeights[c]}, {"enabled", s.caseEnabled[c] != 0}, {"g_load", v3(gl.data())}});
+    }
     for (const FeatureLoad& l : s.loads)
-        j["loads"].push_back({{"kind", l.kind == FeatureLoad::Support ? "support" : "force"}, {"feature", l.feature}, {"load_case", l.loadCase},
-                              {"fix", {l.fix[0], l.fix[1], l.fix[2]}}, {"force_N", v3(l.force)}});
+        j["loads"].push_back({{"kind", l.kind == FeatureLoad::Support ? "support" : l.kind == FeatureLoad::Torque ? "torque" : "force"}, {"feature", l.feature},
+                              {"load_case", l.loadCase}, {"fix", {l.fix[0], l.fix[1], l.fix[2]}}, {"force_N", v3(l.force)}, {"torque_Nmm", v3(l.torque)}});
+    for (const FeatureMass& m : s.masses)
+        j["masses"].push_back({{"name", m.name}, {"feature", m.feature}, {"mass_g", m.grams}, {"offset_mm", v3(m.offset)}});
     const OptSettings& o = s.settings;
     j["settings"] = {{"volfrac", o.volfrac}, {"rmin_mm", o.rmin}, {"max_iter", o.maxIter}, {"stress_constraint", o.stressConstraint},
                      {"stress_limit_MPa", o.stressLimit}, {"formulation", o.formulation == Formulation::MinVolume ? "min_volume" : "min_compliance"},
@@ -775,22 +891,36 @@ GenerateSetup loadGenerate(const std::string& path) {
             s.keepOuts.push_back(k);
         }
     if (j.contains("load_cases")) {
-        s.caseNames.clear(); s.caseWeights.clear(); s.caseEnabled.clear();
+        s.caseNames.clear(); s.caseWeights.clear(); s.caseEnabled.clear(); s.caseGLoad.clear();
         for (const json& jc : j["load_cases"]) {
             s.caseNames.push_back(jc.value("name", "Load case"));
             s.caseWeights.push_back(jc.value("weight", 1.0));
             s.caseEnabled.push_back(jc.value("enabled", true) ? 1 : 0);
+            double gl[3] = {0, 0, -1};
+            r3(jc, "g_load", gl);
+            s.caseGLoad.push_back({gl[0], gl[1], gl[2]});
         }
     }
     if (j.contains("loads"))
         for (const json& jl : j["loads"]) {
             FeatureLoad l;
-            l.kind = jl.value("kind", "force") == "support" ? FeatureLoad::Support : FeatureLoad::Force;
+            const std::string kind = jl.value("kind", "force");
+            l.kind = kind == "support" ? FeatureLoad::Support : kind == "torque" ? FeatureLoad::Torque : FeatureLoad::Force;
             l.feature = jl.value("feature", 0);
             l.loadCase = jl.value("load_case", 0);
             if (jl.contains("fix")) for (int a = 0; a < 3; ++a) l.fix[a] = jl["fix"][a];
             r3(jl, "force_N", l.force);
+            r3(jl, "torque_Nmm", l.torque);
             s.loads.push_back(l);
+        }
+    if (j.contains("masses"))
+        for (const json& jm : j["masses"]) {
+            FeatureMass m;
+            m.name = jm.value("name", "Mass");
+            m.feature = jm.value("feature", 0);
+            m.grams = jm.value("mass_g", 0.0);
+            r3(jm, "offset_mm", m.offset);
+            s.masses.push_back(m);
         }
     if (j.contains("settings")) {
         const json& o = j["settings"];

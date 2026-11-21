@@ -183,7 +183,13 @@ screen. From the command line:
 ```bat
 build\topopt_cli generate --example out\my_part.generate.json
 build\topopt_cli generate samples\wall_bracket.generate.json --export out\wall_bracket.stl
+build\topopt_cli generate samples\motor_arm.generate.json --export out\motor_arm.stl
 ```
+
+Loads on a feature: a force (N), a torque (N mm), and masses (g, with the
+offset of their centre); each load case has a g-load (default 0 0 -1, one g
+down) that pushes the masses. `samples/motor_arm.generate.json` uses all
+three.
 
 Options: `--h <mm>` voxel size, `--upsample <n>` export resolution (voxel
 size / n, default 2), `--smooth <n>` smoothing passes, plus the run options

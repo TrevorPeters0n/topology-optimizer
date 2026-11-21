@@ -1137,3 +1137,41 @@ converges in 179 iterations (37 s), 20.7 g, watertight STL, final-part safety
 factor 3.07. In the app the same run took 179 iterations and showed the
 stress view on the exported surface.
 
+## Generate a part: phase 2 (torques, masses under g-loads)
+
+Loads on features are now a force, a torque (N mm, any axis; "about the
+feature axis" button) or masses (grams, with an offset of their centre) that
+every load case pushes with its own g-load (THEORY 17.6). Forces, torques and
+mass loads are spread over the feature's interface as the smallest nodal
+forces with exactly the requested resultant force and moment. Project files
+store `torque_Nmm`, `masses` and per-case `g_load`; old files load unchanged
+(g-load defaults to 1 g down). The app draws torques as orange arcs and masses
+as a cross with an arrow along the g-load.
+
+`tests/test_generate_loads.cpp` (tolerances fixed beforehand, none revised):
+
+| | measured | criterion |
+|---|---:|---|
+| distributeLoad, 57 random points: force / moment error | 1.1e-16 / 1.9e-16 | 1e-9 |
+| torque on a hole: net force; moment about two points | 2.0e-13; 1.3e-12, 2.2e-13 | 1e-9 |
+| offset mass, two g-loads: force; moment about the mass | <= 1.3e-13; <= 8.3e-14 | 1e-9 |
+| end torque, pure bending, vs M L / (E I) | -0.37 % | 2 % |
+| end torque, torsion, vs T L / (G beta a^4) | -0.60 % | 3 % |
+| project file, checks (mass-only and torque-only cases count as loaded; 0 g and zero g-load reported) | as expected | exact |
+
+Finding: the motor-arm sample showed a false "Motor mount lies inside keep-out"
+warning: the check tested the feature's centre point, which for a bolt pattern
+is empty. It now samples the feature's material (as the bolt-path check does);
+regression test added.
+
+Example (`samples/motor_arm.generate.json`: two frame bolts, a 16 x 19 motor
+mount 80 mm out with a shaft keep-out, case "Full thrust" 12 N up plus
+150 N mm motor torque, case "Hard landing" 8 g on a 32 g motor and 5 g
+propeller above the mount; PLA, 20 %, 0.75 mm voxels): 173 iterations
+(100 s), 11.3 g, watertight, final-part safety factor 4.81; no exported
+vertex inside the shaft keep-out (closest 3.998 mm from the axis, radius
+4 mm). The export encloses 10.5 % less volume than the optimized field and
+is 16 % more compliant (reported by the final-part check). Not investigated
+yet; a likely cause is that thin members (1.5 mm filter radius at 0.75 mm
+voxels) carry much grey material that the 0.5 iso level cuts away. The
+loads are not involved: the field-to-export comparison uses the same loads.

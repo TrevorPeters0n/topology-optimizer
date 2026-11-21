@@ -1112,5 +1112,39 @@ to 3.6° (normals vs the true surface) without shrinking it. It cannot turn a
 member that the voxel model resolves as a polygon into a cylinder; finer
 voxels and a larger filter radius (thicker, rounder members) do that.
 
-Not yet in phase 1: torques and masses under g-loads (phase 2), free bodies
-(phase 3), deflection limits (phase 4), shape rules (phases 5-6).
+### 17.6 Torques and masses under g-loads (phase 2)
+
+**Distributing a force and moment over an interface.** A load on a feature is
+a resultant force `F` and moment `M` about a point `p`. With the interface
+nodes `x_n` (n = 1..N), their centroid `c` and `r_n = x_n − c`, the nodal
+forces are the smallest ones (least `Σ|f_n|²`) with exactly that resultant:
+
+    f_n = F/N + b × r_n,    J b = M + (p − c) × F,    J = Σ (|r_n|² I − r_n r_nᵀ)
+
+(Lagrange conditions of the constrained least-squares problem; `Σ r_n = 0`
+decouples force and moment). `J` is the polar "inertia" of the node set; it is
+singular only if the nodes are collinear, which is refused with a message.
+This is a distributing coupling (as RBE3 in commercial codes): it imposes the
+resultant without stiffening the feature.
+
+- **Force:** `p = c`, `M = 0`, so `f_n = F/N` (uniform, as in phase 1).
+- **Torque:** `F = 0`: a pure couple, tangential forces growing with the
+  distance from the centroid; the moment is the same about any point.
+- **Mass `m` with g-load `n` (in g) in a load case:** `F = m g₀ n`
+  (g₀ = 9.80665 m/s²) acting at the mass's centre `p` = feature centre +
+  offset, so an offset mass also twists the feature. Masses belong to the part
+  (all load cases); each load case has its own g-load (default (0, 0, −1):
+  resting under gravity; e.g. (0, 0, −5) for a hard landing). The g-load is
+  the apparent gravity: acceleration of the part `a` gives `n = g − a` in g.
+  Only translation is modelled; angular acceleration and the part's own
+  weight are not (phase 3 handles free bodies; self-weight is a later step).
+
+Validation (`tests/test_generate_loads.cpp`): resultant force and moment
+exact to ~1e-13 relative for random point sets, a torque on a hole and an
+offset mass under two g-loads; an end torque on a 10 × 10 × 80 mm voxel beam
+(12 voxels across) gives a bending rotation 0.37 % below `M L / (E I)` and a
+twist 0.60 % below Saint-Venant's `T L / (G β a⁴)` (β = 0.140577), both
+measured between sections 20 and 60 mm from the clamp.
+
+Not yet: free bodies (phase 3), deflection limits (phase 4), shape rules
+(phases 5-6).

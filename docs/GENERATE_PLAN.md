@@ -145,7 +145,7 @@ THEORY/MILESTONES.
    Tests: voxel volumes of each primitive vs analytic; exported hole radius
    (as `test_surface_stress` part 3); load resultants exact; a bracket between
    two bolt patterns generates and verifies.
-2. **Torques and masses under g-loads.**
+2. **Torques and masses under g-loads.** *(Done 2026-11-20: THEORY 17.6, MILESTONES, `tests/test_generate_loads.cpp`.)*
    Tests: resultant force and moment of each load exact; torque gives zero net
    force; a cantilever under end torque vs beam theory.
 3. **Free bodies (inertia relief) and the reference feature.**

@@ -396,6 +396,21 @@ void pushLine(std::vector<gfx::Vertex>& v, const double a[3], const double b[3],
 const float kColDefault[3] = {0.62f, 0.70f, 0.80f}, kColSelected[3] = {1.00f, 0.85f, 0.20f}, kColSupport[3] = {0.25f, 0.45f, 0.95f},
             kColForce[3] = {0.95f, 0.30f, 0.25f}, kColSolid[3] = {0.30f, 0.75f, 0.40f}, kColVoid[3] = {0.70f, 0.40f, 0.85f};
 
+// Whether feature q is loaded in load case lc (a force, a torque, or a mass with a non-zero g-load).
+bool featureLoaded(const App& app, int q, int lc) {
+    for (const FeatureLoad& l : app.gen.loads) {
+        if (l.feature != q || l.loadCase != lc) continue;
+        if (l.kind == FeatureLoad::Force && (l.force[0] != 0 || l.force[1] != 0 || l.force[2] != 0)) return true;
+        if (l.kind == FeatureLoad::Torque && (l.torque[0] != 0 || l.torque[1] != 0 || l.torque[2] != 0)) return true;
+    }
+    for (const FeatureMass& m : app.gen.masses) {
+        if (m.feature != q || !(m.grams > 0)) continue;
+        const auto gl = caseGLoadOf(app.gen, size_t(lc));
+        if (gl[0] != 0 || gl[1] != 0 || gl[2] != 0) return true;
+    }
+    return false;
+}
+
 // Colours: selection > force > support (of the active load case) > keep-solid > keep-void.
 void faceColours(const App& app, std::vector<const float*>& col) {
     col.assign(app.mesh.numFaces, kColDefault);
@@ -403,9 +418,8 @@ void faceColours(const App& app, std::vector<const float*>& col) {
         // Faces are features: supports of the active load case blue, loaded ones red, selected yellow.
         for (const FeatureLoad& l : app.gen.loads)
             if (l.loadCase == app.activeCase && l.kind == FeatureLoad::Support && l.feature < int(col.size())) col[l.feature] = kColSupport;
-        for (const FeatureLoad& l : app.gen.loads)
-            if (l.loadCase == app.activeCase && l.kind == FeatureLoad::Force && l.feature < int(col.size()) &&
-                (l.force[0] != 0 || l.force[1] != 0 || l.force[2] != 0)) col[l.feature] = kColForce;
+        for (int q = 0; q < int(col.size()) && q < int(app.gen.features.size()); ++q)
+            if (featureLoaded(app, q, app.activeCase)) col[q] = kColForce;
         if (app.selFeature >= 0 && app.selFeature < int(col.size())) col[app.selFeature] = kColSelected;
         return;
     }
@@ -457,7 +471,8 @@ void buildMeshBuffers(App& app) {
     // Glyphs for the active load case: an arrow per force (pointing along the force, tip at the
     // face centroid) and short pins along the normal on supported faces.
     const double L = 0.18 * app.diag;
-    auto arrow = [&](const double c[3], const double dir[3]) {
+    auto arrow = [&](const double c[3], const double dir[3], const float* rgb = nullptr) {
+        const float cr = rgb ? rgb[0] : 1.0f, cg = rgb ? rgb[1] : 0.25f, cb = rgb ? rgb[2] : 0.2f;
         double d[3] = {dir[0], dir[1], dir[2]};
         const double l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         if (l == 0) return;
@@ -468,18 +483,72 @@ void buildMeshBuffers(App& app) {
         for (double& x : sv) x /= sl;
         const double t2[3] = {d[1] * sv[2] - d[2] * sv[1], d[2] * sv[0] - d[0] * sv[2], d[0] * sv[1] - d[1] * sv[0]};
         const double tail[3] = {c[0] - L * d[0], c[1] - L * d[1], c[2] - L * d[2]};
-        pushLine(glyph, tail, c, 1.0f, 0.25f, 0.2f);
+        pushLine(glyph, tail, c, cr, cg, cb);
         for (int k = 0; k < 4; ++k) {
             const double sx = (k < 2 ? (k == 0 ? 1 : -1) : 0), tx = (k >= 2 ? (k == 2 ? 1 : -1) : 0);
             double hh[3];
             for (int a = 0; a < 3; ++a) hh[a] = c[a] - 0.25 * L * d[a] + 0.08 * L * (sx * sv[a] + tx * t2[a]);
-            pushLine(glyph, hh, c, 1.0f, 0.25f, 0.2f);
+            pushLine(glyph, hh, c, cr, cg, cb);
         }
     };
-    if (app.genMode)
-        for (const FeatureLoad& l : app.gen.loads)
-            if (l.loadCase == app.activeCase && l.kind == FeatureLoad::Force && l.feature >= 0 && l.feature < int(app.gen.features.size()))
-                arrow(app.gen.features[l.feature].pos, l.force);
+    // A torque: a 3/4 circle about the torque vector (right-hand rule) with an arrow head.
+    auto torqueArc = [&](const double c[3], const double T[3]) {
+        const double l = std::sqrt(T[0] * T[0] + T[1] * T[1] + T[2] * T[2]);
+        if (l == 0) return;
+        const double w[3] = {T[0] / l, T[1] / l, T[2] / l};
+        double u[3] = {w[1], -w[0], 0};
+        if (std::abs(w[2]) > 0.9) { u[0] = 1; u[1] = 0; u[2] = 0; u[0] -= w[0] * w[0]; u[1] -= w[0] * w[1]; u[2] -= w[0] * w[2]; }
+        const double ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        for (double& x : u) x /= ul;
+        const double v[3] = {w[1] * u[2] - w[2] * u[1], w[2] * u[0] - w[0] * u[2], w[0] * u[1] - w[1] * u[0]};
+        const double R = 0.35 * L;
+        const int N = 24;
+        auto at = [&](double t, double* p) { for (int a = 0; a < 3; ++a) p[a] = c[a] + R * (std::cos(t) * u[a] + std::sin(t) * v[a]); };
+        const double end = 1.5 * 3.14159265358979;
+        for (int k = 0; k < N; ++k) {
+            double p0[3], p1[3];
+            at(end * k / N, p0); at(end * (k + 1) / N, p1);
+            pushLine(glyph, p0, p1, 1.0f, 0.55f, 0.15f);
+        }
+        double tip[3];
+        at(end, tip);
+        // tangent at the end: -sin u + cos v; head lines go back along it, spread along w and radially
+        for (int k = 0; k < 2; ++k) {
+            double h[3];
+            for (int a = 0; a < 3; ++a) {
+                const double tan = -std::sin(end) * u[a] + std::cos(end) * v[a];
+                const double rad = std::cos(end) * u[a] + std::sin(end) * v[a];
+                h[a] = tip[a] - 0.12 * L * tan + (k ? 0.06 : -0.06) * L * rad;
+            }
+            pushLine(glyph, h, tip, 1.0f, 0.55f, 0.15f);
+        }
+        const double axTip[3] = {c[0] + 0.5 * L * w[0], c[1] + 0.5 * L * w[1], c[2] + 0.5 * L * w[2]};
+        pushLine(glyph, c, axTip, 1.0f, 0.55f, 0.15f);
+    };
+    if (app.genMode) {
+        for (const FeatureLoad& l : app.gen.loads) {
+            if (l.loadCase != app.activeCase || l.feature < 0 || l.feature >= int(app.gen.features.size())) continue;
+            if (l.kind == FeatureLoad::Force) arrow(app.gen.features[l.feature].pos, l.force);
+            else if (l.kind == FeatureLoad::Torque) torqueArc(app.gen.features[l.feature].pos, l.torque);
+        }
+        // Masses: a small cross at the centre of mass and an arrow along the g-load.
+        static const float kMassCol[3] = {1.0f, 0.75f, 0.2f};
+        for (const FeatureMass& m : app.gen.masses) {
+            if (m.feature < 0 || m.feature >= int(app.gen.features.size())) continue;
+            const auto P = massCentre(app.gen, m);
+            for (int a = 0; a < 3; ++a) {
+                double p0[3] = {P[0], P[1], P[2]}, p1[3] = {P[0], P[1], P[2]};
+                p0[a] -= 0.06 * L; p1[a] += 0.06 * L;
+                pushLine(glyph, p0, p1, kMassCol[0], kMassCol[1], kMassCol[2]);
+            }
+            const auto F = massForce(app.gen, m, size_t(app.activeCase));
+            if (F[0] != 0 || F[1] != 0 || F[2] != 0) {
+                const double l = std::sqrt(F[0] * F[0] + F[1] * F[1] + F[2] * F[2]);
+                const double tipP[3] = {P[0] + L * F[0] / l, P[1] + L * F[1] / l, P[2] + L * F[2] / l};
+                arrow(tipP, F.data(), kMassCol);
+            }
+        }
+    }
     for (const SetupItem& it : app.items) {
         if (it.loadCase != app.activeCase) continue;
         if (it.kind == ItemKind::Force) {
@@ -564,6 +633,7 @@ GenerateSetup currentGen(const App& app) {
     g.smoothIters = app.smoothIters;
     g.caseNames.clear(); g.caseWeights.clear(); g.caseEnabled.clear();
     for (const auto& c : app.cases) { g.caseNames.push_back(c.name); g.caseWeights.push_back(c.weight); g.caseEnabled.push_back(c.enabled ? 1 : 0); }
+    g.caseGLoad.resize(app.cases.size(), {0.0, 0.0, -1.0});
     return g;
 }
 
@@ -585,9 +655,15 @@ std::string genSignature(const App& app, bool geometryOnly) {
     sg += b;
     if (geometryOnly) return sg;
     for (const FeatureLoad& l : app.gen.loads) {
-        std::snprintf(b, sizeof b, "L%d,%d,%d,%d%d%d,%g,%g,%g;", int(l.kind), l.feature, l.loadCase, l.fix[0], l.fix[1], l.fix[2], l.force[0], l.force[1], l.force[2]);
+        std::snprintf(b, sizeof b, "L%d,%d,%d,%d%d%d,%g,%g,%g,%g,%g,%g;", int(l.kind), l.feature, l.loadCase, l.fix[0], l.fix[1], l.fix[2], l.force[0], l.force[1],
+                      l.force[2], l.torque[0], l.torque[1], l.torque[2]);
         sg += b;
     }
+    for (const FeatureMass& m : app.gen.masses) {
+        std::snprintf(b, sizeof b, "M%d,%g;", m.feature, m.grams);
+        sg += b; add3(m.offset);
+    }
+    for (const auto& gl : app.gen.caseGLoad) add3(gl.data());
     std::snprintf(b, sizeof b, "|%d|%d|%d", app.activeCase, app.selFeature, app.selKeepOut);
     sg += b;
     return sg;
@@ -852,7 +928,14 @@ void refreshFaces(App& app) {
     app.selection.clear();
 }
 
+void loadProject(App& app, const std::string& file);
 void loadFile(App& app, const std::string& path, bool keepItems = false) {
+    // A project file (optimize or generate) picked where a part was expected: open it as a project.
+    {
+        std::string ext = std::filesystem::path(path).extension().string();
+        for (char& ch : ext) ch = char(std::tolower((unsigned char)ch));
+        if (ext == ".json") { loadProject(app, path); return; }
+    }
     try {
         TriMesh m = loadMesh(path);
         leaveGenerate(app);
@@ -1333,8 +1416,8 @@ void drawNextStep(App& app) {
         for (const FeatureLoad& l : app.gen.loads) {
             if (l.loadCase != app.activeCase) continue;
             sup = sup || l.kind == FeatureLoad::Support;
-            load = load || (l.kind == FeatureLoad::Force && (l.force[0] != 0 || l.force[1] != 0 || l.force[2] != 0));
         }
+        for (int q = 0; q < int(app.gen.features.size()); ++q) load = load || featureLoaded(app, q, app.activeCase);
         const std::string lc = app.cases.empty() ? std::string() : "'" + app.cases[app.activeCase].name + "'";
         const Issue* firstErr = nullptr;
         for (const Issue* i : currentIssues(app)) if (i->level == Issue::Error) { firstErr = i; break; }
@@ -1468,6 +1551,13 @@ void removeFeature(App& app, int q) {
         keep.push_back(l);
     }
     app.gen.loads = keep;
+    std::vector<FeatureMass> keepM;
+    for (FeatureMass m : app.gen.masses) {
+        if (m.feature == q) continue;
+        if (m.feature > q) --m.feature;
+        keepM.push_back(m);
+    }
+    app.gen.masses = keepM;
     app.selFeature = app.gen.features.empty() ? -1 : std::min(q, int(app.gen.features.size()) - 1);
 }
 
@@ -1558,7 +1648,70 @@ void drawFeatureEditor(App& app, Feature& f, int q) {
                                         return l.feature == q && l.loadCase == lc && l.kind == FeatureLoad::Force; }), app.gen.loads.end());
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Total force on this feature (Fx, Fy, Fz in newtons; 10 N is about 1 kg).\nIt is spread over the hole wall / face.");
+        FeatureLoad* tl = findLoad(app, q, lc, FeatureLoad::Torque);
+        double T[3] = {0, 0, 0};
+        if (tl) for (int a = 0; a < 3; ++a) T[a] = tl->torque[a];
+        ImGui::SetNextItemWidth(S(230));
+        if (ImGui::InputScalarN("torque [N mm]", ImGuiDataType_Double, T, 3, nullptr, nullptr, "%.4g")) {
+            if (!tl) { FeatureLoad l; l.kind = FeatureLoad::Torque; l.feature = q; l.loadCase = lc; app.gen.loads.push_back(l); tl = &app.gen.loads.back(); }
+            for (int a = 0; a < 3; ++a) tl->torque[a] = T[a];
+            if (T[0] == 0 && T[1] == 0 && T[2] == 0)
+                app.gen.loads.erase(std::remove_if(app.gen.loads.begin(), app.gen.loads.end(), [&](const FeatureLoad& l) {
+                                        return l.feature == q && l.loadCase == lc && l.kind == FeatureLoad::Torque; }), app.gen.loads.end());
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Twisting moment on this feature about the X, Y and Z axes (newton-millimetres;\n1 N m = 1000 N mm), right-hand rule: "
+                              "thumb along the axis, fingers show the turn.\nE.g. a motor's reaction torque about its shaft. A pure twist: no net force.");
+        if (f.kind != FeatureKind::Tube && ImGui::SmallButton("about the feature axis")) {
+            const double l = std::sqrt(f.axis[0] * f.axis[0] + f.axis[1] * f.axis[1] + f.axis[2] * f.axis[2]);
+            const double mag = std::sqrt(T[0] * T[0] + T[1] * T[1] + T[2] * T[2]);
+            if (l > 0) {
+                if (!tl) { FeatureLoad nl; nl.kind = FeatureLoad::Torque; nl.feature = q; nl.loadCase = lc; app.gen.loads.push_back(nl); tl = &app.gen.loads.back(); }
+                for (int a = 0; a < 3; ++a) tl->torque[a] = (mag > 0 ? mag : 100.0) * f.axis[a] / l;
+            }
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Point the torque along this feature's axis (keeps its size; 100 N mm if none yet).");
     }
+
+    // Masses carried by this feature (in every load case; the case's g-load pushes them).
+    ImGui::SeparatorText("Masses carried here (all load cases)");
+    int removeMass = -1;
+    for (int mi = 0; mi < int(app.gen.masses.size()); ++mi) {
+        FeatureMass& m = app.gen.masses[mi];
+        if (m.feature != q) continue;
+        ImGui::PushID(5000 + mi);
+        char mn[64];
+        std::snprintf(mn, sizeof mn, "%s", m.name.c_str());
+        ImGui::SetNextItemWidth(S(110));
+        if (ImGui::InputText("##mname", mn, sizeof mn)) m.name = mn;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(S(80));
+        ImGui::InputDouble("g##grams", &m.grams, 0, 0, "%.4g");
+        m.grams = std::max(0.0, m.grams);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mass in grams (a 2306 motor ~ 32 g, a 4S 1500 mAh pack ~ 180 g).");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("x")) removeMass = mi;
+        input3("offset of its centre [mm]", m.offset);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where the mass's centre is, relative to the feature's centre.\nAn offset mass also twists the feature.");
+        if (!app.cases.empty()) {
+            const auto F = massForce(currentGen(app), m, size_t(app.activeCase));
+            ImGui::TextColored(col::muted, "  in '%s': %.3g N (%.3g, %.3g, %.3g)", app.cases[app.activeCase].name.c_str(),
+                               std::sqrt(F[0] * F[0] + F[1] * F[1] + F[2] * F[2]), F[0], F[1], F[2]);
+        }
+        ImGui::PopID();
+    }
+    if (removeMass >= 0) app.gen.masses.erase(app.gen.masses.begin() + removeMass);
+    if (ImGui::SmallButton("Add a mass")) {
+        FeatureMass m;
+        int n = 0;
+        for (const FeatureMass& o : app.gen.masses) n += o.feature == q;
+        m.name = n ? "Mass " + std::to_string(n + 1) : "Mass";
+        m.feature = q;
+        m.grams = 50;
+        app.gen.masses.push_back(m);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A motor, battery, camera... bolted to this feature. Each load case's g-load (step 3)\n"
+                                                  "decides how hard it pushes: 1 g down when resting, 5 g for a hard landing.");
     ImGui::Spacing();
     if (ImGui::SmallButton("Duplicate")) {
         Feature c = f;
@@ -1614,7 +1767,8 @@ void drawGenerateWindow(App& app, float height) {
             const Feature& f = app.gen.features[q];
             bool hasSup = false, hasLoad = false;
             for (const FeatureLoad& l : app.gen.loads)
-                if (l.feature == q && l.loadCase == app.activeCase) { hasSup = hasSup || l.kind == FeatureLoad::Support; hasLoad = hasLoad || l.kind == FeatureLoad::Force; }
+                if (l.feature == q && l.loadCase == app.activeCase) hasSup = hasSup || l.kind == FeatureLoad::Support;
+            hasLoad = featureLoaded(app, q, app.activeCase);
             char line[160];
             std::snprintf(line, sizeof line, "%s   (%s)%s%s##f%d", f.name.c_str(), featureKindName(f.kind), hasSup ? "   support" : "", hasLoad ? "   load" : "", q);
             if (ImGui::Selectable(line, app.selFeature == q)) { app.selFeature = q; app.selKeepOut = -1; }
@@ -1688,10 +1842,23 @@ void drawGenerateWindow(App& app, float height) {
             ImGui::InputDouble("weight", &app.cases[c].weight, 0, 0, "%.2f");
             ImGui::SameLine(); ImGui::Checkbox("on", &app.cases[c].enabled);
             if (app.cases.size() > 1) { ImGui::SameLine(); if (ImGui::SmallButton("x")) removeCase = c; }
+            if (!app.gen.masses.empty()) {
+                app.gen.caseGLoad.resize(app.cases.size(), {0.0, 0.0, -1.0});
+                ImGui::Indent(S(28));
+                ImGui::SetNextItemWidth(S(170));
+                ImGui::InputScalarN("g-load [g]", ImGuiDataType_Double, app.gen.caseGLoad[c].data(), 3, nullptr, nullptr, "%.3g");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Which way, and how hard in g, the masses are pushed in this load case (X, Y, Z).\n"
+                                      "Resting on a table (Z up): 0 0 -1.  Hard landing: 0 0 -5.  Sideways crash: 3 0 0.");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("1 g down")) app.gen.caseGLoad[c] = {0.0, 0.0, -1.0};
+                ImGui::Unindent(S(28));
+            }
             ImGui::PopID();
         }
         if (removeCase >= 0) {
             app.cases.erase(app.cases.begin() + removeCase);
+            if (removeCase < int(app.gen.caseGLoad.size())) app.gen.caseGLoad.erase(app.gen.caseGLoad.begin() + removeCase);
             std::vector<FeatureLoad> keep;
             for (FeatureLoad l : app.gen.loads) {
                 if (l.loadCase == removeCase) continue;
@@ -1705,7 +1872,8 @@ void drawGenerateWindow(App& app, float height) {
             app.cases.push_back(LoadCaseDef{"Load case " + std::to_string(app.cases.size() + 1), 1.0, true});
             app.activeCase = int(app.cases.size()) - 1;
         }
-        ImGui::TextDisabled("The dot marks the active case: the support and force\nfields of a feature edit that case.");
+        ImGui::TextDisabled(app.gen.masses.empty() ? "The dot marks the active case: the support, force and torque\nfields of a feature edit that case."
+                                                    : "The dot marks the active case: the support, force and torque\nfields of a feature edit that case. The g-load pushes the masses.");
         const auto& lib = materialLibrary();
         ImGui::SetNextItemWidth(S(200));
         if (ImGui::BeginCombo("material", app.material.name.c_str())) {

@@ -51,14 +51,30 @@ struct KeepOut {
 };
 
 // A support or a load on a feature, in one load case. Supports fix the feature's interface
-// (hole wall, pad face, tube or block body); forces are spread uniformly over it.
+// (hole wall, pad face, tube or block body). Forces and torques are spread over the interface as
+// the smallest nodal forces with exactly the given resultant force and moment (THEORY 17.6):
+// a force acts at the interface's centroid; a torque is a pure couple (zero net force).
 struct FeatureLoad {
-    enum Kind { Support, Force } kind = Force;
+    enum Kind { Support, Force, Torque } kind = Force;
     int feature = 0;
     int loadCase = 0;
     bool fix[3] = {true, true, true};
-    double force[3] = {0, 0, 0};  // [N], total
+    double force[3] = {0, 0, 0};  // [N], total (Force)
+    double torque[3] = {0, 0, 0}; // [N mm], moment vector (Torque); right-hand rule
 };
+
+// A mass the part carries (motor, battery, camera), attached to a feature. It exists in every
+// load case and is loaded there by that case's g-load: force = mass x 9.80665 m/s^2 x g-load,
+// acting at the mass's centre (feature centre + offset), so an offset mass also loads the
+// feature with a moment. The part's own weight is not included (docs/GENERATE_PLAN.md, Risks).
+struct FeatureMass {
+    std::string name = "Mass";
+    int feature = 0;
+    double grams = 0;
+    double offset[3] = {0, 0, 0}; // centre of mass relative to the feature's centre [mm]
+};
+
+constexpr double kStandardGravity = 9.80665; // [m/s^2]
 
 struct GenerateSetup {
     std::vector<Feature> features;
@@ -72,10 +88,28 @@ struct GenerateSetup {
     std::vector<double> caseWeights{1.0};
     std::vector<uint8_t> caseEnabled{1};
     std::vector<FeatureLoad> loads;
+    std::vector<FeatureMass> masses;
+    // Per load case: the g-load, i.e. the acceleration the masses feel, in units of g, pointing
+    // where they are pushed. Resting under gravity (z up): (0, 0, -1); a 5 g hard landing:
+    // (0, 0, -5). Missing entries count as (0, 0, -1).
+    std::vector<std::array<double, 3>> caseGLoad{{0.0, 0.0, -1.0}};
     OptSettings settings;
     int exportUpsample = 2;       // export at voxel size / this (smoother surface); 1 = voxel size
     int smoothIters = 10;         // Taubin passes on the generated (non-feature) surface
 };
+
+// The g-load of load case c (default (0, 0, -1) if not given).
+std::array<double, 3> caseGLoadOf(const GenerateSetup& s, size_t c);
+// The force [N] a mass feels in load case c, and the point it acts at [mm].
+std::array<double, 3> massForce(const GenerateSetup& s, const FeatureMass& m, size_t c);
+std::array<double, 3> massCentre(const GenerateSetup& s, const FeatureMass& m);
+
+// Nodal forces on a set of points with exactly the resultant force F and the moment M about
+// `about`: the least-squares (smallest sum of |f_n|^2) solution f_n = F/N + b x (x_n - c),
+// J b = M + (about - c) x F (c = centroid, J = sum |r|^2 I - r r^T). Adds to `out` (3 per point).
+// Throws std::runtime_error if the points are collinear and a moment is asked for.
+void distributeLoad(const std::vector<std::array<double, 3>>& pts, const double F[3], const double M[3], const double about[3],
+                    std::vector<std::array<double, 3>>& out);
 
 // Envelope box [mm] (feature bodies' bounding box plus the margins).
 void envelopeBox(const GenerateSetup& s, double lo[3], double hi[3]);
