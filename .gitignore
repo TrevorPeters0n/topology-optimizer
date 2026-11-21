@@ -7,3 +7,7 @@ vcpkg_installed/
 __pycache__/
 *.npy
 build-double/
+
+# test artifacts written to the working folder
+*.stl
+!samples/*.stl
