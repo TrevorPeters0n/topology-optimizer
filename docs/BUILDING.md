@@ -184,7 +184,24 @@ screen. From the command line:
 build\topopt_cli generate --example out\my_part.generate.json
 build\topopt_cli generate samples\wall_bracket.generate.json --export out\wall_bracket.stl
 build\topopt_cli generate samples\motor_arm.generate.json --export out\motor_arm.stl
+build\topopt_cli generate samples\quad_free.generate.json --export out\quad_free.stl
+build\topopt_cli generate samples\wall_bracket_light.generate.json --export out\wall_bracket_light.stl
+build\topopt_cli generate samples\quad_plate.generate.json --export out\quad_plate.stl
 ```
+
+Shape rules (`shape_rules` in the file, step 2 in the app): mirror planes,
+N-fold rotational symmetry, flat plate (2.5D). Printable without supports:
+`"overhang_dir": 0..5` (+X, -X, +Y, -Y, +Z, -Z) in the settings, e.g.
+`samples/wall_bracket_printable.generate.json`.
+
+Deflection limits (`deflection_limits` in the file, or "deflection limit" on a
+feature in the app) bound how far a feature may move; "stiffest part" can take
+a budget in grams (`mass_budget_g`).
+
+A load case without supports is a free body (a part in flight): its masses'
+inertia balances the loads, and deflections are measured relative to the
+reference feature (`reference_feature` in the file, -1 = the one with the most
+mass).
 
 Loads on a feature: a force (N), a torque (N mm), and masses (g, with the
 offset of their centre); each load case has a g-load (default 0 0 -1, one g

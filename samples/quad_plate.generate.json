@@ -1,0 +1,327 @@
+{
+  "format": "topopt-generate-1",
+  "voxel_size_mm": 1.0,
+  "margin_mm": [
+    4,
+    4,
+    4,
+    4,
+    1,
+    1
+  ],
+  "material": {
+    "name": "PLA",
+    "E_MPa": 3500,
+    "nu": 0.36,
+    "yield_MPa": 50,
+    "density_g_cm3": 1.24
+  },
+  "export_upsample": 2,
+  "smooth_iters": 10,
+  "features": [
+    {
+      "name": "Motor front left",
+      "kind": "bolt_pattern",
+      "pos_mm": [
+        -53,
+        53,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "angle_deg": 45,
+      "hole_mm": 2.2,
+      "boss_mm": 5,
+      "height_mm": 3,
+      "circular": true,
+      "count": 4,
+      "circle_mm": 12
+    },
+    {
+      "name": "Motor front right",
+      "kind": "bolt_pattern",
+      "pos_mm": [
+        53,
+        53,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "angle_deg": 45,
+      "hole_mm": 2.2,
+      "boss_mm": 5,
+      "height_mm": 3,
+      "circular": true,
+      "count": 4,
+      "circle_mm": 12
+    },
+    {
+      "name": "Motor rear left",
+      "kind": "bolt_pattern",
+      "pos_mm": [
+        -53,
+        -53,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "angle_deg": 45,
+      "hole_mm": 2.2,
+      "boss_mm": 5,
+      "height_mm": 3,
+      "circular": true,
+      "count": 4,
+      "circle_mm": 12
+    },
+    {
+      "name": "Motor rear right",
+      "kind": "bolt_pattern",
+      "pos_mm": [
+        53,
+        -53,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "angle_deg": 45,
+      "hole_mm": 2.2,
+      "boss_mm": 5,
+      "height_mm": 3,
+      "circular": true,
+      "count": 4,
+      "circle_mm": 12
+    },
+    {
+      "name": "Flight stack",
+      "kind": "bolt_pattern",
+      "pos_mm": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "hole_mm": 3.2,
+      "boss_mm": 6.5,
+      "height_mm": 3,
+      "spacing_a_mm": 20,
+      "spacing_b_mm": 20
+    }
+  ],
+  "keep_outs": [],
+  "load_cases": [
+    {
+      "name": "Punch-out",
+      "weight": 1,
+      "enabled": true,
+      "g_load": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "name": "Arm strike",
+      "weight": 1,
+      "enabled": true,
+      "g_load": [
+        0,
+        0,
+        -1
+      ]
+    }
+  ],
+  "loads": [
+    {
+      "kind": "force",
+      "feature": 0,
+      "load_case": 0,
+      "force_N": [
+        0,
+        0,
+        6
+      ]
+    },
+    {
+      "kind": "force",
+      "feature": 1,
+      "load_case": 0,
+      "force_N": [
+        0,
+        0,
+        6
+      ]
+    },
+    {
+      "kind": "force",
+      "feature": 2,
+      "load_case": 0,
+      "force_N": [
+        0,
+        0,
+        6
+      ]
+    },
+    {
+      "kind": "force",
+      "feature": 3,
+      "load_case": 0,
+      "force_N": [
+        0,
+        0,
+        6
+      ]
+    },
+    {
+      "kind": "torque",
+      "feature": 0,
+      "load_case": 0,
+      "torque_Nmm": [
+        0,
+        0,
+        60
+      ]
+    },
+    {
+      "kind": "torque",
+      "feature": 1,
+      "load_case": 0,
+      "torque_Nmm": [
+        0,
+        0,
+        -60
+      ]
+    },
+    {
+      "kind": "torque",
+      "feature": 2,
+      "load_case": 0,
+      "torque_Nmm": [
+        0,
+        0,
+        -60
+      ]
+    },
+    {
+      "kind": "torque",
+      "feature": 3,
+      "load_case": 0,
+      "torque_Nmm": [
+        0,
+        0,
+        60
+      ]
+    },
+    {
+      "kind": "force",
+      "feature": 1,
+      "load_case": 1,
+      "force_N": [
+        -15,
+        0,
+        0
+      ]
+    }
+  ],
+  "masses": [
+    {
+      "name": "Motor",
+      "feature": 0,
+      "mass_g": 28,
+      "offset_mm": [
+        0,
+        0,
+        12
+      ]
+    },
+    {
+      "name": "Motor",
+      "feature": 1,
+      "mass_g": 28,
+      "offset_mm": [
+        0,
+        0,
+        12
+      ]
+    },
+    {
+      "name": "Motor",
+      "feature": 2,
+      "mass_g": 28,
+      "offset_mm": [
+        0,
+        0,
+        12
+      ]
+    },
+    {
+      "name": "Motor",
+      "feature": 3,
+      "mass_g": 28,
+      "offset_mm": [
+        0,
+        0,
+        12
+      ]
+    },
+    {
+      "name": "Flight controller",
+      "feature": 4,
+      "mass_g": 15,
+      "offset_mm": [
+        0,
+        0,
+        8
+      ]
+    },
+    {
+      "name": "Battery",
+      "feature": 4,
+      "mass_g": 180,
+      "offset_mm": [
+        0,
+        0,
+        22
+      ]
+    }
+  ],
+  "reference_feature": -1,
+  "settings": {
+    "volfrac": 0.15,
+    "rmin_mm": 1.5,
+    "max_iter": 200,
+    "formulation": "min_compliance"
+  },
+  "shape_rules": {
+    "mirror": [
+      true,
+      true,
+      false
+    ],
+    "fold": 4,
+    "fold_axis": 2,
+    "flat": true,
+    "flat_axis": 2,
+    "auto_centre": true,
+    "centre_mm": [
+      0,
+      0,
+      0
+    ]
+  }
+}

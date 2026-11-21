@@ -38,6 +38,7 @@ Analysis analyzeDensity(const Problem& problem, const OptSettings& settings, con
         c.weight = problem.cases[i].weight;
         if (!c.enabled) continue;
         c.compliance = ev.compliance[i];
+        if (i < ev.dispQ.size()) c.deflection = ev.dispQ[i];
         c.pcgIters = ev.stats[i].iters;
         c.trueRelRes = ev.stats[i].trueRelRes;
         c.converged = ev.stats[i].converged;

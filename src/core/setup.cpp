@@ -475,7 +475,8 @@ void saveSetup(const std::string& path, const Setup& s, const TriMesh* mesh) {
                      {"stress_constraint", o.stressConstraint}, {"stress_limit_MPa", o.stressLimit}, {"stress_p", o.stressP},
                      {"stress_q", o.stressQ}, {"stress_exclude_keep_solid", o.stressExcludeSolid},
                      {"formulation", o.formulation == Formulation::MinVolume ? "min_volume" : "min_compliance"},
-                     {"compliance_limit_Nmm", o.complianceLimit}, {"partial_volume", o.partialVolume}};
+                     {"compliance_limit_Nmm", o.complianceLimit}, {"partial_volume", o.partialVolume}, {"overhang_dir", o.overhangDir},
+                     {"robust", o.robust}};
     std::ofstream f(path);
     if (!f) throw std::runtime_error("cannot write " + path);
     f << j.dump(2) << '\n';
@@ -537,6 +538,8 @@ Setup loadSetup(const std::string& path) {
     o.stressExcludeSolid = jo.value("stress_exclude_keep_solid", o.stressExcludeSolid);
     o.formulation = jo.value("formulation", std::string("min_compliance")) == "min_volume" ? Formulation::MinVolume : Formulation::MinCompliance;
     o.complianceLimit = jo.value("compliance_limit_Nmm", o.complianceLimit);
+    o.overhangDir = jo.value("overhang_dir", o.overhangDir);
+    o.robust = jo.value("robust", o.robust);
     o.partialVolume = jo.value("partial_volume", o.partialVolume);
     return s;
 }

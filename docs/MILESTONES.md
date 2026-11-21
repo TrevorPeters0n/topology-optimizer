@@ -1175,3 +1175,168 @@ is 16 % more compliant (reported by the final-part check). Not investigated
 yet; a likely cause is that thin members (1.5 mm filter radius at 0.75 mm
 voxels) carry much grey material that the 0.5 iso level cuts away. The
 loads are not involved: the field-to-export comparison uses the same loads.
+
+## Generate a part: phase 3 (free bodies)
+
+A load case without supports is now a free body (a frame in flight): the
+loads are balanced by the inertia of the masses (rigid-body linear and
+angular acceleration), the part is held by a statically determinate 3-2-1
+support that carries no force, and deflections are reported relative to a
+reference feature (automatic: the one with the most mass; selectable under
+"Free bodies" in step 3). The checker accepts unsupported cases with masses
+(a tip card shows the acceleration), and explains the cases that cannot be
+balanced (no masses and unbalanced loads; masses on one line under a twist
+about it). THEORY 17.7.
+
+`tests/test_generate_free.cpp` (tolerances fixed beforehand; one test-setup
+revision recorded in the header: the check-test beam had no margin, so the
+full check rightly reported "no room", unrelated to free bodies):
+
+| | measured | criterion |
+|---|---:|---|
+| asymmetric free beam: acceleration, angular acceleration vs hand values | 2e-14, 5e-16 | 1e-9 |
+| loads after inertia relief: net force / moment | 1e-14 / 6e-15 | 1e-9 |
+| hold: 6 DOFs on 3 nodes, constraint matrix regular | yes (det 0.1) | yes |
+| free-free beam vs simply supported Timoshenko | -0.57 % | 3 % |
+| free beam compliance vs 2 x half model with symmetry plane | 4e-11 | 1e-4 |
+| relative deflection and compliance with the hold moved | 0, 3e-8 | 1e-3 |
+| checks (free with masses: tip; without: error; squeeze builds; single mass under twist: error) | as expected | exact |
+| optimized free symmetric part: one piece, volume 0.2, mirror asymmetry | 1, 0.2000, 0.0005 | 1, +-0.005, 0.05 |
+
+**Found on the way: the export and the voxel model disagreed at the envelope**
+(THEORY 17.8). The free quad sample's export had 39 % less material than the
+optimized design and was twice as compliant. A first guess (members too thin
+for the filter radius) was tested and rejected: the loss stayed at 31 % with
+filter radii of 2 and 3 voxels. A layer-by-layer count showed the design is
+two skins in the outermost voxel layers, whose centres lay exactly on the
+envelope face: counted whole by the voxel model, cut in half by the export.
+Fixes: envelope rounded to whole (even) voxel counts; density continued
+beyond the envelope; export sampling grid one voxel larger (its first
+regression test failed at -8.6 % until this last change). New part 8 of
+`test_generate.cpp`: envelope faces on voxel faces; full design export vs
+voxel model -0.14 % / -0.09 % (h = 1 / 0.7 mm); one-voxel skins -3.0 % / -2.0 %
+including the features (skins alone -0.4 % / -0.25 %).
+
+| sample | export vs optimized field: volume, compliance (before -> after) |
+|---|---|
+| quad_free (new) | -38.7 % / +113 % -> -2.0 % / -0.9 % |
+| motor_arm | -10.5 % / +16 % -> +0.8 % / +0.3 % |
+| wall_bracket | safety factor 3.07 -> 3.24 |
+
+Example (`samples/quad_free.generate.json`: 150 mm-class quad, four motor
+mounts with 6 N thrust and alternating 60 N mm torques ("Punch-out", 6.97 g)
+and a 15 N side hit on one motor ("Arm strike", 5.08 g and 1510 rad/s^2), no
+supports, 307 g of motors, flight controller and battery; PLA, 12 %, 1 mm
+voxels): 172 iterations (170 s), 23.7 g, watertight, final-part safety factor
+39.5, deflections relative to the flight stack.
+
+App: the "Ready to run?" cards of a run could show up blank in scripted
+screenshots (cards measured one frame late); cards now keep their layout per
+issue and screenshots wait three frames.
+
+## Generate a part: phase 4 (deflection limits, gram budgets)
+
+A feature can get a **deflection limit** per load case (mm; in any direction
+or along a direction; relative to the supports, or for a free body to the
+reference feature). Limits are optimization constraints (one extra adjoint
+solve each per iteration) in both goals; "lightest part within limits" can now
+run on deflection limits alone. "Stiffest part" takes a **budget in grams**
+instead of a volume fraction. The CLI and the app's results report each
+limit for the optimized field and the final part. THEORY 17.9.
+
+`tests/test_deflection.cpp` (tolerances fixed beforehand; one revision, in the
+header):
+
+| | measured | criterion |
+|---|---:|---|
+| CPU adjoint gradient vs FD, three limit types x two (p, beta) | 2e-8 .. 3e-7 | 1e-5 |
+| GPU vs CPU: q, gradient | <= 9e-8, <= 1.2e-7 | 1e-4, 1e-3 |
+| relative measure under a rigid motion | 6e-14 | 1e-12 |
+| min volume: deflection limit vs equivalent compliance limit (volume) | 5e-10 | 2 % |
+| ... deflection / compliance at the limit | 5e-6 / 5e-6 | 2 % |
+| duality: min compliance at that volume vs F x limit | +0.65 % | 7 % |
+| free part, limits on both motors: q / limit, volume | 1.000, 0.136 < 0.2 | 0.95-1.02, < 0.2 |
+| gram budget round trip; checks; project file | exact | exact |
+
+Revision: the free-part run first limited one motor only and diverged
+(volume NaN): minimum volume cut off the other arm, whose thrust no limit
+covered. A modelling trap, not a gradient error (all gradient checks pass);
+the checker now refuses minimum volume with deflection limits only unless
+every loaded feature is limited (or the stress constraint is on), and the test
+limits both motors.
+
+Example (`samples/wall_bracket_light.generate.json`: the wall bracket as
+"lightest part" with the load hole limited to 0.2 mm along the load and a
+25 MPa stress limit): 200 iterations (85 s), volume 0.112, 15.0 g (the
+stiffest-part bracket at 15 % is 20.7 g), deflection 0.200 mm optimized /
+0.202 mm final part, final-part safety factor 2.91. The deflection limit is
+the active one (peak stress 11 MPa).
+
+## Generate a part: phase 5 (symmetry, flat plate)
+
+Step 2 has "Shape rules": mirror planes (X, Y, Z), N-fold rotational symmetry
+about an axis, and a flat plate (2.5D) along X, Y or Z, combinable, about the
+envelope's centre (or a custom centre). They act on the generated material;
+the features stay as placed, with a warning when they do not follow a rule.
+THEORY 17.10.
+
+`tests/test_shape_rules.cpp` (tolerances fixed beforehand; one revision):
+
+| | measured | criterion |
+|---|---:|---|
+| groups: images share a group (mirror X, X+Y, 4-fold, flat) | 0 misses of 40k-90k | 0 |
+| FD of a group variable vs sum of element gradients | 1.2e-8 | 1e-5 |
+| mirror rule: design / physical asymmetry | 0 / 0 | 1e-6 / 1e-5 |
+| mirror rule: compliance vs no rule (symmetric problem) | +0.07 % | 3 % |
+| flat plate: column spread of the design; export layer difference | 0; 0.0002 | 1e-6; 0.02 |
+| flat plate vs 3D compliance | +50 % (less freedom) | >= -1 % |
+| checks, project file | as expected | exact |
+
+Revision: the first flat-plate run had columns split by a boss into two
+groups (above and below it), which could differ, so the part was not an
+extrusion; the rule now joins the whole column.
+
+Example (`samples/quad_plate.generate.json`: the free quad as a flat plate
+with 4-fold and X/Y mirror symmetry, 6 mm thick, 15 %): 184 iterations
+(120 s), 18.3 g, export +0.6 % vs the field, final-part safety factor 9.8; an
+X frame with a centre plate and motor pods, cut-from-sheet ready.
+
+## Generate a part: phase 6 (support-free printing; erosion-robust design)
+
+"Printable without supports" (step 5, with a build direction): Langelaar's
+overhang filter, so every bit of material rests on material below it within
+45 degrees, the lowest envelope layer being the build plate (THEORY 17.11).
+Works for imported parts too. "Erosion-robust design (experimental)": the
+robust formulation (THEORY 17.12); its minimum-size guarantee was not
+confirmed, see below.
+
+`tests/test_manufacturing.cpp` (tolerances fixed beforehand):
+
+| | measured | criterion |
+|---|---:|---|
+| overhang filter adjoint vs FD, six build directions | <= 2.1e-7 | 1e-6 |
+| dense prints / floating block / base layer | 1.000 / 0.012 / exact | >= 0.99 / <= 0.05 / exact |
+| full chain through the filter vs FD (CPU) | 1.4e-7 | 1e-5 |
+| GPU vs CPU: objective, volume, gradient | 3e-8, 3e-9, 8e-7 | 1e-4, 1e-5, 1e-3 |
+| robust: eroded compliance + gradient, dilated volume + gradient, nominal volume vs reference | 2e-8 .. 5e-7 | 1e-4 .. 1e-3 |
+| bracket +Z: unsupported share without / with the filter | 1.76 % / 0.00 % | with <= 1 % |
+| bracket -Z: unsupported share without / with the filter | 2.24 % / 0.00 % | with <= 1 % |
+| bracket, compliance cost of the filter (+Z / -Z) | +3.5 % / +1.5 % | reported |
+| robust: thin share (< 3 mm) without / with the rule | 6.05 % / 5.51 % | **not met** (<= 5 % and <= half) |
+
+**Not met, and reported as such**: the minimum-member-size criterion. A first
+measure (1st percentile of local thickness) read the same 1.83 mm with and
+without the rule (surface staircase), so it showed nothing; the replacement
+(opening with a 3 mm ball, set before running) found 6.05 % vs 5.51 %, 90 % of
+it next to features, holes and the envelope (where the method has no
+guarantee), the interior already ~3 mm wide in both (0.7 % vs 1.5 %); a run at
+8 % volume gave 13.7 % vs 12.4 %. Part 6 of the test is now a report, the
+option is labelled experimental and promises no size; the filter radius is
+what sets member size. Possible next steps (not done): a benchmark where the
+filter alone produces thin interior members, and treating the envelope
+boundary for the robust filter (padding).
+
+Example (`samples/wall_bracket_printable.generate.json`: the wall bracket,
+printable along +Z): the arm's underside becomes 45-degree slopes and arches
+with short legs to the build plate; 186 iterations, compliance 30.8 N mm
+(29.7 without the rule).

@@ -148,19 +148,19 @@ THEORY/MILESTONES.
 2. **Torques and masses under g-loads.** *(Done 2026-11-20: THEORY 17.6, MILESTONES, `tests/test_generate_loads.cpp`.)*
    Tests: resultant force and moment of each load exact; torque gives zero net
    force; a cantilever under end torque vs beam theory.
-3. **Free bodies (inertia relief) and the reference feature.**
+3. **Free bodies (inertia relief) and the reference feature.** *(Done 2026-11-21: THEORY 17.7-17.8, MILESTONES, `tests/test_generate_free.cpp`.)*
    Tests: balanced free-free beam vs the analytic solution; a symmetric free
    body equals the clamped half model; the 3-2-1 supports carry ~0 reaction.
-4. **Deflection limits and gram budgets.**
+4. **Deflection limits and gram budgets.** *(Done 2026-11-21: THEORY 17.9, MILESTONES, `tests/test_deflection.cpp`.)*
    Tests: adjoint gradient vs finite differences (CPU reference, as
    `test_stress_opt`); L-bracket with a tip-deflection limit meets it at
    convergence; minimum volume with a deflection limit vs the dual
    compliance design.
-5. **Symmetry and flat plate (2.5D).**
+5. **Symmetry and flat plate (2.5D).** *(Done 2026-11-21: THEORY 17.10, MILESTONES, `tests/test_shape_rules.cpp`.)*
    Tests: designs exactly symmetric / column-constant; gradients through the
    mapping vs FD; a symmetric problem solved with and without the rule gives
    the same compliance within tolerance.
-6. **Minimum member size and support-free printing.**
+6. **Minimum member size and support-free printing.** *(Done 2026-11-21 for support-free printing; the minimum-member-size guarantee was NOT confirmed, the robust option ships as experimental: THEORY 17.11-17.12, MILESTONES, `tests/test_manufacturing.cpp`.)*
    Tests: robust formulation's FD gradient; measured strut widths >= the set
    minimum on a benchmark; overhang filter FD gradient and a check that every
    solid voxel of the result is supported within 45 degrees.

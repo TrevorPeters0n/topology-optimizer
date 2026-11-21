@@ -47,7 +47,8 @@ private:
     double objectiveDivisor(const EvalResult& r);
 
     // MMA constraints, in order. lc = load case; k = index into stressCases_ / stressNorm_.
-    struct Con { enum Kind { Volume, Stress, Compliance } kind; int lc; int k; };
+    // Displacement: k = index into the load case's dispLimits.
+    struct Con { enum Kind { Volume, Stress, Compliance, Displacement } kind; int lc; int k; };
     std::vector<Con> cons_;
     bool continuationDone() const;
     double moveLimit() const;
@@ -63,11 +64,18 @@ private:
     double penal_ = 1, beta_ = 0;
     int iter_ = 0, sincePenal_ = 0, sinceBeta_ = 0;
     double objScale_ = 0;
+    double volLimit_ = 0;               // robust: limit on the dilated volume (adapted)
     std::vector<int> stressCases_;      // load cases that carry a stress constraint
     std::vector<double> stressNorm_;    // adaptive normalization c per constraint (0 = not initialised)
     int itersAtFinal_ = 0;              // iterations done since continuation finished
     bool finished_ = false;
     std::vector<IterInfo> history_;
+    // Shape rules: compact group of each design variable j (empty = no grouping), group sizes.
+    std::vector<int32_t> groupOf_;
+    std::vector<int32_t> groupSize_;
+    void averageHost(std::vector<double>& v) const;    // over design variables (length n)
+    void averageDeviceRow(double* dev) const;          // device row of n doubles
+    void averageStored(real* devStored) const;         // device stored-voxel array (dc, dv, x)
 };
 
 } // namespace topopt::gpu

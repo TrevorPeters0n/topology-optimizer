@@ -1,6 +1,7 @@
 // Problem definition shared by CLI, tests and (later) the GUI.
 // Units: mm, N, MPa.
 #pragma once
+#include "disp_limit.h"
 #include "grid.h"
 #include <cstdint>
 #include <string>
@@ -30,6 +31,13 @@ struct LoadCase {
     bool enabled = true;
     std::vector<uint8_t> fixed;                    // Dirichlet bits per node (size numNodes)
     std::vector<std::pair<uint32_t, double>> load; // (dof index, force [N]); repeated dofs add up
+    // Free bodies (generated parts without supports, THEORY 17.7): displacements are reported
+    // relative to the best-fit rigid motion of these grid nodes (the reference feature). Empty:
+    // displacements are absolute (relative to the supports).
+    std::vector<uint32_t> relativeTo;
+    // Deflection limits in this load case (THEORY 17.9): each adds an optimization constraint
+    // q <= limit and is reported by the analysis.
+    std::vector<DispLimit> dispLimits;
 };
 
 struct Problem {
@@ -41,6 +49,10 @@ struct Problem {
     // the part, 0..1. Stiffness and volume of a voxel are scaled by it; the stress constraint
     // only covers voxels at least half inside. Empty = 1 everywhere (the all-or-nothing model).
     std::vector<float> fill;
+    // Shape rules (symmetry, flat plate; THEORY 17.10): Design voxels with the same group id share
+    // one density (the optimizer averages the design and every gradient over each group). -1 or
+    // empty: no grouping.
+    std::vector<int32_t> designGroup;
     double fillAt(size_t e) const { return fill.empty() ? 1.0 : double(fill[e]); }
 };
 
@@ -105,6 +117,18 @@ struct OptSettings {
     // Keep-solid voxels are left out of the constraint: they are where loads and supports
     // act, and the stress there is singular (it would make the constraint unsatisfiable).
     bool stressExcludeSolid = true;
+
+    // ---- manufacturing rules (THEORY 17.11-17.12) ----
+    // Printable without supports: Langelaar's overhang filter along this build direction
+    // (0 = +X, 1 = -X, 2 = +Y, 3 = -Y, 4 = +Z, 5 = -Z; -1 = off). Overhangs up to 45 degrees.
+    int overhangDir = -1;
+    double amP = 40.0, amEps = 1e-4;
+    // Minimum member size (robust formulation): stiffness, stress and deflections are evaluated on
+    // the eroded design (threshold eta + robustDelta), the volume on the dilated one (eta -
+    // robustDelta, limit adapted so the nominal design meets volfrac); the exported part is the
+    // nominal design. With delta = 0.25 the smallest member (and hole) is about rmin wide.
+    bool robust = false;
+    double robustDelta = 0.25;
 };
 
 // Hook for external warm starts (e.g. a future ML surrogate): anything that can

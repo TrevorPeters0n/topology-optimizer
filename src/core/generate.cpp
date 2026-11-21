@@ -1,6 +1,7 @@
 #include "generate.h"
 #include "isosurface.h"
 #include "parallel.h"
+#include "rigid.h"
 #include "project_io.h"
 #include "supports.h"
 #include "voxelize.h"
@@ -222,6 +223,19 @@ void envelopeBox(const GenerateSetup& s, double lo[3], double hi[3]) {
     for (const Feature& f : s.features) featureBounds(f, lo, hi);
     if (s.features.empty()) for (int a = 0; a < 3; ++a) { lo[a] = -10; hi[a] = 10; }
     for (int a = 0; a < 3; ++a) { lo[a] -= std::max(0.0, s.margin[2 * a]); hi[a] += std::max(0.0, s.margin[2 * a + 1]); }
+    // Round each side out to an even number of voxels, so that the grid (centred on the envelope,
+    // with an even number of voxels) has the envelope's faces exactly on voxel faces. Otherwise
+    // a layer of voxels straddles the envelope boundary: the voxel model counts it whole while the
+    // export clips it at the boundary (found on a quad frame whose skins lie in that layer: the
+    // export had 31 % less material than the optimized design).
+    if (s.voxelSize > 0)
+        for (int a = 0; a < 3; ++a) {
+            const double size = hi[a] - lo[a];
+            long long n = std::max<long long>(2, (long long)std::ceil(size / s.voxelSize - 1e-9));
+            if (n % 2) ++n;
+            const double pad = 0.5 * (double(n) * s.voxelSize - size);
+            lo[a] -= pad; hi[a] += pad;
+        }
 }
 
 namespace {
@@ -248,6 +262,9 @@ void validate(const GenerateSetup& s) {
     }
     for (const FeatureMass& m : s.masses)
         if (m.feature < 0 || m.feature >= int(s.features.size())) throw std::runtime_error("generate: mass '" + m.name + "' is attached to a feature that does not exist.");
+    for (const DeflectionLimit& d : s.deflectionLimits)
+        if (d.feature < 0 || d.feature >= int(s.features.size()) || d.loadCase < 0 || d.loadCase >= int(nc))
+            throw std::runtime_error("generate: a deflection limit refers to a feature or load case that does not exist.");
 }
 
 } // namespace
@@ -308,22 +325,22 @@ void distributeLoad(const std::vector<std::array<double, 3>>& pts, const double 
     }
 }
 
-GenerateModel buildGenerated(const GenerateSetup& s) {
-    validate(s);
-    GenerateModel out;
+namespace {
+// Voxel classes of a generate setup on grid g: void (holes, clear zones, keep-outs) -> Outside,
+// feature body -> Solid, envelope -> Design, else Outside. Optionally which feature a Solid voxel
+// belongs to, and which feature's void a void voxel is in.
+void classifyVoxels(const GenerateSetup& s, const Grid& g, std::vector<uint8_t>& cls, std::vector<int16_t>* featureOfOut, std::vector<int16_t>* voidOfOut) {
     double lo[3], hi[3];
     envelopeBox(s, lo, hi);
-    VoxelizeOptions vo;
-    vo.h = s.voxelSize;
-    const Grid g = voxelGridForBox(lo, hi, vo);
-    Problem& p = out.problem;
-    p.grid = g;
-    p.material = s.material;
     const size_t ne = g.numElems();
-    p.cls.assign(ne, Outside);
-    out.featureOf.assign(ne, -1);
-    // Which feature's void (hole / clear zone) a void voxel belongs to, for the hole-wall interface.
-    std::vector<int16_t> voidOf(ne, -1);
+    cls.assign(ne, Outside);
+    std::vector<int16_t> featureOfL, voidOfL;
+    std::vector<int16_t>& featureOf = featureOfOut ? *featureOfOut : featureOfL;
+    std::vector<int16_t>& voidOf = voidOfOut ? *voidOfOut : voidOfL;
+    featureOf.assign(ne, -1);
+    voidOf.assign(ne, -1);
+    struct { std::vector<uint8_t>& cls; } p{cls};
+    struct { std::vector<int16_t>& featureOf; } out{featureOf};
     parallelFor(ne, parallelThreads(ne), [&](size_t b, size_t e1, int) {
         for (size_t e = b; e < e1; ++e) {
             const int i = int(e % g.nx), j = int((e / g.nx) % g.ny), k = int(e / (size_t(g.nx) * g.ny));
@@ -350,6 +367,98 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
             if (inEnv) p.cls[e] = Design;
         }
     });
+}
+} // namespace
+
+void symmetryCentre(const GenerateSetup& s, double c[3]) {
+    if (!s.rules.autoCentre) { for (int a = 0; a < 3; ++a) c[a] = s.rules.centre[a]; return; }
+    double lo[3], hi[3];
+    envelopeBox(s, lo, hi);
+    for (int a = 0; a < 3; ++a) c[a] = 0.5 * (lo[a] + hi[a]);
+}
+
+std::vector<int32_t> shapeRuleGroups(const GenerateSetup& s, const Grid& g, const std::vector<uint8_t>& cls) {
+    const size_t ne = g.numElems();
+    std::vector<int32_t> parent(ne);
+    for (size_t e = 0; e < ne; ++e) parent[e] = int32_t(e);
+    auto find = [&](int32_t x) {
+        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+        return x;
+    };
+    auto unite = [&](size_t a, size_t b) {
+        const int32_t ra = find(int32_t(a)), rb = find(int32_t(b));
+        if (ra != rb) parent[std::max(ra, rb)] = std::min(ra, rb);
+    };
+    double C[3];
+    symmetryCentre(s, C);
+    const ShapeRules& r = s.rules;
+    // Voxel whose centre is nearest to point x (or -1 outside the grid).
+    auto voxelAt = [&](const double x[3]) -> long long {
+        long long id[3];
+        const int n[3] = {g.nx, g.ny, g.nz};
+        for (int a = 0; a < 3; ++a) {
+            id[a] = std::llround((x[a] - g.origin[a]) / g.h - 0.5);
+            if (id[a] < 0 || id[a] >= n[a]) return -1;
+        }
+        return (long long)g.elem(int(id[0]), int(id[1]), int(id[2]));
+    };
+    const double kTwoPi = 2 * kPi;
+    for (int k = 0; k < g.nz; ++k)
+        for (int j = 0; j < g.ny; ++j)
+            for (int i = 0; i < g.nx; ++i) {
+                const size_t e = g.elem(i, j, k);
+                if (cls[e] != Design) continue;
+                const double x[3] = {g.origin[0] + (i + 0.5) * g.h, g.origin[1] + (j + 0.5) * g.h, g.origin[2] + (k + 0.5) * g.h};
+                for (int a = 0; a < 3; ++a) {
+                    if (!r.mirror[a]) continue;
+                    double y[3] = {x[0], x[1], x[2]};
+                    y[a] = 2 * C[a] - x[a];
+                    const long long f = voxelAt(y);
+                    if (f >= 0 && cls[size_t(f)] == Design) unite(e, size_t(f));
+                }
+                if (r.fold > 1) {
+                    const int ax = std::clamp(r.foldAxis, 0, 2), u = (ax + 1) % 3, v = (ax + 2) % 3;
+                    const double th = kTwoPi / r.fold, cs = std::cos(th), sn = std::sin(th);
+                    double y[3] = {x[0], x[1], x[2]};
+                    const double du = x[u] - C[u], dv = x[v] - C[v];
+                    y[u] = C[u] + cs * du - sn * dv;
+                    y[v] = C[v] + sn * du + cs * dv;
+                    const long long f = voxelAt(y);
+                    if (f >= 0 && cls[size_t(f)] == Design) unite(e, size_t(f));
+                }
+                if (r.flat) {
+                    // The whole column, also across a feature's boss that interrupts it: the plate
+                    // is the same outline above and below (an exact extrusion).
+                    const int ax = std::clamp(r.flatAxis, 0, 2);
+                    const int n[3] = {g.nx, g.ny, g.nz};
+                    int q[3] = {i, j, k};
+                    for (q[ax] = (ax == 0 ? i : ax == 1 ? j : k) + 1; q[ax] < n[ax]; ++q[ax]) {
+                        const size_t f = g.elem(q[0], q[1], q[2]);
+                        if (cls[f] == Design) { unite(e, f); break; }
+                    }
+                }
+            }
+    std::vector<int32_t> group(ne, -1);
+    for (size_t e = 0; e < ne; ++e) if (cls[e] == Design) group[e] = find(int32_t(e));
+    return group;
+}
+
+GenerateModel buildGenerated(const GenerateSetup& s) {
+    validate(s);
+    GenerateModel out;
+    double lo[3], hi[3];
+    envelopeBox(s, lo, hi);
+    VoxelizeOptions vo;
+    vo.h = s.voxelSize;
+    const Grid g = voxelGridForBox(lo, hi, vo);
+    Problem& p = out.problem;
+    p.grid = g;
+    p.material = s.material;
+    const size_t ne = g.numElems();
+    // Which feature's void (hole / clear zone) a void voxel belongs to, for the hole-wall interface.
+    std::vector<int16_t> voidOf;
+    classifyVoxels(s, g, p.cls, &out.featureOf, &voidOf);
+    if (s.rules.any()) p.designGroup = shapeRuleGroups(s, g, p.cls);
     // Every feature must show up in the voxel model.
     std::vector<size_t> nvox(s.features.size(), 0);
     for (size_t e = 0; e < ne; ++e) if (out.featureOf[e] >= 0) ++nvox[out.featureOf[e]];
@@ -465,24 +574,224 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
             const auto P = massCentre(s, m);
             apply(m.feature, F.data(), zero, P.data(), "mass '" + m.name + "'");
         }
+
+        // Free body (no support in this load case): inertia relief and a 3-2-1 hold (THEORY 17.7).
+        FreeBodyCase fb;
+        bool anySupport = false;
+        for (const FeatureLoad& l : s.loads) anySupport = anySupport || (l.loadCase == int(c) && l.kind == FeatureLoad::Support);
+        if (!anySupport) {
+            fb.free = true;
+            const double diagLen = std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2]));
+            auto resultantOf = [&](const rigid::V3& about, rigid::V3& F, rigid::V3& M, double& absSum) {
+                F = {0, 0, 0}; M = {0, 0, 0}; absSum = 0;
+                const size_t sx = size_t(g.nx) + 1, sy = size_t(g.ny) + 1;
+                for (size_t n = 0; n < nn; ++n) {
+                    const rigid::V3 fn{f[3 * n], f[3 * n + 1], f[3 * n + 2]};
+                    if (fn[0] == 0 && fn[1] == 0 && fn[2] == 0) continue;
+                    const rigid::V3 r{g.origin[0] + double(n % sx) * g.h - about[0], g.origin[1] + double((n / sx) % sy) * g.h - about[1],
+                                      g.origin[2] + double(n / (sx * sy)) * g.h - about[2]};
+                    const rigid::V3 m = rigid::cross(r, fn);
+                    for (int a = 0; a < 3; ++a) { F[a] += fn[a]; M[a] += m[a]; }
+                    absSum += rigid::norm(fn);
+                }
+            };
+            std::vector<rigid::V3> mp;
+            std::vector<double> mm;
+            std::vector<const FeatureMass*> mref;
+            for (const FeatureMass& m : s.masses)
+                if (m.grams > 0) { mp.push_back(massCentre(s, m)); mm.push_back(m.grams); mref.push_back(&m); }
+            double M = 0;
+            rigid::V3 C{0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])};
+            if (!mm.empty()) {
+                C = {0, 0, 0};
+                for (size_t k = 0; k < mm.size(); ++k) { M += mm[k]; for (int a = 0; a < 3; ++a) C[a] += mm[k] * mp[k][a]; }
+                for (double& x : C) x /= M;
+            }
+            rigid::V3 F, Mc;
+            double absSum;
+            resultantOf(C, F, Mc, absSum);
+            if (M <= 0) {
+                if (rigid::norm(F) > 1e-9 * absSum || rigid::norm(Mc) > 1e-9 * absSum * diagLen)
+                    throw std::runtime_error(fmt("generate: free body: '%s' has no supports and no masses, so nothing balances its loads. Mark a support, "
+                                                 "or attach the masses the part carries (motors, battery) so the loads are balanced by their inertia.",
+                                                 lc.name.c_str()));
+            } else {
+                // Linear and angular acceleration of the rigid body (point masses, quasi-static).
+                const rigid::V3 a{F[0] / M, F[1] / M, F[2] / M}; // [N/g]
+                rigid::V3 alpha;
+                const rigid::V3 rest = rigid::solveSym3(rigid::inertia(mp, mm, C), Mc, alpha);
+                if (rigid::norm(rest) > 1e-6 * (rigid::norm(Mc) + rigid::norm(F) * diagLen) + 1e-12)
+                    throw std::runtime_error(fmt("generate: free body: in '%s' the loads twist the part about the line through its masses "
+                                                 "(%.3g N mm), but masses on one line cannot resist that. Add a mass away from that line, "
+                                                 "or mark a support.", lc.name.c_str(), rigid::norm(rest)));
+                for (size_t k = 0; k < mm.size(); ++k) {
+                    const rigid::V3 r{mp[k][0] - C[0], mp[k][1] - C[1], mp[k][2] - C[2]};
+                    const rigid::V3 ar = rigid::cross(alpha, r);
+                    const double Fk[3] = {-mm[k] * (a[0] + ar[0]), -mm[k] * (a[1] + ar[1]), -mm[k] * (a[2] + ar[2])};
+                    apply(mref[k]->feature, Fk, zero, mp[k].data(), "the inertia of mass '" + mref[k]->name + "'");
+                }
+                fb.totalMass = M;
+                for (int q = 0; q < 3; ++q) {
+                    fb.centre[q] = C[q];
+                    fb.accel[q] = a[q] * 1000.0 / kStandardGravity; // N/g = 1000 m/s^2
+                    fb.angAccel[q] = alpha[q] * 1e6;                // N/(g mm) = 1e6 1/s^2
+                }
+                double absAfter;
+                resultantOf(C, F, Mc, absAfter);
+                if (rigid::norm(F) > 1e-9 * absAfter || rigid::norm(Mc) > 1e-6 * absAfter * diagLen)
+                    throw std::runtime_error("generate: free body: internal error, the loads did not balance after inertia relief");
+            }
+            // 3-2-1 hold on three far-apart keep-solid interface nodes: statically determinate, so
+            // with balanced loads it carries no force and only removes the rigid-body motion.
+            std::vector<uint32_t> cand;
+            std::vector<rigid::V3> cp;
+            for (size_t q = 0; q < iface.size(); ++q)
+                for (size_t k = 0; k < iface[q].size(); ++k) { cand.push_back(iface[q][k]); cp.push_back(ipts[q][k]); }
+            rigid::V3 mid{0, 0, 0};
+            for (const auto& x : cp) for (int a = 0; a < 3; ++a) mid[a] += x[a] / double(cp.size());
+            auto far = [&](const rigid::V3& from) {
+                size_t best = 0; double bd = -1;
+                for (size_t k = 0; k < cp.size(); ++k) {
+                    const rigid::V3 d{cp[k][0] - from[0], cp[k][1] - from[1], cp[k][2] - from[2]};
+                    if (rigid::dot(d, d) > bd) { bd = rigid::dot(d, d); best = k; }
+                }
+                return best;
+            };
+            const size_t ia = far(mid), ib = far(cp[ia]);
+            const rigid::V3 A = cp[ia], ab{cp[ib][0] - A[0], cp[ib][1] - A[1], cp[ib][2] - A[2]};
+            size_t ic = ia; double bc = -1;
+            for (size_t k = 0; k < cp.size(); ++k) {
+                const rigid::V3 d{cp[k][0] - A[0], cp[k][1] - A[1], cp[k][2] - A[2]};
+                const double x = rigid::norm(rigid::cross(ab, d));
+                if (x > bc) { bc = x; ic = k; }
+            }
+            const rigid::V3 ac{cp[ic][0] - A[0], cp[ic][1] - A[1], cp[ic][2] - A[2]};
+            if (!(rigid::norm(ab) > 0) || !(bc > 1e-9 * rigid::dot(ab, ab)))
+                throw std::runtime_error(fmt("generate: free body: '%s': the features lie on one line, so the part cannot be held for the analysis.", lc.name.c_str()));
+            // Which directions to fix at B (two) and C (one): the best-conditioned determinate set.
+            const rigid::V3 E[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+            double bestDet = -1; int bestDrop = 0, bestC = 0;
+            for (int drop = 0; drop < 3; ++drop)
+                for (int cAx = 0; cAx < 3; ++cAx) {
+                    rigid::V3 rows[3];
+                    int k = 0;
+                    for (int ax = 0; ax < 3; ++ax) if (ax != drop) rows[k++] = rigid::cross(ab, E[ax]);
+                    rows[2] = rigid::cross(ac, E[cAx]);
+                    const double det = std::abs(rigid::dot(rows[0], rigid::cross(rows[1], rows[2]))) / (rigid::dot(ab, ab) * rigid::norm(ac) + 1e-300);
+                    if (det > bestDet) { bestDet = det; bestDrop = drop; bestC = cAx; }
+                }
+            fb.holdNodes[0] = cand[ia]; fb.holdBits[0] = FixX | FixY | FixZ;
+            fb.holdNodes[1] = cand[ib]; fb.holdBits[1] = uint8_t(7 & ~(1 << bestDrop));
+            fb.holdNodes[2] = cand[ic]; fb.holdBits[2] = uint8_t(1 << bestC);
+            for (int q = 0; q < 3; ++q) lc.fixed[fb.holdNodes[q]] |= fb.holdBits[q];
+            fb.reference = referenceFeatureOf(s);
+            lc.relativeTo = iface[fb.reference];
+        }
+        // Deflection limits of this load case: relative to the supports, or for a free body to the
+        // reference feature.
+        for (const DeflectionLimit& dl : s.deflectionLimits) {
+            if (dl.loadCase != int(c) || dl.feature < 0 || dl.feature >= int(s.features.size())) continue;
+            const std::string nm = fmt("'%s' in '%s'", s.features[dl.feature].name.c_str(), lc.name.c_str());
+            lc.dispLimits.push_back(makeDispLimit(g, iface[dl.feature], fb.free ? &iface[fb.reference] : nullptr, dl.anyDirection, dl.dir, dl.limit, nm));
+        }
+        out.freeBody.push_back(fb);
         for (size_t d = 0; d < f.size(); ++d) if (f[d] != 0) lc.load.emplace_back(uint32_t(d), f[d]);
         p.cases.push_back(std::move(lc));
     }
     return out;
 }
 
-TriMesh generatedSurface(const GenerateSetup& s, const Grid& g, const std::vector<float>& filtered, float iso, int upsample, int smoothIters) {
-    if (filtered.size() != g.numElems()) throw std::runtime_error("generatedSurface: field size does not match the grid");
+bool caseIsFree(const GenerateSetup& s, size_t c) {
+    for (const FeatureLoad& l : s.loads)
+        if (l.loadCase == int(c) && l.kind == FeatureLoad::Support) return false;
+    return true;
+}
+
+std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, size_t c) {
+    if (c >= m.freeBody.size() || !m.freeBody[c].free) return "";
+    FreeBodyCase fb = m.freeBody[c];
+    double a = std::sqrt(fb.accel[0] * fb.accel[0] + fb.accel[1] * fb.accel[1] + fb.accel[2] * fb.accel[2]);
+    double w = std::sqrt(fb.angAccel[0] * fb.angAccel[0] + fb.angAccel[1] * fb.angAccel[1] + fb.angAccel[2] * fb.angAccel[2]);
+    // Round-off (components 1e-16 of the total) is shown as 0; a turn below 1e-3 rad/s^2 as none.
+    for (double& x : fb.accel) if (std::abs(x) < 1e-9 * a) x = 0;
+    for (double& x : fb.angAccel) if (std::abs(x) < 1e-9 * w) x = 0;
+    if (w < 1e-3) w = 0;
+    if (a < 1e-9) a = 0;
+    std::string out = fmt("'%s' is a free body: ", s.caseNames[c].c_str());
+    if (fb.totalMass > 0)
+        out += fmt("its loads make the %.4g g of masses accelerate at %.3g g (%.3g, %.3g, %.3g) on top of the g-load", fb.totalMass, a, fb.accel[0],
+                   fb.accel[1], fb.accel[2]);
+    else
+        out += "its loads balance each other";
+    if (w > 0) out += fmt(" and turn at %.3g rad/s^2 about (%.2f, %.2f, %.2f)", w, fb.angAccel[0] / w, fb.angAccel[1] / w, fb.angAccel[2] / w);
+    out += fmt("; the masses' inertia balances the loads. Deflections are measured relative to '%s'.", s.features[fb.reference].name.c_str());
+    return out;
+}
+
+OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
+    OptSettings o = s.settings;
+    if (s.massBudget > 0 && o.formulation == Formulation::MinCompliance) {
+        if (!(s.material.density > 0)) throw std::runtime_error("generate: a mass budget in grams needs the material's density.");
+        size_t inPart = 0;
+        for (uint8_t c : m.problem.cls) inPart += c != Outside;
+        const double vol = double(inPart) * std::pow(m.problem.grid.h, 3); // mm^3
+        o.volfrac = s.massBudget * 1000.0 / s.material.density / vol;      // g -> mm^3 (g/cm^3 = 1e-3 g/mm^3)
+    }
+    return o;
+}
+
+int referenceFeatureOf(const GenerateSetup& s) {
+    if (s.referenceFeature >= 0 && s.referenceFeature < int(s.features.size())) return s.referenceFeature;
+    std::vector<double> g(s.features.size(), 0.0);
+    for (const FeatureMass& m : s.masses)
+        if (m.feature >= 0 && m.feature < int(g.size())) g[m.feature] += m.grams;
+    int best = 0;
+    for (int q = 1; q < int(g.size()); ++q) if (g[q] > g[best]) best = q;
+    return best;
+}
+
+TriMesh generatedSurface(const GenerateSetup& s, const Grid& g, const std::vector<float>& filteredIn, float iso, int upsample, int smoothIters) {
+    if (filteredIn.size() != g.numElems()) throw std::runtime_error("generatedSurface: field size does not match the grid");
+    // Shape rules: the filtered density of a group's voxels is averaged, so the exported part is
+    // exactly symmetric / an exact extrusion (the filter itself blurs slightly differently next
+    // to the envelope faces).
+    std::vector<float> averaged;
+    if (s.rules.any()) {
+        std::vector<uint8_t> cls;
+        classifyVoxels(s, g, cls, nullptr, nullptr);
+        const std::vector<int32_t> grp = shapeRuleGroups(s, g, cls);
+        averaged = filteredIn;
+        std::vector<double> sum(grp.size(), 0.0);
+        std::vector<int32_t> cnt(grp.size(), 0);
+        for (size_t e = 0; e < grp.size(); ++e) if (grp[e] >= 0) { sum[grp[e]] += filteredIn[e]; ++cnt[grp[e]]; }
+        for (size_t e = 0; e < grp.size(); ++e) if (grp[e] >= 0) averaged[e] = float(sum[grp[e]] / cnt[grp[e]]);
+    }
+    const std::vector<float>& filtered = averaged.empty() ? filteredIn : averaged;
     const int up = std::clamp(upsample, 1, 4);
+    // The sampling grid extends one voxel beyond the model grid on every side: when the envelope
+    // fills the model grid exactly, its faces would otherwise lie on the sampling grid's edge, where
+    // the isosurface closes off ~1/12 voxel inside (measured: one-voxel skins 8.7 % thin).
     Grid fg = g;
-    fg.nx = g.nx * up; fg.ny = g.ny * up; fg.nz = g.nz * up; fg.h = g.h / up;
+    fg.nx = (g.nx + 2) * up; fg.ny = (g.ny + 2) * up; fg.nz = (g.nz + 2) * up; fg.h = g.h / up;
+    for (int a = 0; a < 3; ++a) fg.origin[a] = g.origin[a] - g.h;
     double lo[3], hi[3];
     envelopeBox(s, lo, hi);
     const double hf = fg.h;
     std::vector<float> field(fg.numElems());
     std::vector<float> solidD(fg.numElems()), voidD(fg.numElems()); // distances, for pinning later
+    // Voxel index range of the envelope (its faces lie on voxel faces, see envelopeBox). Beyond it
+    // the density is continued from the nearest voxel inside, so that the exact envelope boundary
+    // (the ramp of v below), not an interpolation towards zero, decides where material that fills
+    // the outermost voxels ends: the voxel model has that material right up to the face. (A one
+    // voxel skin on an envelope face otherwise ended ~0.2 voxels short on each side.)
+    int ilo[3], ihi[3];
+    for (int a = 0; a < 3; ++a) {
+        const int n = a == 0 ? g.nx : a == 1 ? g.ny : g.nz;
+        ilo[a] = std::clamp(int(std::lround((lo[a] - g.origin[a]) / g.h)), 0, n - 1);
+        ihi[a] = std::clamp(int(std::lround((hi[a] - g.origin[a]) / g.h)) - 1, ilo[a], n - 1);
+    }
     auto rho = [&](int i, int j, int k) -> double {
-        if (i < 0 || j < 0 || k < 0 || i >= g.nx || j >= g.ny || k >= g.nz) return 0.0;
+        i = std::clamp(i, ilo[0], ihi[0]); j = std::clamp(j, ilo[1], ihi[1]); k = std::clamp(k, ilo[2], ihi[2]);
         return filtered[g.elem(i, j, k)];
     };
     // Trilinear interpolation of the voxel-centre density at a point.
@@ -716,12 +1025,44 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
             if (F[0] != 0 || F[1] != 0 || F[2] != 0) { ++nLoad; loadFeat.push_back(m.feature); }
         }
         const std::string multi = s.caseNames.size() > 1 ? " Make sure " + name + " is the active load case (the dot in step 3)." : "";
-        if (nSup == 0)
-            out.push_back(issue(Issue::Error, "Nothing holds the part in " + name,
-                                "Pick the feature(s) the part is bolted or clamped by and mark them as supports. (Parts held only by their loads, "
-                                "like a frame in flight, come in a later version.)",
-                                {"Select a feature in step 1 and, under 'In the active load case', press 'Fixed support'." + multi}, 3, int(c)));
-        else if (axes != 7) {
+        if (nSup == 0) {
+            double grams = 0;
+            for (const FeatureMass& m : s.masses)
+                if (m.feature >= 0 && m.feature < int(s.features.size()) && m.grams > 0) grams += m.grams;
+            // Without masses, only loads that already balance each other can be carried (a squeeze).
+            double F[3] = {0, 0, 0}, M[3] = {0, 0, 0}, absF = 0, size = 0;
+            for (const FeatureLoad& l : s.loads) {
+                if (l.loadCase != int(c) || l.feature < 0 || l.feature >= int(s.features.size())) continue;
+                const double* p = s.features[l.feature].pos;
+                size = std::max(size, std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]));
+                if (l.kind == FeatureLoad::Force) {
+                    const double m[3] = {p[1] * l.force[2] - p[2] * l.force[1], p[2] * l.force[0] - p[0] * l.force[2], p[0] * l.force[1] - p[1] * l.force[0]};
+                    for (int a = 0; a < 3; ++a) { F[a] += l.force[a]; M[a] += m[a]; }
+                    absF += std::sqrt(l.force[0] * l.force[0] + l.force[1] * l.force[1] + l.force[2] * l.force[2]);
+                } else if (l.kind == FeatureLoad::Torque) {
+                    for (int a = 0; a < 3; ++a) M[a] += l.torque[a];
+                    absF += std::sqrt(l.torque[0] * l.torque[0] + l.torque[1] * l.torque[1] + l.torque[2] * l.torque[2]) / std::max(size, 1.0);
+                }
+            }
+            const double fN = std::sqrt(F[0] * F[0] + F[1] * F[1] + F[2] * F[2]), mN = std::sqrt(M[0] * M[0] + M[1] * M[1] + M[2] * M[2]);
+            const bool balanced = fN <= 1e-6 * absF && mN <= 1e-6 * absF * std::max(size, 1.0);
+            const std::string ref = s.features[referenceFeatureOf(s)].name;
+            if (grams > 0)
+                out.push_back(issue(Issue::Tip, name + " has no supports: it is treated as a free body",
+                                    fmt("Like a frame in flight, the part is held by nothing: its loads are balanced by the inertia of its masses "
+                                        "(%.4g g), and deflections are measured relative to '%s'. The part's own weight is not included.", grams, ref.c_str()),
+                                    {"If the part is bolted or clamped in this load case, mark that feature as a fixed support instead." + multi}, 3, int(c)));
+            else if (!balanced || absF == 0)
+                out.push_back(issue(Issue::Error, "Nothing holds the part in " + name,
+                                    "Without supports, the loads must be balanced by something: either the part is bolted or clamped somewhere, "
+                                    "or it carries masses (motors, battery) whose inertia balances the loads, like a frame in flight.",
+                                    {"Select a feature in step 1 and, under 'In load case ...', tick 'Fixed support'." + multi,
+                                     "Or, for a part that flies or floats free, attach its masses under 'Masses carried here'."}, 3, int(c)));
+            else
+                out.push_back(issue(Issue::Tip, name + " has no supports: its loads balance each other",
+                                    fmt("The loads cancel out, so the part is analysed as a free body; deflections are measured relative to '%s'.", ref.c_str()),
+                                    {}, 3, int(c)));
+        } else if (axes != 7) {
             std::string miss;
             for (int a = 0; a < 3; ++a) if (!((axes >> a) & 1)) miss += std::string(miss.empty() ? "" : " and ") + "XYZ"[a];
             out.push_back(issue(Issue::Error, "In " + name + " the part can still slide along " + miss, "",
@@ -742,9 +1083,89 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
         }
     }
     const OptSettings& o = s.settings;
-    if (o.formulation == Formulation::MinVolume && !o.stressConstraint && !(o.complianceLimit > 0))
+    int nDefl = 0;
+    for (const DeflectionLimit& dl : s.deflectionLimits) {
+        if (dl.feature < 0 || dl.feature >= int(s.features.size()) || dl.loadCase < 0 || dl.loadCase >= int(s.caseNames.size())) continue;
+        if (!s.caseEnabled[dl.loadCase]) continue;
+        ++nDefl;
+        const std::string fn = s.features[dl.feature].name, cn = s.caseNames[dl.loadCase];
+        if (!(dl.limit > 0))
+            out.push_back(issue(Issue::Error, fmt("The deflection limit of '%s' must be positive", fn.c_str()), "", {"Enter a limit in mm, or untick it."}, 1, dl.loadCase));
+        bool fixedFeature = false, free = caseIsFree(s, size_t(dl.loadCase));
+        for (const FeatureLoad& l : s.loads)
+            if (l.loadCase == dl.loadCase && l.feature == dl.feature && l.kind == FeatureLoad::Support && l.fix[0] && l.fix[1] && l.fix[2]) fixedFeature = true;
+        if (fixedFeature || (free && referenceFeatureOf(s) == dl.feature))
+            out.push_back(issue(Issue::Warning, fmt("The deflection limit on '%s' in '%s' has no effect", fn.c_str(), cn.c_str()),
+                                free ? "Deflections in a free load case are measured relative to this feature, so it never moves."
+                                     : "The feature is fixed, so it does not move.",
+                                {free ? "Put the limit on another feature, or choose another reference under 'Free bodies' in step 3."
+                                      : "Put the limit on the feature whose movement matters (e.g. where the load acts)."}, 1, dl.loadCase));
+    }
+    if (o.formulation == Formulation::MinVolume && !o.stressConstraint && !(o.complianceLimit > 0) && nDefl == 0)
         out.push_back(issue(Issue::Error, "'Lightest part within limits' needs a limit", "",
-                            {"Tick 'stress constraint' and enter a limit, and/or tick 'compliance limit' in step 5."}, 5));
+                            {"Tick 'stress constraint' and enter a limit in step 5, and/or give a feature a deflection limit in step 1."}, 5));
+    else if (o.formulation == Formulation::MinVolume && !o.stressConstraint && !(o.complianceLimit > 0)) {
+        // With deflection limits only, nothing stops the optimizer from cutting off a loaded feature
+        // whose movement is not limited: the load then pushes on empty space (found in phase 4: a
+        // free part with a limit on one motor lost the other arm and diverged).
+        for (size_t c = 0; c < s.caseNames.size(); ++c) {
+            if (!s.caseEnabled[c]) continue;
+            const bool free = caseIsFree(s, c);
+            const int ref = free ? referenceFeatureOf(s) : -1;
+            for (size_t q = 0; q < s.features.size(); ++q) {
+                if (int(q) == ref) continue;
+                bool loaded = false, limited = false, fixed = false;
+                for (const FeatureLoad& l : s.loads) {
+                    if (l.loadCase != int(c) || l.feature != int(q)) continue;
+                    if (l.kind == FeatureLoad::Support) fixed = fixed || (l.fix[0] && l.fix[1] && l.fix[2]);
+                    else if ((l.kind == FeatureLoad::Force && (l.force[0] != 0 || l.force[1] != 0 || l.force[2] != 0)) ||
+                             (l.kind == FeatureLoad::Torque && (l.torque[0] != 0 || l.torque[1] != 0 || l.torque[2] != 0)))
+                        loaded = true;
+                }
+                for (const FeatureMass& m : s.masses) {
+                    if (m.feature != int(q) || !(m.grams > 0)) continue;
+                    const auto F = massForce(s, m, c);
+                    loaded = loaded || F[0] != 0 || F[1] != 0 || F[2] != 0 || free; // free: the inertia loads every mass
+                }
+                for (const DeflectionLimit& dl : s.deflectionLimits) limited = limited || (dl.loadCase == int(c) && dl.feature == int(q));
+                if (loaded && !fixed && !limited)
+                    out.push_back(issue(Issue::Error, fmt("'%s' is loaded in '%s' but nothing limits it", s.features[q].name.c_str(), s.caseNames[c].c_str()),
+                                        "'Lightest part within limits' with deflection limits only removes every bit of material that no limit "
+                                        "needs, including whatever carries an unlimited load: the optimizer would cut the feature off.",
+                                        {"Give this feature a deflection limit in this load case (step 1),",
+                                         "or tick 'stress constraint' (step 5), which keeps every load carried."}, 1, int(c)));
+            }
+        }
+    }
+    // Manufacturing rules.
+    {
+        double lo[3], hi[3];
+        envelopeBox(s, lo, hi);
+        const char* axn[3] = {"X", "Y", "Z"};
+        if (o.robust && o.rmin < 2 * s.voxelSize)
+            out.push_back(issue(Issue::Warning, fmt("The filter radius (%.3g mm) is under two voxels", o.rmin),
+                                "With the erosion-robust design, eroded and dilated designs differ by less than a voxel there; the option then does little.",
+                                {fmt("Use a voxel size of %.3g mm or less (step 4), or a larger filter radius.", o.rmin / 2)}, 5));
+        if (o.overhangDir >= 0) {
+            const int ax = o.overhangDir / 2;
+            if (s.rules.flat && s.rules.flatAxis == ax)
+                out.push_back(issue(Issue::Tip, "A flat plate printed flat has no overhangs",
+                                    "The plate's outline is the same in every layer, so the overhang rule changes nothing.", {}, 5));
+            if (s.rules.mirror[ax])
+                out.push_back(issue(Issue::Warning, fmt("Mirror symmetry across the %s plane conflicts with printing along %s", axn[ax], axn[ax]),
+                                    "A part that is symmetric top-to-bottom has the same overhangs facing down as up; support-free in "
+                                    "one direction forces it in both.",
+                                    {"Untick one of the two, or print along another axis."}, 2));
+            if (s.rules.fold > 1 && s.rules.foldAxis != ax)
+                out.push_back(issue(Issue::Warning, "Rotational symmetry about an axis other than the build direction conflicts with the overhang rule",
+                                    "Rotating the part turns a supported side into an overhang.", {"Rotate about the build direction, or untick one rule."}, 2));
+        }
+    }
+    if (s.massBudget > 0 && o.formulation == Formulation::MinCompliance && !(s.material.density > 0))
+        out.push_back(issue(Issue::Error, "A mass budget needs the material's density", "", {"Pick a material from the list, or give the budget as a volume fraction."}, 5));
+    if (nDefl + (o.stressConstraint ? int(s.caseNames.size()) : 0) + (o.formulation == Formulation::MinCompliance ? 1 : 0) > 16)
+        out.push_back(issue(Issue::Error, "Too many limits", "The optimizer handles at most 16 constraints (volume, stress per load case, deflection limits).",
+                            {"Remove some deflection limits or load cases."}, 5));
     if (o.stressConstraint && s.material.yield > 0 && o.stressLimit > s.material.yield)
         out.push_back(issue(Issue::Warning, "The stress limit is above the yield strength", "",
                             {fmt("Use a limit below %.3g MPa, e.g. %.3g MPa for a safety factor of 2.", s.material.yield, s.material.yield / 2)}, 5));
@@ -761,6 +1182,11 @@ std::vector<Issue> checkGenerateFull(const GenerateSetup& s) {
         if (msg.find("too small for the voxel size") != std::string::npos)
             out.push_back(issue(Issue::Error, "A feature is too small for the voxel size", msg,
                                 {"Lower the voxel size in step 4, or make the feature larger."}, 4));
+        else if (msg.find("free body:") != std::string::npos) {
+            std::string detail = msg.substr(msg.find("free body:") + 11);
+            out.push_back(issue(Issue::Error, "A load case without supports cannot be balanced", detail,
+                                {"Attach masses away from that line in step 1, or mark a fixed support in the load case."}, 3));
+        }
         else {
             Issue i = explainError(msg);
             out.push_back(i);
@@ -768,6 +1194,78 @@ std::vector<Issue> checkGenerateFull(const GenerateSetup& s) {
         return out;
     }
     for (const std::string& w : m.warnings) out.push_back(issue(Issue::Warning, "A feature's surface is below the voxel resolution", w, {"Lower the voxel size in step 4."}, 4));
+    // Shape rules: do the features follow them?
+    if (s.rules.any()) {
+        const ShapeRules& r = s.rules;
+        const Grid& g = m.problem.grid;
+        const auto& cls = m.problem.cls;
+        double C[3];
+        symmetryCentre(s, C);
+        auto voxelAt = [&](const double x[3]) -> long long {
+            long long id[3];
+            const int n[3] = {g.nx, g.ny, g.nz};
+            for (int a = 0; a < 3; ++a) {
+                id[a] = std::llround((x[a] - g.origin[a]) / g.h - 0.5);
+                if (id[a] < 0 || id[a] >= n[a]) return -1;
+            }
+            return (long long)g.elem(int(id[0]), int(id[1]), int(id[2]));
+        };
+        // Share of the features' voxels whose image under a rule is not a feature voxel.
+        auto mismatch = [&](auto&& image) {
+            size_t n = 0, bad = 0;
+            for (int k = 0; k < g.nz; ++k) for (int j = 0; j < g.ny; ++j) for (int i = 0; i < g.nx; ++i) {
+                const size_t e = g.elem(i, j, k);
+                if (cls[e] != Solid) continue;
+                ++n;
+                double x[3] = {g.origin[0] + (i + 0.5) * g.h, g.origin[1] + (j + 0.5) * g.h, g.origin[2] + (k + 0.5) * g.h}, y[3];
+                image(x, y);
+                const long long f = voxelAt(y);
+                if (f < 0 || cls[size_t(f)] != Solid) ++bad;
+            }
+            return n ? double(bad) / double(n) : 0.0;
+        };
+        const char* axn[3] = {"X", "Y", "Z"};
+        for (int a = 0; a < 3; ++a) {
+            if (!r.mirror[a]) continue;
+            const double mm = mismatch([&](const double x[3], double y[3]) { for (int b = 0; b < 3; ++b) y[b] = x[b]; y[a] = 2 * C[a] - x[a]; });
+            if (mm > 0.02)
+                out.push_back(issue(Issue::Warning, fmt("The features are not mirror-symmetric across the %s plane", axn[a]),
+                                    fmt("%.0f %% of the features' volume has no mirror image (plane at %s = %.4g mm). The generated material will be "
+                                        "symmetric; the features stay where they are.", 100 * mm, axn[a], C[a]),
+                                    {"Place the features symmetrically (or set the centre of symmetry), or untick the rule in step 2."}, 2));
+        }
+        if (r.fold > 1) {
+            const int ax = std::clamp(r.foldAxis, 0, 2), u = (ax + 1) % 3, v = (ax + 2) % 3;
+            const double th = 2 * kPi / r.fold, cs = std::cos(th), sn = std::sin(th);
+            const double mm = mismatch([&](const double x[3], double y[3]) {
+                for (int b = 0; b < 3; ++b) y[b] = x[b];
+                const double du = x[u] - C[u], dv = x[v] - C[v];
+                y[u] = C[u] + cs * du - sn * dv; y[v] = C[v] + sn * du + cs * dv;
+            });
+            if (mm > 0.02)
+                out.push_back(issue(Issue::Warning, fmt("The features do not repeat %d times around the %s axis", r.fold, axn[ax]),
+                                    fmt("%.0f %% of the features' volume has no rotated copy. The generated material will follow the rule; "
+                                        "the features stay where they are.", 100 * mm),
+                                    {"Place the features symmetrically about the centre, or change the rule in step 2."}, 2));
+            double lo[3], hi[3];
+            envelopeBox(s, lo, hi);
+            if (r.fold % 2 == 0 && r.fold != 2 && std::abs((hi[u] - lo[u]) - (hi[v] - lo[v])) > 0.5 * g.h)
+                out.push_back(issue(Issue::Warning, fmt("The envelope is not square across the %s axis", axn[ax]),
+                                    fmt("%d-fold symmetry turns the envelope onto itself only if it is square (%.4g x %.4g mm); voxels without a "
+                                        "rotated partner are left out of the rule.", r.fold, hi[u] - lo[u], hi[v] - lo[v]),
+                                    {"Make the margins match so the envelope is square."}, 2));
+            if (r.fold != 2 && r.fold != 4)
+                out.push_back(issue(Issue::Tip, fmt("%d-fold symmetry is approximate on a voxel grid", r.fold),
+                                    "Only 2- and 4-fold rotations map voxels exactly onto voxels; other angles use the nearest voxel.", {}, 2));
+        }
+    }
+    for (size_t c = 0; c < m.freeBody.size(); ++c) {
+        const FreeBodyCase& fb = m.freeBody[c];
+        if (!fb.free || !s.caseEnabled[c]) continue;
+        const double a = std::sqrt(fb.accel[0] * fb.accel[0] + fb.accel[1] * fb.accel[1] + fb.accel[2] * fb.accel[2]);
+        out.push_back(issue(Issue::Tip, fmt("In '%s' the part flies free (accelerates at %.3g g)", s.caseNames[c].c_str(), a), describeFreeBody(s, m, c),
+                            {"Choose the feature deflections are measured against under 'Free bodies' in step 3."}, 3, int(c)));
+    }
     size_t design = 0, solid = 0;
     for (uint8_t c : m.problem.cls) { design += c == Design; solid += c == Solid; }
     if (design == 0)
@@ -775,10 +1273,19 @@ std::vector<Issue> checkGenerateFull(const GenerateSetup& s) {
                             {"Increase the margins in step 2, or remove keep-outs."}, 2));
     if (s.settings.formulation == Formulation::MinCompliance && design + solid > 0) {
         const double frac = double(solid) / double(design + solid);
-        if (frac >= s.settings.volfrac)
-            out.push_back(issue(Issue::Error, fmt("The features already use %.0f %% of the envelope, more than the %.0f %% volume fraction", 100 * frac, 100 * s.settings.volfrac),
-                                "The volume fraction is the material budget for the whole envelope, and features are always full.",
-                                {fmt("Raise the volume fraction in step 5 to at least %.2f.", std::ceil(100 * frac + 2) / 100), "Or enlarge the envelope margins in step 2."}, 5));
+        double vf = s.settings.volfrac;
+        try { vf = effectiveSettings(s, m).volfrac; } catch (const std::exception&) {}
+        if (frac >= vf) {
+            if (s.massBudget > 0 && s.material.density > 0)
+                out.push_back(issue(Issue::Error, fmt("The features alone weigh more than the %.4g g budget", s.massBudget),
+                                    fmt("The features (always full) weigh %.4g g of %s.", double(solid) * std::pow(m.problem.grid.h, 3) * s.material.density / 1000.0,
+                                        s.material.name.c_str()),
+                                    {"Raise the mass budget in step 5, or make the features smaller."}, 5));
+            else
+                out.push_back(issue(Issue::Error, fmt("The features already use %.0f %% of the envelope, more than the %.0f %% volume fraction", 100 * frac, 100 * vf),
+                                    "The volume fraction is the material budget for the whole envelope, and features are always full.",
+                                    {fmt("Raise the volume fraction in step 5 to at least %.2f.", std::ceil(100 * frac + 2) / 100), "Or enlarge the envelope margins in step 2."}, 5));
+        }
     }
     const std::vector<FreeMotion> fm = findFreeMotions(m.problem);
     std::map<int, int> perCase;
@@ -837,12 +1344,22 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
     for (const FeatureLoad& l : s.loads)
         j["loads"].push_back({{"kind", l.kind == FeatureLoad::Support ? "support" : l.kind == FeatureLoad::Torque ? "torque" : "force"}, {"feature", l.feature},
                               {"load_case", l.loadCase}, {"fix", {l.fix[0], l.fix[1], l.fix[2]}}, {"force_N", v3(l.force)}, {"torque_Nmm", v3(l.torque)}});
+    j["reference_feature"] = s.referenceFeature;
+    j["mass_budget_g"] = s.massBudget;
+    {
+        const ShapeRules& r = s.rules;
+        j["shape_rules"] = {{"mirror", {r.mirror[0], r.mirror[1], r.mirror[2]}}, {"fold", r.fold}, {"fold_axis", r.foldAxis}, {"flat", r.flat},
+                            {"flat_axis", r.flatAxis}, {"auto_centre", r.autoCentre}, {"centre_mm", v3(r.centre)}};
+    }
+    for (const DeflectionLimit& d : s.deflectionLimits)
+        j["deflection_limits"].push_back({{"feature", d.feature}, {"load_case", d.loadCase}, {"limit_mm", d.limit}, {"any_direction", d.anyDirection},
+                                          {"direction", v3(d.dir)}});
     for (const FeatureMass& m : s.masses)
         j["masses"].push_back({{"name", m.name}, {"feature", m.feature}, {"mass_g", m.grams}, {"offset_mm", v3(m.offset)}});
     const OptSettings& o = s.settings;
     j["settings"] = {{"volfrac", o.volfrac}, {"rmin_mm", o.rmin}, {"max_iter", o.maxIter}, {"stress_constraint", o.stressConstraint},
                      {"stress_limit_MPa", o.stressLimit}, {"formulation", o.formulation == Formulation::MinVolume ? "min_volume" : "min_compliance"},
-                     {"compliance_limit_Nmm", o.complianceLimit}};
+                     {"compliance_limit_Nmm", o.complianceLimit}, {"overhang_dir", o.overhangDir}, {"robust", o.robust}};
     std::ofstream f(path);
     if (!f) throw std::runtime_error("cannot write " + path);
     f << j.dump(2) << '\n';
@@ -913,6 +1430,29 @@ GenerateSetup loadGenerate(const std::string& path) {
             r3(jl, "torque_Nmm", l.torque);
             s.loads.push_back(l);
         }
+    s.referenceFeature = j.value("reference_feature", -1);
+    s.massBudget = j.value("mass_budget_g", 0.0);
+    if (j.contains("shape_rules")) {
+        const json& jr = j["shape_rules"];
+        ShapeRules& r = s.rules;
+        if (jr.contains("mirror")) for (int a = 0; a < 3; ++a) r.mirror[a] = jr["mirror"][a];
+        r.fold = std::max(1, jr.value("fold", 1));
+        r.foldAxis = std::clamp(jr.value("fold_axis", 2), 0, 2);
+        r.flat = jr.value("flat", false);
+        r.flatAxis = std::clamp(jr.value("flat_axis", 2), 0, 2);
+        r.autoCentre = jr.value("auto_centre", true);
+        r3(jr, "centre_mm", r.centre);
+    }
+    if (j.contains("deflection_limits"))
+        for (const json& jd : j["deflection_limits"]) {
+            DeflectionLimit d;
+            d.feature = jd.value("feature", 0);
+            d.loadCase = jd.value("load_case", 0);
+            d.limit = jd.value("limit_mm", 0.5);
+            d.anyDirection = jd.value("any_direction", true);
+            r3(jd, "direction", d.dir);
+            s.deflectionLimits.push_back(d);
+        }
     if (j.contains("masses"))
         for (const json& jm : j["masses"]) {
             FeatureMass m;
@@ -931,6 +1471,8 @@ GenerateSetup loadGenerate(const std::string& path) {
         s.settings.stressLimit = o.value("stress_limit_MPa", 0.0);
         s.settings.formulation = o.value("formulation", std::string("min_compliance")) == "min_volume" ? Formulation::MinVolume : Formulation::MinCompliance;
         s.settings.complianceLimit = o.value("compliance_limit_Nmm", 0.0);
+        s.settings.overhangDir = o.value("overhang_dir", -1);
+        s.settings.robust = o.value("robust", false);
     }
     return s;
 }

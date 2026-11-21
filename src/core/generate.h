@@ -76,6 +76,30 @@ struct FeatureMass {
 
 constexpr double kStandardGravity = 9.80665; // [m/s^2]
 
+// A limit on how far a feature may move in a load case (THEORY 17.9): the mean displacement of
+// its interface (hole wall, pad face, ...), in any direction or along `dir`, relative to the
+// supports, or for a free body relative to the reference feature.
+struct DeflectionLimit {
+    int feature = 0;
+    int loadCase = 0;
+    double limit = 0.5;            // [mm]
+    bool anyDirection = true;
+    double dir[3] = {0, 0, -1};    // along this direction (sign does not matter)
+};
+
+// Shape rules (THEORY 17.10), all optional. They act on the generated material (Design voxels);
+// the features stay exactly as placed.
+struct ShapeRules {
+    bool mirror[3] = {false, false, false}; // mirror planes normal to X, Y, Z through the centre
+    int fold = 1;                           // N-fold rotational symmetry about an axis through the centre (1 = off)
+    int foldAxis = 2;                       // 0 = X, 1 = Y, 2 = Z
+    bool flat = false;                      // flat plate (2.5D): one density per column along flatAxis
+    int flatAxis = 2;
+    bool autoCentre = true;                 // centre of symmetry = centre of the envelope
+    double centre[3] = {0, 0, 0};           // [mm], when !autoCentre
+    bool any() const { return mirror[0] || mirror[1] || mirror[2] || fold > 1 || flat; }
+};
+
 struct GenerateSetup {
     std::vector<Feature> features;
     std::vector<KeepOut> keepOuts;
@@ -89,6 +113,15 @@ struct GenerateSetup {
     std::vector<uint8_t> caseEnabled{1};
     std::vector<FeatureLoad> loads;
     std::vector<FeatureMass> masses;
+    // Load cases without any support are free bodies (a frame in flight, THEORY 17.7): the loads
+    // are balanced by the inertia of the masses and deflections are measured relative to this
+    // feature (-1: automatic, the feature carrying the most mass).
+    int referenceFeature = -1;
+    std::vector<DeflectionLimit> deflectionLimits;
+    // Material budget in grams for "stiffest part" (MinCompliance); 0 = use settings.volfrac.
+    // Converted to a volume fraction of the envelope with the material's density.
+    double massBudget = 0;
+    ShapeRules rules;
     // Per load case: the g-load, i.e. the acceleration the masses feel, in units of g, pointing
     // where they are pushed. Resting under gravity (z up): (0, 0, -1); a 5 g hard landing:
     // (0, 0, -5). Missing entries count as (0, 0, -1).
@@ -111,6 +144,12 @@ std::array<double, 3> massCentre(const GenerateSetup& s, const FeatureMass& m);
 void distributeLoad(const std::vector<std::array<double, 3>>& pts, const double F[3], const double M[3], const double about[3],
                     std::vector<std::array<double, 3>>& out);
 
+// Centre of symmetry [mm] (the envelope centre unless rules.autoCentre is off).
+void symmetryCentre(const GenerateSetup& s, double c[3]);
+// Groups of Design voxels that share one density under the shape rules (per voxel of the grid;
+// -1 for voxels that are not Design). cls is the voxel model's class array.
+std::vector<int32_t> shapeRuleGroups(const GenerateSetup& s, const Grid& g, const std::vector<uint8_t>& cls);
+
 // Envelope box [mm] (feature bodies' bounding box plus the margins).
 void envelopeBox(const GenerateSetup& s, double lo[3], double hi[3]);
 
@@ -119,12 +158,38 @@ double featureSolidSdf(const Feature& f, const double p[3]);   // the feature's 
 double featureVoidSdf(const Feature& f, const double p[3]);    // its hole(s) and clearance (large positive if none)
 double keepOutSdf(const KeepOut& k, const double p[3]);
 
+// What inertia relief found for a load case without supports.
+struct FreeBodyCase {
+    bool free = false;
+    double totalMass = 0;         // [g], lumped masses
+    double centre[3] = {0, 0, 0}; // their centre of mass [mm]
+    double accel[3] = {0, 0, 0};  // rigid-body acceleration [g] on top of the case's g-load
+    double angAccel[3] = {0, 0, 0}; // [rad/s^2] about the centre of mass
+    int reference = -1;           // feature that deflections are measured against
+    uint32_t holdNodes[3] = {0, 0, 0}; // the 3-2-1 support nodes (grid nodes)
+    uint8_t holdBits[3] = {0, 0, 0};
+};
+
+// Whether load case c has no support (is treated as a free body).
+bool caseIsFree(const GenerateSetup& s, size_t c);
+
+// The reference feature of free load cases (resolves -1 to the feature with the most mass).
+int referenceFeatureOf(const GenerateSetup& s);
+
 struct GenerateModel {
     Problem problem;                 // voxel classes, load cases with supports and loads
     std::vector<int16_t> featureOf;  // per voxel: feature index of a Solid voxel, -1 otherwise
     std::vector<size_t> interfaceNodes; // per feature: number of interface nodes found
     std::vector<std::string> warnings;
+    std::vector<FreeBodyCase> freeBody; // per load case
 };
+
+// One line describing what inertia relief found for load case c ("" if it is not free).
+std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, size_t c);
+
+// The optimizer settings to run with: settings, with a gram budget turned into the volume
+// fraction (needs the model for the envelope volume). Throws if the budget needs a density.
+OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m);
 
 // Builds the voxel problem. Throws std::runtime_error with a readable message if a feature
 // is too small for the voxel size, a load refers to a missing feature or load case, etc.

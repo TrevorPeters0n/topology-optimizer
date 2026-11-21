@@ -18,6 +18,9 @@ struct RefEval {
     // p-norm of the relaxed von Mises stress, its maximum, and d(p-norm)/dx.
     std::vector<double> stressPN, stressMax;
     std::vector<std::vector<double>> dStress;
+    // Deflection limits, per load case and limit: the measure q [mm] and dq/dx.
+    std::vector<std::vector<double>> dispQ;
+    std::vector<std::vector<std::vector<double>>> dDisp;
 };
 
 RefEval evaluateRef(const Problem& problem, const OptSettings& settings, const std::vector<double>& x,

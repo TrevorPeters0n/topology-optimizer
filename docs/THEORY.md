@@ -1146,5 +1146,186 @@ offset mass under two g-loads; an end torque on a 10 × 10 × 80 mm voxel beam
 twist 0.60 % below Saint-Venant's `T L / (G β a⁴)` (β = 0.140577), both
 measured between sections 20 and 60 mm from the clamp.
 
-Not yet: free bodies (phase 3), deflection limits (phase 4), shape rules
-(phases 5-6).
+### 17.7 Free bodies: inertia relief and a 3-2-1 hold (phase 3)
+
+A load case without any support (a frame in flight) has no reactions: the
+applied loads accelerate the part. With the lumped masses `m_k` at `p_k`
+(total `M`, centre `C`, point-mass inertia `I = Σ m_k (|r_k|² I − r_k r_kᵀ)`,
+`r_k = p_k − C`) and the resultant `F`, `M_C` of all applied nodal loads
+(forces, torques, the masses' g-loads), the quasi-static rigid-body
+acceleration is
+
+    a = F / M,      I α = M_C        (angular velocity terms neglected)
+
+and each mass receives the inertial load `−m_k (a + α × r_k)` at `p_k`,
+distributed over its feature's interface as in 17.6. The loads are then
+balanced exactly (checked to 1e-9). If `I` is singular (one mass, or masses on
+one line) the moment about that line must already vanish, otherwise the case
+is refused with a message; a free case without masses is accepted only if its
+loads balance by themselves (a squeeze).
+
+The stiffness matrix of a free body is singular (six rigid-body modes). They
+are removed by a statically determinate 3-2-1 hold: node A (all three
+directions), node B (two), node C (one), chosen far apart among the features'
+interface nodes (always solid material), with the directions picked so the
+6 × 6 rigid-motion constraint matrix is best conditioned. A determinate hold
+under balanced loads carries no reaction (equilibrium alone fixes the
+reactions, and the loads have zero resultant), so the deformation is exactly
+that of the free body; only the rigid motion is pinned. Being far apart, the
+three points stay distinct on the coarse multigrid levels, which keeps the
+coarse problems regular.
+
+Displacements of a free case are reported relative to a **reference
+feature** (default: the one carrying the most mass, e.g. the flight stack):
+the least-squares rigid motion of its interface nodes (`t` = mean
+displacement, `J ω = Σ r × u`) is subtracted before the displacement
+magnitudes are computed. Stresses are unaffected (a small rigid motion has no
+strain), and so is compliance (balanced loads do no work on a rigid motion).
+The part's own weight and inertia are not included yet, nor the rotational
+inertia of each mass about its own centre (point masses).
+
+Validation (`tests/test_generate_free.cpp`): accelerations of an asymmetric
+free beam vs the hand values to 1e-14; loads balanced to 1e-14; the hold is 6
+DOFs with a regular constraint matrix; a free-free beam deflects 0.57 % less
+than the equivalent simply supported Timoshenko beam; its compliance equals
+twice that of the half model with a symmetry plane to 4e-11; relative
+deflections and compliance are unchanged (3e-8) when the hold is moved; an
+optimized free symmetric part comes out mirror-symmetric (mean |Δρ| 0.0005).
+
+### 17.8 Export and voxel model agree at the envelope (found in phase 3)
+
+The envelope is rounded out to an even number of voxels per axis, so its faces
+lie on voxel faces (the grid is centred on it). Before, the outermost voxel
+layer could straddle the envelope face: the voxel model counted it whole and
+the export clipped it. In the export, the density beyond the envelope is
+continued from the nearest voxel inside, so the envelope face (exact) ends the
+material that fills the outermost voxels, and the export's sampling grid
+extends one voxel beyond the model grid (an envelope that filled the grid
+exactly lay on the sampling grid's edge, where the isosurface closed off
+~1/12 voxel inside). Effect on the samples: quad frame export volume −39 % →
+−2 % vs the optimized field, compliance +113 % → −0.9 %; motor arm −10.5 % →
++0.8 %; wall bracket safety factor 3.07 → 3.24.
+
+### 17.9 Deflection limits and gram budgets (phase 4)
+
+A deflection limit bounds the mean displacement `ū` of a feature's interface
+nodes in one load case. For a free body (17.7) it is measured relative to
+the reference feature: `ū_rel = ū − (t + ω × d)`, the best-fit rigid motion
+of the reference nodes evaluated at the feature's centroid (`d` = centroid
+minus the reference centroid). Both are linear in `u`: `ū_a = L_aᵀ u` with
+sparse `L_a` (the relative form puts `−I/N_ref + [d]× J⁻¹ [r_n]×` on each
+reference node). The measure is `q = |ū|` (any direction) or `|e · ū|`
+(along `e`; the sign does not matter), and the constraint is
+
+    g = q / q_max − 1 ≤ 0,     dq/du = Σ_a c_a L_a,   c = ū/q  or  sign(e·ū) e
+
+Its gradient takes one adjoint solve `K λ = dq/du` per limit (warm-started),
+then `dq/dρ_e = −dE/dρ · λ_eᵀ k₀ u_e`, chained through projection and filter
+exactly as compliance. Deflection limits are ordinary MMA constraints in both
+formulations: with "lightest part within limits" they can be the only limit.
+The relative functional is rigid-motion invariant, so a free body's 3-2-1
+hold does not affect it.
+
+A **gram budget** for "stiffest part" is converted to the volume fraction of
+the envelope with the material density: `volfrac = m_budget / ρ / V_env`.
+
+A trap, found while validating: with deflection limits as the only limits,
+minimum volume removes everything no limit needs, including the load path of a
+loaded feature whose movement is not limited (it then floats on void
+stiffness, compliance explodes). The checker therefore requires a limit on
+every loaded feature in that setup, or the stress constraint (which keeps
+every load carried).
+
+Validation (`tests/test_deflection.cpp`): CPU-double adjoint gradients vs
+central finite differences (step-size study, 20 voxels, three limit types
+including a free-body relative one) best 2e-8 .. 3e-7; GPU vs CPU 1e-7; the
+relative measure is unchanged by a rigid motion (6e-14); minimum volume with a
+deflection limit at the load point equals minimum volume with the equivalent
+compliance limit (`C = F q`, identical to 5e-10) and ends at the limit
+(5e-6); minimum compliance at that volume reaches F x limit within 0.65 %
+(duality); a free part with limits on both motors ends at the limit with less
+material.
+
+### 17.10 Shape rules: symmetry and flat plate (phase 5)
+
+Mirror symmetry (planes normal to X, Y, Z), N-fold rotational symmetry about
+an axis, and a flat plate (2.5D: one outline extruded through the envelope's
+thickness) are all the same mechanism: Design voxels are partitioned into
+groups that must share one density. The groups are the connected components
+(union-find) of "is an image of": a voxel and its mirror image, its rotated
+image (nearest voxel centre), and, for a flat plate, every Design voxel of its
+column (also across a feature's boss that interrupts the column). The centre of
+symmetry is the envelope's centre, which lies on voxel faces (17.8), so mirror
+images and 90/180-degree rotations are exact; other angles use the nearest
+voxel (reported as approximate).
+
+The design is kept in the subspace of grouped designs: the optimizer averages
+the objective and every constraint gradient over each group before the MMA
+(or OC) update, and averages the design variables after it (removing round-off
+drift). This is the projected gradient: for a group variable `z_g` (all its
+voxels equal), `∂f/∂z_g = Σ_{e∈g} ∂f/∂x_e = |g| · mean`, and MMA on the full
+variables with averaged gradients takes the same step as on the reduced
+problem. The density filter and projection follow (symmetric for a symmetric
+envelope); the export averages the filtered field over the groups too, so the
+exported part is exactly symmetric / an exact extrusion. The checker warns
+when the features themselves do not follow a rule (they stay as placed) and
+when an even-fold rotation is asked of a non-square envelope.
+
+Validation (`tests/test_shape_rules.cpp`): every voxel shares its group with
+its images (mirror X, X+Y, 4-fold, flat; 0 of 40k-90k pairs missed; groups no
+larger than the rule allows); FD of a group variable equals the sum of
+element gradients (1e-8); the symmetric two-motor part with a mirror rule is
+exactly symmetric (0 difference) at a compliance 0.07 % from the unconstrained
+design; the flat-plate design is exactly column-constant and its export an
+extrusion (layer difference 0.0002).
+
+### 17.11 Printable without supports: the overhang filter (phase 6)
+
+Langelaar's additive-manufacturing filter (2016 2D, 2017 3D) maps the
+blueprint density `x` (after the density filter and projection) to the
+printed density `ξ`, layer by layer from the build plate:
+
+    base layer:  ξ = x
+    above:       ξ_i = smin(x_i, Ξ_i),   Ξ_i = smax(ξ_s : s ∈ S_i)
+    smax(v) = (Σ v^P)^(1/Q),  Q = P + ln N / ln ξ₀   (P = 40, ξ₀ = 0.5, N = 5)
+    smin(x, X) = ½ (x + X − √((x − X)² + ε) + √ε)     (ε = 1e-4)
+
+`S_i` is the voxel directly below and its four face neighbours, so material
+must rest on material at most 45 degrees out of line. Keep-solid voxels print
+(ξ = 1) and support what is above them; voxels outside the part are empty.
+The lowest layer of the envelope along the build direction is the build
+plate. Stiffness, stress, deflections and volume use `ξ`; the gradient goes
+back through the exact adjoint (top layer first: `λ_s += λ_i ∂ξ_i/∂Ξ_i
+∂Ξ_i/∂ξ_s`, then `∂f/∂x_i = λ_i ∂ξ_i/∂x_i`). The filter runs on the host (one
+pass forward, one per gradient); the export is clipped where the filter
+removed blueprint material.
+
+Validation (`tests/test_manufacturing.cpp`): adjoint vs FD for all six build
+directions (worst 2e-7); full-chain gradient through the filter vs FD (1e-7)
+and GPU vs CPU (8e-7); a dense design prints fully, a floating block does
+not; the example bracket printed along +Z / -Z has 1.8 % / 2.2 % unsupported
+solid voxels without the filter and 0.00 % with it, at +3.5 % / +1.5 %
+compliance.
+
+### 17.12 Erosion-robust design (phase 6, experimental)
+
+The robust formulation (Wang, Lazarov & Sigmund 2011): the filtered field is
+projected three times, eroded (η = 0.75), nominal (0.5) and dilated (0.25).
+Stiffness, stress and deflections are evaluated on the eroded design, the
+volume on the dilated one with its limit adapted every 20 iterations so that
+the nominal design meets the volume fraction; the exported part is the
+nominal design. In 1D (plates) the eroded design survives only in members at
+least one filter radius wide, which is the size guarantee the method is known
+for.
+
+Status: the implementation matches an independent reference (eroded,
+dilated and nominal values and gradients to ~1e-7), but the size guarantee
+was **not** confirmed: on the example bracket the share of material thinner
+than 3 mm (morphological opening) was 6.1 % without and 5.5 % with the rule at
+15 % volume, and 13.7 % / 12.4 % at 8 %; about 90 % of it lies within two
+voxels of a feature, hole or the envelope, where the filter is renormalised
+and the method gives no guarantee, and in the interior both designs are
+already ~3 mm wide (filter radius 3 mm). The option is therefore offered as
+"erosion-robust design (experimental)" without a size claim.
+
+Not yet: templates and the quad-frame demo (phase 7).

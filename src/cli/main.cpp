@@ -156,7 +156,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     }
 
     // Post-optimization stress check, on the same physical density and SIMP exponent the optimizer ended with.
-    const std::vector<gpu::real> filt = opt.pipeline().filteredDensity();
+    const std::vector<gpu::real> filt = opt.pipeline().exportField();
     const std::vector<float> rhoF(rho.begin(), rho.end()), filtF(filt.begin(), filt.end());
     const gpu::Analysis analysis = gpu::analyzeDensity(prob, set, rhoF, opt.penal());
     printAnalysis(prob, analysis, minSF);
@@ -190,6 +190,21 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
             else std::snprintf(sf, sizeof(sf), "n/a");
             std::printf("  %-20s %14.5e %+9.2f%% %16.4g %10s   (%6.2f, %6.2f, %6.2f)   %.4g\n", prob.cases[i].name.c_str(), v.complianceMesh[i], v.complianceChangePct[i],
                         v.surfaceStress[i], sf, v.surfaceStressAt[i][0], v.surfaceStressAt[i][1], v.surfaceStressAt[i][2], v.surfaceStressFree[i]);
+        }
+        bool anyLimit = false;
+        for (const LoadCase& lc : prob.cases) anyLimit = anyLimit || (lc.enabled && !lc.dispLimits.empty());
+        if (anyLimit) {
+            std::printf("  Deflection limits (mean movement of the feature; free bodies relative to the reference feature):\n");
+            std::printf("    %-44s %10s %12s %12s\n", "feature in load case", "limit [mm]", "field [mm]", "part [mm]");
+            for (size_t i = 0; i < prob.cases.size(); ++i) {
+                if (!analysis.cases[i].enabled) continue;
+                for (size_t k = 0; k < prob.cases[i].dispLimits.size(); ++k) {
+                    const double qf = k < analysis.cases[i].deflection.size() ? analysis.cases[i].deflection[k] : 0;
+                    const double qm = k < v.meshAnalysis.cases[i].deflection.size() ? v.meshAnalysis.cases[i].deflection[k] : 0;
+                    const double lim = prob.cases[i].dispLimits[k].limit;
+                    std::printf("    %-44s %10.4g %12.4g %12.4g%s\n", prob.cases[i].dispLimits[k].name.c_str(), lim, qf, qm, qm > 1.02 * lim ? "   ABOVE THE LIMIT" : "");
+                }
+            }
         }
         std::printf("  Surface stress is read slightly low on curved features: about -11 %% / -7 %% / -3 %% for a hole 12 / 16 / 24 voxels across.\n");
         std::printf("  A peak on a supported or loaded surface (inside a keep-solid region) is a modelling singularity, not a material stress:\n"
@@ -354,6 +369,8 @@ int main(int argc, char** argv) {
             if (hasErrors(checkGenerate(gs))) return 2;
             const GenerateModel gm = buildGenerated(gs);
             for (const std::string& w : gm.warnings) std::printf("WARNING: %s\n", w.c_str());
+            for (size_t c = 0; c < gm.freeBody.size(); ++c)
+                if (gm.freeBody[c].free) std::printf("NOTE: %s\n", describeFreeBody(gs, gm, c).c_str());
             size_t nd = 0, ns = 0;
             for (uint8_t c : gm.problem.cls) { nd += c == Design; ns += c == Solid; }
             std::printf("Generate: %zu features, %zu keep-outs; envelope voxels: %zu design + %zu feature voxels of %.4g mm\n", gs.features.size(), gs.keepOuts.size(), nd, ns,
@@ -361,7 +378,10 @@ int main(int argc, char** argv) {
             const int up = std::stoi(option("--upsample", std::to_string(gs.exportUpsample).c_str()));
             const int sm = std::stoi(option("--smooth", std::to_string(gs.smoothIters).c_str()));
             const SurfaceFn fn = [&gs, &gm, up, sm](const std::vector<float>& filt) { return generatedSurface(gs, gm.problem.grid, filt, 0.5f, up, sm); };
-            return runOptimization(gm.problem, gs.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), sm, nullptr, fn);
+            const OptSettings es = effectiveSettings(gs, gm);
+            if (gs.massBudget > 0 && es.formulation == Formulation::MinCompliance)
+                std::printf("Mass budget %.4g g of %s = volume fraction %.4f of the envelope\n", gs.massBudget, gs.material.name.c_str(), es.volfrac);
+            return runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), sm, nullptr, fn);
         }
         if (args[0] == "isosurface" && args.size() >= 2) {
             // topopt_cli isosurface <density.bin> [--iso 0.5] [--smooth n] [--out file.stl]

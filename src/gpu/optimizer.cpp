@@ -23,6 +23,20 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
     }
     if (designIdx_.empty()) throw std::runtime_error("Optimizer: no design voxels");
     for (uint32_t e : designIdx_) designStored_.push_back(uint32_t(pipe_->storedIndex(e)));
+    // Shape rules: compact group ids over the design variables.
+    if (!problem.designGroup.empty()) {
+        std::vector<int32_t> compact;
+        groupOf_.resize(designIdx_.size());
+        std::vector<int32_t> map;
+        for (size_t j = 0; j < designIdx_.size(); ++j) {
+            const int32_t gid = problem.designGroup[designIdx_[j]];
+            if (gid < 0) { groupOf_[j] = int32_t(groupSize_.size()); groupSize_.push_back(1); continue; }
+            if (size_t(gid) >= map.size()) map.resize(size_t(gid) + 1, -1);
+            if (map[gid] < 0) { map[gid] = int32_t(groupSize_.size()); groupSize_.push_back(0); }
+            groupOf_[j] = map[gid];
+            ++groupSize_[map[gid]];
+        }
+    }
     const bool minVol = set_.formulation == Formulation::MinVolume;
     const double minFrac = nSolid / pipe_->partVolumeVoxels();
     if (!minVol && set_.volfrac <= minFrac)
@@ -42,6 +56,7 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
     }
     xHost_.assign(x0.begin(), x0.end());
     pipe_->setDesign(xHost_);
+    averageStored(pipe_->x()); // a custom start is made to obey the shape rules
     xHost_ = pipe_->design();
 
     penal_ = set_.penalStart;
@@ -64,9 +79,16 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
         if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("Minimum volume needs the MMA optimizer.");
         if (set_.complianceLimit > 0)
             for (int i : activeCases) cons_.push_back(Con{Con::Compliance, i, -1});
-        if (cons_.empty())
-            throw std::runtime_error("Minimum volume needs a stress limit and/or a compliance limit; without one the optimum is an empty design.");
     }
+    // Deflection limits (both formulations).
+    for (int i : activeCases)
+        for (size_t k = 0; k < problem.cases[i].dispLimits.size(); ++k) {
+            if (!(problem.cases[i].dispLimits[k].limit > 0)) throw std::runtime_error("A deflection limit must be positive.");
+            if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("Deflection limits need the MMA optimizer.");
+            cons_.push_back(Con{Con::Displacement, i, int(k)});
+        }
+    if (minVol && cons_.empty())
+        throw std::runtime_error("Minimum volume needs a stress limit, a compliance limit or a deflection limit; without one the optimum is an empty design.");
     if (cons_.size() > 16) throw std::runtime_error("MMA supports at most 16 constraints (fewer load cases, or no compliance limit).");
     if (set_.optimizer == OptimizerKind::MMA) {
         const int m = int(cons_.size());
@@ -93,9 +115,38 @@ bool Optimizer::continuationDone() const {
     return penal_ >= set_.penalEnd - 1e-12 && (set_.betaMax <= 0 || beta_ >= set_.betaMax - 1e-12);
 }
 
+void Optimizer::averageHost(std::vector<double>& v) const {
+    if (groupOf_.empty()) return;
+    std::vector<double> sum(groupSize_.size(), 0.0);
+    for (size_t j = 0; j < v.size(); ++j) sum[groupOf_[j]] += v[j];
+    for (size_t j = 0; j < v.size(); ++j) v[j] = sum[groupOf_[j]] / double(groupSize_[groupOf_[j]]);
+}
+
+void Optimizer::averageDeviceRow(double* dev) const {
+    if (groupOf_.empty()) return;
+    std::vector<double> h(designIdx_.size());
+    deviceDownload(h.data(), dev, h.size() * sizeof(double));
+    averageHost(h);
+    deviceUpload(dev, h.data(), h.size() * sizeof(double));
+}
+
+void Optimizer::averageStored(real* devStored) const {
+    if (groupOf_.empty()) return;
+    const size_t ns = pipe_->numStored();
+    std::vector<real> a(ns);
+    deviceDownload(a.data(), devStored, ns * sizeof(real));
+    std::vector<double> v(designIdx_.size());
+    for (size_t j = 0; j < v.size(); ++j) v[j] = double(a[designStored_[j]]);
+    averageHost(v);
+    for (size_t j = 0; j < v.size(); ++j) a[designStored_[j]] = real(v[j]);
+    deviceUpload(devStored, a.data(), ns * sizeof(real));
+}
+
 void Optimizer::updateOC() {
     Pipeline& p = *pipe_;
     const size_t ne = p.numStored();
+    averageStored(p.dc());
+    averageStored(p.dv());
     // Bracket for the Lagrange multiplier, scaled so the bisection is unit-independent.
     const double scale = std::max(-sum(ne, p.dc()) / std::max(sum(ne, p.dv()), 1e-300), 1e-300);
     double l1 = 0, l2 = 1e9 * scale;
@@ -119,11 +170,19 @@ std::vector<double> Optimizer::constraintValues(const EvalResult& r, std::vector
     for (size_t c = 0; c < m; ++c) {
         const Con& k = cons_[c];
         if (k.kind == Con::Volume) {
-            g[c] = r.volume / set_.volfrac - 1.0;
-            div[c] = set_.volfrac;
+            // Robust formulation: the dilated volume is limited, with the limit adapted every 20
+            // iterations so that the nominal design uses volfrac (Wang, Lazarov & Sigmund 2011).
+            if (volLimit_ == 0 || (set_.robust && iter_ % 20 == 1 && r.volumeNominal > 0))
+                volLimit_ = set_.robust && r.volumeNominal > 0 ? set_.volfrac * r.volume / r.volumeNominal : set_.volfrac;
+            g[c] = r.volume / volLimit_ - 1.0;
+            div[c] = volLimit_;
         } else if (k.kind == Con::Compliance) {
             g[c] = r.compliance[k.lc] / set_.complianceLimit - 1.0;
             div[c] = set_.complianceLimit;
+        } else if (k.kind == Con::Displacement) {
+            const double lim = pipe_->problem().cases[k.lc].dispLimits[k.k].limit;
+            g[c] = r.dispQ[k.lc][k.k] / lim - 1.0;
+            div[c] = 0; // scaled on the host (host gradient)
         } else {
             const double PN = r.stressPN[k.lc], smax = r.stressMax[k.lc];
             // Adaptive normalization: the p-norm over-estimates the maximum by a factor that depends
@@ -177,6 +236,10 @@ void Optimizer::updateMMA(const EvalResult& r) {
         } else if (k.kind == Con::Compliance) {
             deviceDownload(tmp.data(), p.dcCase(k.lc), ns * sizeof(real));
             for (int j = 0; j < n; ++j) dg[c][j] = double(tmp[designStored_[j]]) / div[c];
+        } else if (k.kind == Con::Displacement) {
+            const std::vector<real>& dd = r.dDisp[k.lc][k.k];
+            const double sc = 1.0 / p.problem().cases[k.lc].dispLimits[k.k].limit;
+            for (int j = 0; j < n; ++j) dg[c][j] = sc * double(dd[designIdx_[j]]);
         } else {
             const std::vector<real>& ds = r.dStress[k.lc];
             const double sc = stressNorm_[k.k] / set_.stressLimit;
@@ -184,10 +247,13 @@ void Optimizer::updateMMA(const EvalResult& r) {
                 for (int j = 0; j < n; ++j) dg[c][j] = sc * double(ds[designIdx_[j]]);
         }
     }
+    averageHost(df0);
+    for (auto& row : dg) averageHost(row);
     mma_->update(x, df0, g, dg, xmin, xmax, moveLimit());
     std::vector<real> xn = xHost_;
     for (int j = 0; j < n; ++j) xn[designIdx_[j]] = real(x[j]);
     p.setDesign(xn);
+    averageStored(p.x());
 }
 
 void Optimizer::updateMMAGpu(const EvalResult& r) {
@@ -211,6 +277,12 @@ void Optimizer::updateMMAGpu(const EvalResult& r) {
             mmaGather(n, idx, p.dv(), div[c], row);
         } else if (k.kind == Con::Compliance) {
             mmaGather(n, idx, p.dcCase(k.lc), div[c], row);
+        } else if (k.kind == Con::Displacement) {
+            const std::vector<real>& dd = r.dDisp[k.lc][k.k];
+            const double sc = 1.0 / p.problem().cases[k.lc].dispLimits[k.k].limit;
+            std::vector<double> h(n, 0.0);
+            for (size_t j = 0; j < n; ++j) h[j] = sc * double(dd[designIdx_[j]]);
+            deviceUpload(row, h.data(), n * sizeof(double));
         } else {
             const std::vector<real>& ds = r.dStress[k.lc];
             const double sc = stressNorm_[k.k] / set_.stressLimit;
@@ -220,8 +292,11 @@ void Optimizer::updateMMAGpu(const EvalResult& r) {
             deviceUpload(row, h.data(), n * sizeof(double));
         }
     }
+    averageDeviceRow(M.df0dx());
+    for (size_t c = 0; c < cons_.size(); ++c) averageDeviceRow(M.dfdx() + c * n);
     M.update(g, 0.0, 1.0, moveLimit());
     mmaScatter(n, idx, M.x(), p.x());
+    averageStored(p.x()); // remove round-off drift between the members of a group
 }
 
 bool Optimizer::step(IterInfo& info) {
@@ -232,7 +307,7 @@ bool Optimizer::step(IterInfo& info) {
     info = IterInfo{};
     info.iter = iter_;
     info.objective = r.objective;
-    info.volume = r.volume;
+    info.volume = set_.robust ? r.volumeNominal : r.volume;
     info.penal = penal_;
     info.beta = beta_;
     info.pcgIters = r.pcgIters;

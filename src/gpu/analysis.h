@@ -19,6 +19,7 @@ struct CaseAnalysis {
     double p999VonMises = 0;    // 99.9th percentile [MPa] (less sensitive to single-voxel peaks)
     double maxDisp = 0;         // [mm], largest voxel-averaged displacement magnitude
     double safetyFactor = 0;    // yield / maxVonMises; 0 if no yield strength is set
+    std::vector<double> deflection; // per deflection limit of the load case: the measure q [mm]
     int pcgIters = 0;
     double trueRelRes = 0;
     bool converged = false;

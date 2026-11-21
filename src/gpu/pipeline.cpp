@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "../core/rigid.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -110,6 +111,15 @@ Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(
         dcCase_.resize(nc);
         for (size_t i = 0; i < nc; ++i) dcCase_[i].resize(ne_);
     }
+    if (set_.overhangDir >= 0) am_.reset(new AMFilter(prob_.grid, prob_.cls, set_.overhangDir, set_.amP, set_.amEps));
+    if (set_.robust) xAlt_.resize(ne_);
+    bool anyDisp = false;
+    lamD_.resize(nc);
+    for (size_t i = 0; i < nc; ++i) {
+        lamD_[i].resize(prob_.cases[i].dispLimits.size());
+        for (auto& b : lamD_[i]) { b.resize(3 * nn_); setZero(3 * nn_, b.data()); anyDisp = true; }
+    }
+    if (anyDisp) { gD_.resize(ne_); rhs_.resize(3 * nn_); }
     if (set_.stressConstraint) {
         sig_.resize(ne_); gS_.resize(ne_);
         rhs_.resize(3 * nn_);
@@ -137,16 +147,91 @@ void Pipeline::stress(int loadCase, double threshold, std::vector<real>& vonMise
     if (loadCase < 0 || loadCase >= int(u_.size())) throw std::runtime_error("Pipeline::stress: load case out of range");
     const Material& m = prob_.material;
     const double lambda = m.E * m.nu / ((1 + m.nu) * (1 - 2 * m.nu)), mu = m.E / (2 * (1 + m.nu));
-    elementStress(dims_, prob_.grid.h, lambda, mu, real(threshold), u_[loadCase].data(), xPhys_.data(), tmp_.data(), dv_.data());
+    const auto& rel = prob_.cases[loadCase].relativeTo;
+    if (rel.empty()) {
+        elementStress(dims_, prob_.grid.h, lambda, mu, real(threshold), u_[loadCase].data(), xPhys_.data(), tmp_.data(), dv_.data());
+    } else {
+        // Free body: displacements relative to the reference feature's best-fit rigid motion
+        // (stresses do not change: a small rigid motion has no strain).
+        std::vector<double> u = displacement(loadCase);
+        const Grid& g = prob_.grid;
+        auto pos = [&](size_t n) {
+            const size_t sx = size_t(g.nx) + 1, sy = size_t(g.ny) + 1;
+            return rigid::V3{g.origin[0] + double(n % sx) * g.h, g.origin[1] + double((n / sx) % sy) * g.h, g.origin[2] + double(n / (sx * sy)) * g.h};
+        };
+        std::vector<rigid::V3> p, d;
+        for (uint32_t n : rel) { p.push_back(pos(n)); d.push_back({u[3 * size_t(n)], u[3 * size_t(n) + 1], u[3 * size_t(n) + 2]}); }
+        rigid::V3 c, t, w;
+        rigid::rigidFit(p, d, c, t, w);
+        for (size_t n = 0; n < gnn_; ++n) {
+            const rigid::V3 x = pos(n), r{x[0] - c[0], x[1] - c[1], x[2] - c[2]};
+            const rigid::V3 wr = rigid::cross(w, r);
+            for (int a = 0; a < 3; ++a) u[3 * n + a] -= t[a] + wr[a];
+        }
+        const std::vector<double> us = dofsToStored(u);
+        DeviceBuffer<double> ub(us.size());
+        ub.upload(us);
+        elementStress(dims_, prob_.grid.h, lambda, mu, real(threshold), ub.data(), xPhys_.data(), tmp_.data(), dv_.data());
+    }
     vonMises = toGrid(tmp_.download());
     dispMag = toGrid(dv_.download());
 }
 
+double Pipeline::volumeOf(const real* dens) const {
+    if (fill_.size()) return dot(ne_, fill_.data(), dens) / partVol_;
+    return sum(ne_, dens) / double(nInPart_);
+}
+
 double Pipeline::updatePhysical(double beta, const real* xDevice) {
+    lastBeta_ = beta;
     filterForward(dims_, R_, cls_.data(), invW_.data(), xDevice ? xDevice : x_.data(), xTilde_.data());
-    projectDensity(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), xPhys_.data());
-    if (fill_.size()) return dot(ne_, fill_.data(), xPhys_.data()) / partVol_;
-    return sum(ne_, xPhys_.data()) / double(nInPart_);
+    projectDensity(ne_, real(beta), real(etaFE()), cls_.data(), xTilde_.data(), xPhys_.data());
+    if (am_) {
+        // Overhang filter (host): blueprint -> printed density.
+        const std::vector<real> b = dense(xPhys_.data());
+        amBlue_.assign(b.begin(), b.end());
+        am_->forward(amBlue_, amXi_);
+        xPhys_.upload(toStored(std::vector<real>(amXi_.begin(), amXi_.end())));
+    }
+    if (set_.robust) {
+        projectDensity(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), xAlt_.data());
+        volNominal_ = volumeOf(xAlt_.data());
+        projectDensity(ne_, real(beta), real(etaV()), cls_.data(), xTilde_.data(), xAlt_.data());
+        return volumeOf(xAlt_.data()); // dilated
+    }
+    volNominal_ = volumeOf(xPhys_.data());
+    return volNominal_;
+}
+
+void Pipeline::chainToTilde(real* buf, double beta, bool throughAM, double eta) {
+    if (am_ && throughAM) {
+        std::vector<real> g(ne_);
+        deviceDownload(g.data(), buf, ne_ * sizeof(real));
+        const std::vector<real> gg = toGrid(g);
+        std::vector<double> dxi(gg.begin(), gg.end()), dx;
+        am_->adjoint(dxi, dx);
+        const std::vector<real> back = toStored(std::vector<real>(dx.begin(), dx.end()));
+        deviceUpload(buf, back.data(), ne_ * sizeof(real));
+    }
+    projectChain(ne_, real(beta), real(eta), cls_.data(), xTilde_.data(), buf);
+}
+
+std::vector<real> Pipeline::physicalDensity() {
+    if (set_.robust) {
+        projectDensity(ne_, real(lastBeta_), real(set_.eta), cls_.data(), xTilde_.data(), xAlt_.data());
+        return dense(xAlt_.data());
+    }
+    return dense(xPhys_.data());
+}
+
+std::vector<real> Pipeline::exportField() {
+    std::vector<real> f = dense(xTilde_.data());
+    if (am_ && amXi_.size() == f.size()) {
+        // Where the filter removed material that the blueprint has, the printed part has none.
+        for (size_t e = 0; e < f.size(); ++e)
+            if (amXi_[e] < amBlue_[e] - 0.05) f[e] = std::min(f[e], real(amXi_[e]));
+    }
+    return f;
 }
 
 EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
@@ -155,12 +240,15 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
     const real E0H = real(prob_.material.E * g.h);
     const real EminH = real(set_.eminRatio * prob_.material.E * g.h);
     res.volume = updatePhysical(beta);
+    res.volumeNominal = volNominal_;
     simpModulus(ne_, cls_.data(), xPhys_.data(), E0H, EminH, real(penal), fillPtr(), solver_->modulusH());
     fill(ne_, 0, dc_.data());
 
     const size_t nc = prob_.cases.size();
     res.compliance.assign(nc, 0.0);
     res.stats.assign(nc, SolveStats{});
+    res.dispQ.assign(nc, {});
+    res.dDisp.assign(nc, {});
     if (set_.stressConstraint) {
         res.stressPN.assign(nc, 0.0);
         res.stressMax.assign(nc, 0.0);
@@ -182,13 +270,35 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
         res.pcgIters += res.stats[i].iters;
         res.compliance[i] = dot(3 * nn_, f_[i].data(), u_[i].data());
         res.objective += lc.weight * res.compliance[i];
+        if (!lc.dispLimits.empty()) {
+            // Deflection limits: q from the displacements; dq/dx by an adjoint solve K lambda = dq/du.
+            const std::vector<double> ug = displacement(int(i));
+            for (size_t k = 0; k < lc.dispLimits.size(); ++k) {
+                const DispLimit& dl = lc.dispLimits[k];
+                double ub[3];
+                const double q = dispMeasure(dl, ug, ub);
+                res.dispQ[i].push_back(q);
+                if (!wantGrad) continue;
+                std::vector<double> w;
+                dispAdjointLoad(dl, ub, q, ug.size(), w);
+                rhs_.upload(dofsToStored(w));
+                const SolveStats sa = solver_->solve(rhs_.data(), lamD_[i][k].data());
+                res.pcgIters += sa.iters;
+                elementBilinear(dims_, lamD_[i][k].data(), u_[i].data(), tmp_.data());
+                fill(ne_, 0, gD_.data());
+                accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(1), fillPtr(), gD_.data());
+                chainToTilde(gD_.data(), beta, true, etaFE());
+                filterTranspose(dims_, R_, cls_.data(), invW_.data(), gD_.data(), tmp_.data());
+                res.dDisp[i].push_back(toGrid(tmp_.download()));
+            }
+        }
         if (wantGrad) {
             elementEnergy(dims_, u_[i].data(), tmp_.data());
             accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(lc.weight), fillPtr(), dc_.data());
             if (perCase_) {
                 fill(ne_, 0, dcCase_[i].data());
                 accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(1), fillPtr(), dcCase_[i].data());
-                projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), dcCase_[i].data());
+                chainToTilde(dcCase_[i].data(), beta, true, etaFE());
                 filterTranspose(dims_, R_, cls_.data(), invW_.data(), dcCase_[i].data(), tmp_.data());
                 deviceCopy(dcCase_[i].data(), tmp_.data(), ne_ * sizeof(real));
             }
@@ -212,7 +322,7 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
                 res.pcgIters += sa.iters;
                 elementBilinear(dims_, lam_[i].data(), u_[i].data(), tmp_.data());
                 stressSensitivity(ne_, cls_.data(), xPhys_.data(), sig_.data(), tmp_.data(), PN, set_.stressP, set_.stressQ, E0H, EminH, real(penal), fillPtr(), gS_.data());
-                projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), gS_.data());
+                chainToTilde(gS_.data(), beta, true, etaFE());
                 filterTranspose(dims_, R_, cls_.data(), invW_.data(), gS_.data(), tmp_.data());
                 res.dStress[i] = toGrid(tmp_.download());
             }
@@ -220,12 +330,12 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
     }
     if (wantGrad) {
         // d/dxPhys -> d/dxTilde (projection) -> d/dx (filter transpose)
-        projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), dc_.data());
+        chainToTilde(dc_.data(), beta, true, etaFE());
         filterTranspose(dims_, R_, cls_.data(), invW_.data(), dc_.data(), tmp_.data());
         deviceCopy(dc_.data(), tmp_.data(), ne_ * sizeof(real));
         if (fillOverVol_.size()) deviceCopy(tmp_.data(), fillOverVol_.data(), ne_ * sizeof(real));
         else fill(ne_, real(1.0 / double(nInPart_)), tmp_.data());
-        projectChain(ne_, real(beta), real(set_.eta), cls_.data(), xTilde_.data(), tmp_.data());
+        chainToTilde(tmp_.data(), beta, !set_.robust, etaV());
         filterTranspose(dims_, R_, cls_.data(), invW_.data(), tmp_.data(), dv_.data());
     }
     return res;

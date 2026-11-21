@@ -153,6 +153,8 @@ Problem loadProject(const std::string& path, OptSettings& s) {
         else throw std::runtime_error("project: formulation must be \"min_compliance\" or \"min_volume\"");
     }
     s.complianceLimit = js.value("compliance_limit", s.complianceLimit);
+    s.overhangDir = js.value("overhang_dir", s.overhangDir);
+    s.robust = js.value("robust", s.robust);
     s.maxIter = js.value("max_iter", s.maxIter);
     s.tolChange = js.value("tol_change", s.tolChange);
     s.tolObjective = js.value("tol_objective", s.tolObjective);

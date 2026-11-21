@@ -79,8 +79,9 @@ struct IterRow { int iter; double objective, volume, change, penal, beta, second
 
 // Per-load-case numbers shown in the results table (copied out of gpu::Analysis so the UI
 // code does not depend on the GPU headers).
-struct CaseRow { std::string name; bool enabled = false; double compliance = 0, maxVM = 0, p999 = 0, maxDisp = 0, sf = 0; bool converged = true; };
-struct VerifyRow { std::string name; double compliancePct = 0, stressPct = 0, p999Pct = 0, surface = 0, sf = 0, surfaceFree = 0; };
+struct CaseRow { std::string name; bool enabled = false; double compliance = 0, maxVM = 0, p999 = 0, maxDisp = 0, sf = 0; bool converged = true;
+                 std::vector<double> defl; std::vector<std::string> deflName; std::vector<double> deflLimit; };
+struct VerifyRow { std::string name; double compliancePct = 0, stressPct = 0, p999Pct = 0, surface = 0, sf = 0, surfaceFree = 0; std::vector<double> defl; };
 
 // Runs GPU work (optimization, stress analysis, export + verification) on its own thread;
 // the UI thread only reads the fields guarded by `mu` and sets the atomic flags.
@@ -226,7 +227,7 @@ struct Runner {
                 if (preview) { rho.assign(d.begin(), d.end()); rhoDirty = true; }
             }
             opt.evaluateCurrent(); // refresh filtered / physical density of the final design
-            const std::vector<gpu::real> d = opt.pipeline().physicalDensity(), f = opt.pipeline().filteredDensity();
+            const std::vector<gpu::real> d = opt.pipeline().physicalDensity(), f = opt.pipeline().exportField();
             phys.assign(d.begin(), d.end());
             filt.assign(f.begin(), f.end());
             pen = opt.penal(); bet = opt.beta();
@@ -252,7 +253,13 @@ struct Runner {
         gpu::Analysis a = gpu::analyzeDensity(p, o, phys, pen);
         std::lock_guard<std::mutex> lk(mu);
         cases.clear();
-        for (const auto& c : a.cases) cases.push_back(CaseRow{c.name, c.enabled, c.compliance, c.maxVonMises, c.p999VonMises, c.maxDisp, c.safetyFactor, c.converged});
+        for (size_t i = 0; i < a.cases.size(); ++i) {
+            const auto& c = a.cases[i];
+            CaseRow row{c.name, c.enabled, c.compliance, c.maxVonMises, c.p999VonMises, c.maxDisp, c.safetyFactor, c.converged};
+            row.defl = c.deflection;
+            for (const DispLimit& d : p.cases[i].dispLimits) { row.deflName.push_back(d.name); row.deflLimit.push_back(d.limit); }
+            cases.push_back(row);
+        }
         vonMises = a.vonMises; dispMag = a.dispMag;
         materialVolume = a.materialVolume; massGrams = a.massGrams; minSF = a.minSafetyFactor;
         analysis = std::move(a);
@@ -278,7 +285,8 @@ struct Runner {
         for (size_t i = 0; i < p.cases.size(); ++i)
             if (a.cases[i].enabled)
                 verifyRows.push_back(VerifyRow{p.cases[i].name, v.complianceChangePct[i], v.stressChangePct[i], v.stressP999ChangePct[i], v.surfaceStress[i],
-                                               p.material.yield > 0 && v.surfaceStress[i] > 0 ? p.material.yield / v.surfaceStress[i] : 0.0, v.surfaceStressFree[i]});
+                                               p.material.yield > 0 && v.surfaceStress[i] > 0 ? p.material.yield / v.surfaceStress[i] : 0.0, v.surfaceStressFree[i],
+                                               v.meshAnalysis.cases[i].deflection});
         finalVonMises = v.meshAnalysis.vonMises;
         finalDispMag = v.meshAnalysis.dispMag;
         ++verifyVersion;
@@ -664,6 +672,14 @@ std::string genSignature(const App& app, bool geometryOnly) {
         sg += b; add3(m.offset);
     }
     for (const auto& gl : app.gen.caseGLoad) add3(gl.data());
+    std::snprintf(b, sizeof b, "R%d;B%g;S%d%d%d,%d,%d,%d,%d,%d;", app.gen.referenceFeature, app.gen.massBudget, app.gen.rules.mirror[0], app.gen.rules.mirror[1],
+                  app.gen.rules.mirror[2], app.gen.rules.fold, app.gen.rules.foldAxis, int(app.gen.rules.flat), app.gen.rules.flatAxis, int(app.gen.rules.autoCentre));
+    sg += b;
+    add3(app.gen.rules.centre);
+    for (const DeflectionLimit& d : app.gen.deflectionLimits) {
+        std::snprintf(b, sizeof b, "D%d,%d,%g,%d;", d.feature, d.loadCase, d.limit, int(d.anyDirection));
+        sg += b; add3(d.dir);
+    }
     std::snprintf(b, sizeof b, "|%d|%d|%d", app.activeCase, app.selFeature, app.selKeepOut);
     sg += b;
     return sg;
@@ -1102,7 +1118,9 @@ void startRun(App& app) {
         app.runner->setPartMesh(TriMesh{});
         const Grid grid = gm.problem.grid;
         app.runner->setSurface([g, grid](const std::vector<float>& f, int smooth) { return generatedSurface(g, grid, f, 0.5f, g.exportUpsample, smooth); });
-        app.runner->startOptimize(std::move(gm.problem), app.opt, app.previewEvery);
+        OptSettings es;
+        try { es = effectiveSettings(g, gm); } catch (const std::exception& e) { app.runError = e.what(); return; }
+        app.runner->startOptimize(std::move(gm.problem), es, app.previewEvery);
         return;
     }
     app.runner->setSurface(nullptr);
@@ -1287,8 +1305,15 @@ bool checksCurrent(const App& app) { return app.fullSig == app.sig; }
 // All issues that apply to the setup as it is now.
 std::vector<const Issue*> currentIssues(const App& app) {
     std::vector<const Issue*> v;
-    for (const Issue& i : app.quickIssues) v.push_back(&i);
-    if (checksCurrent(app) && !hasErrors(app.quickIssues))
+    const bool full = checksCurrent(app) && !hasErrors(app.quickIssues);
+    for (const Issue& i : app.quickIssues) {
+        // The full check's "flies free" card (with the accelerations) replaces the quick one.
+        bool superseded = false;
+        if (full && i.level == Issue::Tip && i.title.find("treated as a free body") != std::string::npos)
+            for (const Issue& f : app.fullIssues) superseded = superseded || (f.loadCase == i.loadCase && f.title.find("flies free") != std::string::npos);
+        if (!superseded) v.push_back(&i);
+    }
+    if (full)
         for (const Issue& i : app.fullIssues) v.push_back(&i);
     std::stable_sort(v.begin(), v.end(), [](const Issue* a, const Issue* b) { return a->level < b->level; });
     return v;
@@ -1349,6 +1374,7 @@ bool drawIssueCard(App& app, const Issue& is, int id) {
     bool recolour = false;
     const ImVec4 k = is.level == Issue::Error ? col::err : is.level == Issue::Warning ? col::warn : col::tip;
     ImGui::PushID(id);
+    ImGui::PushID(is.title.c_str()); // a card keeps its layout only while it shows the same issue
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(k.x * 0.16f + 0.10f, k.y * 0.16f + 0.11f, k.z * 0.16f + 0.13f, 1));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(k.x, k.y, k.z, 0.45f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(6));
@@ -1403,6 +1429,7 @@ bool drawIssueCard(App& app, const Issue& is, int id) {
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
     ImGui::PopID();
+    ImGui::PopID();
     ImGui::Spacing();
     return recolour;
 }
@@ -1427,8 +1454,12 @@ void drawNextStep(App& app) {
                                       : "See the results on the right; export the part as STL when you are happy with it.";
             k = col::ok;
         } else if (app.gen.features.empty()) { title = "Start here: add the first feature"; line = "Press 'Hole mount', 'Bolt pattern', 'Pad', 'Tube' or 'Block' below and enter where it is (mm)."; }
-        else if (!sup) { title = "Next: say what holds the part"; line = "Select a feature (click it, or in the list) and tick 'Fixed support' under 'In load case " + lc + "'."; }
-        else if (!load) { title = "Next: add the load"; line = "Select the feature the load acts on and enter the force in newtons under 'In load case " + lc + "'."; }
+        else if (!sup && app.gen.masses.empty()) {
+            title = "Next: say what holds the part";
+            line = "Select a feature (click it, or in the list) and tick 'Fixed support' under 'In load case " + lc +
+                   "'. A part that flies free (no supports) needs its masses instead: 'Add a mass' on a feature.";
+        }
+        else if (!load) { title = "Next: add the load"; line = "Select the feature the load acts on and enter the force (N), a torque (N mm) or a mass under 'In load case " + lc + "'."; }
         else if (firstErr) { title = "Almost there"; line = "Fix the problem marked in red under 'Ready to run?': " + firstErr->title + "."; k = col::err; }
         else if (!checksCurrent(app)) { title = "Checking the setup..."; line = "The voxel model is being checked."; }
         else { title = "Ready to generate"; line = "Check the space around the features (step 2), then press 'Generate part' on the right."; k = col::ok; }
@@ -1558,6 +1589,17 @@ void removeFeature(App& app, int q) {
         keepM.push_back(m);
     }
     app.gen.masses = keepM;
+    if (app.gen.referenceFeature == q) app.gen.referenceFeature = -1;
+    else if (app.gen.referenceFeature > q) --app.gen.referenceFeature;
+    {
+        std::vector<DeflectionLimit> keepD;
+        for (DeflectionLimit d : app.gen.deflectionLimits) {
+            if (d.feature == q) continue;
+            if (d.feature > q) --d.feature;
+            keepD.push_back(d);
+        }
+        app.gen.deflectionLimits = keepD;
+    }
     app.selFeature = app.gen.features.empty() ? -1 : std::min(q, int(app.gen.features.size()) - 1);
 }
 
@@ -1671,6 +1713,39 @@ void drawFeatureEditor(App& app, Feature& f, int q) {
             }
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Point the torque along this feature's axis (keeps its size; 100 N mm if none yet).");
+        // Deflection limit of this feature in this load case.
+        DeflectionLimit* dl = nullptr;
+        for (DeflectionLimit& d : app.gen.deflectionLimits) if (d.feature == q && d.loadCase == lc) dl = &d;
+        bool hasDl = dl != nullptr;
+        if (ImGui::Checkbox("deflection limit", &hasDl)) {
+            if (hasDl) {
+                DeflectionLimit d; d.feature = q; d.loadCase = lc;
+                // Default direction: along the force on this feature, if any.
+                if (FeatureLoad* f2 = findLoad(app, q, lc, FeatureLoad::Force)) {
+                    const double l = std::sqrt(f2->force[0] * f2->force[0] + f2->force[1] * f2->force[1] + f2->force[2] * f2->force[2]);
+                    if (l > 0) { d.anyDirection = false; for (int a = 0; a < 3; ++a) d.dir[a] = f2->force[a] / l; }
+                }
+                app.gen.deflectionLimits.push_back(d);
+            } else {
+                app.gen.deflectionLimits.erase(std::remove_if(app.gen.deflectionLimits.begin(), app.gen.deflectionLimits.end(),
+                                                              [&](const DeflectionLimit& d) { return d.feature == q && d.loadCase == lc; }), app.gen.deflectionLimits.end());
+            }
+            dl = nullptr;
+            for (DeflectionLimit& d : app.gen.deflectionLimits) if (d.feature == q && d.loadCase == lc) dl = &d;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("How far this feature may move in this load case: the mean movement of its hole wall / face,\n"
+                              "relative to the supports (or, for a part without supports, to the reference feature).\n"
+                              "Becomes a constraint of the optimization.");
+        if (dl) {
+            ImGui::SameLine(); ImGui::SetNextItemWidth(70);
+            ImGui::InputDouble("mm##dl", &dl->limit, 0, 0, "%.3g");
+            dl->limit = std::max(dl->limit, 1e-6);
+            int mode = dl->anyDirection ? 0 : 1;
+            ImGui::SetNextItemWidth(S(150));
+            if (ImGui::Combo("measured##dlm", &mode, "in any direction\0along a direction\0")) dl->anyDirection = mode == 0;
+            if (!dl->anyDirection) { input3("direction##dld", dl->dir, "%.3g"); axisButtons(dl->dir, "dla"); }
+        }
     }
 
     // Masses carried by this feature (in every load case; the case's g-load pushes them).
@@ -1826,6 +1901,38 @@ void drawGenerateWindow(App& app, float height) {
             ImGui::PopStyleColor();
         }
         ImGui::TextDisabled("Drawn as purple outlines; the envelope is the grey box.");
+
+        // Shape rules (symmetry, flat plate).
+        ImGui::SeparatorText("Shape rules (optional)");
+        ShapeRules& r = app.gen.rules;
+        ImGui::TextColored(col::muted, "Mirror-symmetric across the plane:");
+        ImGui::SameLine(); ImGui::Checkbox("X##mx", &r.mirror[0]);
+        ImGui::SameLine(); ImGui::Checkbox("Y##my", &r.mirror[1]);
+        ImGui::SameLine(); ImGui::Checkbox("Z##mz", &r.mirror[2]);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("'X' = mirror plane normal to X (left = right). Planes pass through the centre below.");
+        int foldIdx = std::clamp(r.fold, 1, 8) - 1;
+        ImGui::SetNextItemWidth(S(120));
+        if (ImGui::Combo("rotational symmetry", &foldIdx, "off\0" "2-fold\0" "3-fold\0" "4-fold\0" "5-fold\0" "6-fold\0" "7-fold\0" "8-fold\0")) r.fold = foldIdx + 1;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The design repeats N times around an axis through the centre (a quad frame: 4-fold about Z).\n"
+                                                      "2- and 4-fold are exact on the voxel grid; other N use the nearest voxel.");
+        if (r.fold > 1) {
+            ImGui::SameLine(); ImGui::SetNextItemWidth(S(60));
+            ImGui::Combo("about##fa", &r.foldAxis, "X\0Y\0Z\0");
+        }
+        ImGui::Checkbox("flat plate (2.5D), thickness along", &r.flat);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One outline extruded through the thickness of the envelope: a part that can be\n"
+                                                      "laser / water-jet / CNC cut from sheet, or printed flat. Set the thickness with the margins.");
+        ImGui::SameLine(); ImGui::SetNextItemWidth(S(60));
+        ImGui::Combo("##flax", &r.flatAxis, "X\0Y\0Z\0");
+        if (r.mirror[0] || r.mirror[1] || r.mirror[2] || r.fold > 1) {
+            ImGui::Checkbox("centre of symmetry = centre of the envelope", &r.autoCentre);
+            if (!r.autoCentre) input3("centre [mm]", r.centre);
+            else {
+                double c[3];
+                symmetryCentre(currentGen(app), c);
+                ImGui::TextDisabled("  (%.4g, %.4g, %.4g) mm", c[0], c[1], c[2]);
+            }
+        }
     }
 
     if (stepHeader("3. Load cases and material", stepStatus(app, 3))) {
@@ -1859,6 +1966,15 @@ void drawGenerateWindow(App& app, float height) {
         if (removeCase >= 0) {
             app.cases.erase(app.cases.begin() + removeCase);
             if (removeCase < int(app.gen.caseGLoad.size())) app.gen.caseGLoad.erase(app.gen.caseGLoad.begin() + removeCase);
+            {
+                std::vector<DeflectionLimit> keepD;
+                for (DeflectionLimit d : app.gen.deflectionLimits) {
+                    if (d.loadCase == removeCase) continue;
+                    if (d.loadCase > removeCase) --d.loadCase;
+                    keepD.push_back(d);
+                }
+                app.gen.deflectionLimits = keepD;
+            }
             std::vector<FeatureLoad> keep;
             for (FeatureLoad l : app.gen.loads) {
                 if (l.loadCase == removeCase) continue;
@@ -1871,6 +1987,32 @@ void drawGenerateWindow(App& app, float height) {
         if (ImGui::Button("Add load case")) {
             app.cases.push_back(LoadCaseDef{"Load case " + std::to_string(app.cases.size() + 1), 1.0, true});
             app.activeCase = int(app.cases.size()) - 1;
+        }
+        // Free bodies: which feature deflections are measured against.
+        {
+            const GenerateSetup cg = currentGen(app);
+            bool anyFree = false;
+            for (size_t c = 0; c < app.cases.size(); ++c) anyFree = anyFree || (app.cases[c].enabled && caseIsFree(cg, c));
+            if (anyFree && !app.gen.features.empty()) {
+                ImGui::SeparatorText("Free bodies (load cases without supports)");
+                const int autoRef = [&] { GenerateSetup t = cg; t.referenceFeature = -1; return referenceFeatureOf(t); }();
+                const std::string autoLabel = "Automatic: " + app.gen.features[autoRef].name;
+                const std::string cur = app.gen.referenceFeature >= 0 && app.gen.referenceFeature < int(app.gen.features.size())
+                                            ? app.gen.features[app.gen.referenceFeature].name : autoLabel;
+                ImGui::SetNextItemWidth(S(220));
+                if (ImGui::BeginCombo("deflections relative to", cur.c_str())) {
+                    if (ImGui::Selectable(autoLabel.c_str(), app.gen.referenceFeature < 0)) app.gen.referenceFeature = -1;
+                    for (int q = 0; q < int(app.gen.features.size()); ++q) {
+                        ImGui::PushID(q);
+                        if (ImGui::Selectable(app.gen.features[q].name.c_str(), app.gen.referenceFeature == q)) app.gen.referenceFeature = q;
+                        ImGui::PopID();
+                    }
+                    ImGui::EndCombo();
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("A part held by nothing (a frame in flight) is balanced by the inertia of its masses.\n"
+                                      "Its deflections are measured against this feature (automatic: the one carrying the most mass).");
+            }
         }
         ImGui::TextDisabled(app.gen.masses.empty() ? "The dot marks the active case: the support, force and torque\nfields of a feature edit that case."
                                                     : "The dot marks the active case: the support, force and torque\nfields of a feature edit that case. The g-load pushes the masses.");
@@ -2185,7 +2327,8 @@ void drawRunWindow(App& app, float width, float height) {
         if (ImGui::Combo("goal", &formIdx, "Stiffest part at a given volume\0Lightest part within limits\0")) {
             app.opt.formulation = formIdx == 1 ? Formulation::MinVolume : Formulation::MinCompliance;
             if (formIdx == 1) { app.opt.optimizer = OptimizerKind::MMA; app.opt.betaMax = 32.0; }
-            if (formIdx == 1 && !app.opt.stressConstraint && !(app.opt.complianceLimit > 0)) app.opt.stressConstraint = true;
+            if (formIdx == 1 && !app.opt.stressConstraint && !(app.opt.complianceLimit > 0) && !(app.genMode && !app.gen.deflectionLimits.empty()))
+                app.opt.stressConstraint = true;
         }
         const bool minVol = app.opt.formulation == Formulation::MinVolume;
         if (!minVol) {
@@ -2193,8 +2336,26 @@ void drawRunWindow(App& app, float width, float height) {
             ImGui::InputDouble("volume fraction [-]", &app.opt.volfrac, 0.05, 0.1, "%.2f");
             app.opt.volfrac = std::clamp(app.opt.volfrac, 0.02, 1.0);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Share of the part's volume the result may use, e.g. 0.40 = 40 %% of the material.");
+            if (app.genMode) {
+                bool useG = app.gen.massBudget > 0;
+                if (ImGui::Checkbox("budget in grams instead", &useG)) app.gen.massBudget = useG ? 20.0 : 0.0;
+                if (useG) {
+                    ImGui::SameLine(); ImGui::SetNextItemWidth(80);
+                    ImGui::InputDouble("[g]", &app.gen.massBudget, 0, 0, "%.4g");
+                    app.gen.massBudget = std::max(app.gen.massBudget, 0.01);
+                    if (app.material.density > 0) {
+                        double lo[3], hi[3];
+                        envelopeBox(currentGen(app), lo, hi);
+                        const double env = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+                        ImGui::TextDisabled("%.4g g of %s = %.4g mm^3, about %.1f %% of the envelope\n(the volume fraction above is not used).", app.gen.massBudget,
+                                            app.material.name.c_str(), app.gen.massBudget * 1000 / app.material.density,
+                                            100 * app.gen.massBudget * 1000 / app.material.density / env);
+                    } else ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "The material needs a density for a budget in grams.");
+                }
+            }
         } else {
-            ImGui::TextDisabled("Minimizes material, starting from the full part,\nsubject to the stress limit and/or a compliance\nlimit (one or both must be set below).");
+            ImGui::TextDisabled(app.genMode ? "Minimizes material, starting from the full space,\nsubject to the stress limit, a compliance limit and/or\nthe features' deflection limits (step 1)."
+                                            : "Minimizes material, starting from the full part,\nsubject to the stress limit and/or a compliance\nlimit (one or both must be set below).");
             bool useC = app.opt.complianceLimit > 0;
             if (ImGui::Checkbox("compliance limit", &useC)) app.opt.complianceLimit = useC ? 1.0 : 0.0;
             if (useC) {
@@ -2209,6 +2370,29 @@ void drawRunWindow(App& app, float width, float height) {
         app.opt.rmin = std::max(app.opt.rmin, 0.0);
         ImGui::SameLine(); ImGui::TextDisabled("= %.1f voxels", app.opt.rmin / app.voxelSize);
         if (app.opt.rmin < 1.5 * app.voxelSize) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "Below 1.5 voxels the filter does little;\n2 or more keeps members resolvable.");
+        // Manufacturing rules (THEORY 17.11-17.12).
+        if (ImGui::Checkbox("erosion-robust design (experimental)", &app.opt.robust) && app.opt.robust) {
+            app.opt.optimizer = OptimizerKind::MMA;
+            if (!(app.opt.betaMax > 0)) app.opt.betaMax = 32.0;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The design must still work when every member is eroded (robust formulation:\n"
+                              "stiffness of the eroded design, volume of the dilated one; the exported part is\n"
+                              "the nominal design). Meant to keep members at least about one filter radius wide,\n"
+                              "but in the tests it did not measurably thicken members compared with the filter\n"
+                              "alone, so no minimum size is promised. The filter radius is what sets member size.");
+        bool printable = app.opt.overhangDir >= 0;
+        if (ImGui::Checkbox("printable without supports", &printable)) {
+            app.opt.overhangDir = printable ? 4 : -1;
+            if (printable) app.opt.optimizer = OptimizerKind::MMA;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("No overhang steeper than 45 degrees from the build direction: every bit of material\n"
+                              "rests on material below it (Langelaar's overhang filter). Pick the direction the part grows in.");
+        if (printable) {
+            ImGui::SameLine(); ImGui::SetNextItemWidth(S(70));
+            ImGui::Combo("build##bd", &app.opt.overhangDir, "+X\0-X\0+Y\0-Y\0+Z\0-Z\0");
+        }
         if (!app.genMode) ImGui::Checkbox("partial-volume boundary", &app.opt.partialVolume);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Voxels cut by the part's surface get stiffness and volume\nin proportion to how much of them is inside. Removes the\nvoxel staircase at holes and curved faces from the\noptimizer's own stresses (THEORY.md section 14).");
@@ -2316,6 +2500,13 @@ void drawRunWindow(App& app, float width, float height) {
             }
             ImGui::EndTable();
         }
+        if (app.genMode) {
+            const GenerateSetup cg = currentGen(app);
+            bool anyFree = false;
+            for (size_t c = 0; c < app.cases.size(); ++c) anyFree = anyFree || (app.cases[c].enabled && caseIsFree(cg, c));
+            if (anyFree && !cg.features.empty())
+                ImGui::TextColored(col::muted, "Free-body cases: max |u| is relative to '%s'.", cg.features[referenceFeatureOf(cg)].name.c_str());
+        }
         bool unconverged = false;
         for (const CaseRow& c : app.caseRows) unconverged = unconverged || (c.enabled && !c.converged);
         if (unconverged) ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "A solve did not converge: numbers above are unreliable.");
@@ -2351,6 +2542,33 @@ void drawRunWindow(App& app, float width, float height) {
                     ImGui::TableNextColumn(); ImGui::Text("%.3g", v.surfaceFree);
                 }
                 ImGui::EndTable();
+            }
+            {
+                bool anyDefl = false;
+                for (const CaseRow& c : app.caseRows) anyDefl = anyDefl || (c.enabled && !c.defl.empty());
+                if (anyDefl && ImGui::BeginTable("defl", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("deflection of");
+                    ImGui::TableSetupColumn("limit\n[mm]");
+                    ImGui::TableSetupColumn("optimized\n[mm]");
+                    ImGui::TableSetupColumn("final part\n[mm]");
+                    ImGui::TableHeadersRow();
+                    for (const CaseRow& c : app.caseRows) {
+                        if (!c.enabled) continue;
+                        const VerifyRow* vr = nullptr;
+                        for (const VerifyRow& v : app.verifyRows) if (v.name == c.name) vr = &v;
+                        for (size_t k = 0; k < c.defl.size() && k < c.deflName.size(); ++k) {
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn(); ImGui::TextUnformatted(c.deflName[k].c_str());
+                            ImGui::TableNextColumn(); ImGui::Text("%.3g", c.deflLimit[k]);
+                            ImGui::TableNextColumn(); ImGui::Text("%.3g", c.defl[k]);
+                            ImGui::TableNextColumn();
+                            if (vr && k < vr->defl.size())
+                                ImGui::TextColored(vr->defl[k] > 1.02 * c.deflLimit[k] ? ImVec4(1, 0.35f, 0.35f, 1) : ImVec4(0.5f, 0.9f, 0.5f, 1), "%.3g", vr->defl[k]);
+                            else ImGui::TextDisabled("-");
+                        }
+                    }
+                    ImGui::EndTable();
+                }
             }
             ImGui::TextColored(app.exportOpenEdges == 0 ? ImVec4(0.75f, 0.75f, 0.75f, 1) : ImVec4(1, 0.35f, 0.35f, 1), "%zu triangles, %s, %.4g mm^3", app.exportTriangles,
                                app.exportOpenEdges == 0 ? "watertight" : "NOT watertight", app.exportVolume);
@@ -2652,6 +2870,7 @@ int main(int argc, char** argv) {
     struct Click { float x, y; bool ctrl; };
     std::vector<Click> clicks;
     int shotIter = 0;
+    int selectFeature = -2; // -1: none selected
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--run") autoRun = true;
@@ -2665,6 +2884,7 @@ int main(int argc, char** argv) {
         else if (a == "--save-project" && i + 1 < argc) saveArg = argv[++i];
         else if (a == "--size" && i + 2 < argc) { winW = std::atoi(argv[++i]); winH = std::atoi(argv[++i]); }
         else if (a == "--view" && i + 1 < argc) view = argv[++i];
+        else if (a == "--select-feature" && i + 1 < argc) selectFeature = std::atoi(argv[++i]);
         else if (a == "--shot-iter" && i + 1 < argc) shotIter = std::atoi(argv[++i]);
         else if ((a == "--click" || a == "--ctrl-click") && i + 2 < argc) { const float x = float(std::atof(argv[++i])), y = float(std::atof(argv[++i])); clicks.push_back(Click{x, y, a == "--ctrl-click"}); }
         else if (a == "--select-near" && i + 3 < argc) { for (int k = 0; k < 3; ++k) selectNear[k] = std::atof(argv[++i]); haveSelect = true; }
@@ -2725,6 +2945,7 @@ int main(int argc, char** argv) {
             std::snprintf(app.pathInput, sizeof(app.pathInput), "%s", openPath.c_str());
             loadFile(app, openPath);
         }
+        if (app.genMode && selectFeature >= -1 && selectFeature < int(app.gen.features.size())) app.selFeature = selectFeature;
         if (app.haveMesh) {
             if (voxelArg > 0) { app.voxelSize = voxelArg; if (projectArg.empty()) { doVoxelize(app); app.showMesh = false; app.showVoxels = true; } }
             if (haveSelect) { app.selection = {faceNearPoint(app.mesh, selectNear)}; buildMeshBuffers(app); }
@@ -2836,14 +3057,14 @@ int main(int argc, char** argv) {
                             (!working && app.haveAnalysis && exportArg.empty() && resultView.empty());
                 if (app.haveMesh && !app.runner->active && !checksCurrent(app) && !hasErrors(app.quickIssues) && frame < 600) ready = false;
                 if (ready && frame >= 5) {
-                    // Draw one more frame so the UI reflects the final state, then capture.
-                    static bool armed = false;
-                    if (armed) {
+                    // Draw a few more frames so the UI reflects the final state (auto-sized cards
+                    // measure their content one frame after they appear), then capture.
+                    static int armed = 0;
+                    if (++armed > 3) {
                         rc = writePPM(shotPath, w, h) && app.haveMesh && app.runError.empty() ? 0 : 2;
                         if (!app.runError.empty()) std::fprintf(stderr, "%s\n", app.runError.c_str());
                         break;
                     }
-                    armed = true;
                 }
             }
             glfwSwapBuffers(win);

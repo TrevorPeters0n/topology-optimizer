@@ -62,6 +62,21 @@
 //     0.25 mm rounds by up to one step; the example's load hole was also moved
 //     out of a wall bolt's bolt path), and the final-part analysis
 //     gives a finite safety factor. Reported: iterations, compliance, mass, SF.
+//  8. Envelope on voxel faces (added in phase 3, after a quad frame's export had 31 % less
+//     material than its optimized design: its skins lay in a voxel layer that straddled the
+//     envelope boundary, counted whole by the voxel model and cut in half by the export).
+//     For h = 1 and 0.7 mm and margins that are not whole voxels: the envelope's faces lie on
+//     voxel faces (1e-6 voxels), and the export of a fully solid design encloses the voxel
+//     model's volume within 2 % (holes and bolt paths are sampled at voxel centres there).
+//     Then a design of one-voxel skins on the two z faces of the envelope (plus the features):
+//     the export within 5 % of the voxel model (density beyond the envelope is continued from
+//     inside, so the envelope face, not interpolation towards 0, ends the material).
+//     First run: skins -8.6 % at h = 1 (fine at 0.7). Split up, the skins alone were 8.7 %
+//     thin: where the envelope fills the model grid exactly (no padding on that axis), its
+//     faces lay on the edge of the export's sampling grid and the isosurface closed ~1/12
+//     voxel inside. The sampling grid now extends one voxel beyond; skins alone -0.4 %.
+//     (Features alone differ by -8 % at 1 mm: voxel-centre sampling of small bosses, known
+//     from part 1; this check includes them, hence its 5 %.)
 #include "check.h"
 #include "core/generate.h"
 #include "core/isosurface.h"
@@ -326,6 +341,59 @@ int main() {
                     v.meshVolume * s.material.density / 1000, s.material.name.c_str(), v.surfaceStress[0], v.surfaceMinSafetyFactor);
         tt::checkTrue(std::isfinite(v.surfaceMinSafetyFactor) && v.surfaceMinSafetyFactor > 0, "finite safety factor");
         saveSTLBinary("test_generate_bracket.stl", surf);
+    }
+    std::printf("8. Envelope on voxel faces (voxel model and export agree)\n");
+    {
+        for (double h : {1.0, 0.7}) {
+            GenerateSetup s = exampleBracket();
+            s.voxelSize = h;
+            s.margin[4] = 3.3; s.margin[5] = 2.9; // sizes that are not whole voxels
+            const GenerateModel m = buildGenerated(s);
+            const Grid& g = m.problem.grid;
+            double lo[3], hi[3];
+            envelopeBox(s, lo, hi);
+            double worst = 0;
+            for (int a = 0; a < 3; ++a)
+                for (double x : {lo[a], hi[a]}) {
+                    const double t = (x - g.origin[a]) / g.h;
+                    worst = std::max(worst, std::abs(t - std::round(t)));
+                }
+            // Fully solid design: the export must enclose what the voxel model holds.
+            std::vector<float> one(g.numElems(), 0.0f);
+            size_t inPart = 0;
+            for (size_t e = 0; e < one.size(); ++e) if (m.problem.cls[e] != Outside) { one[e] = 1.0f; ++inPart; }
+            const double vModel = double(inPart) * h * h * h;
+            const double vExport = generatedSurface(s, g, one, 0.5f, 2, 0).signedVolume();
+            std::printf("  h = %.2g mm: envelope faces off the voxel faces by %.2e voxels; volume voxel model %.1f mm^3, export %.1f mm^3 (%+.2f %%)\n", h,
+                        worst, vModel, vExport, 100 * (vExport / vModel - 1));
+            char msg[96];
+            std::snprintf(msg, sizeof msg, "h = %.2g: envelope faces on voxel faces [voxels]", h);
+            tt::checkBelow(worst, 1e-6, msg);
+            std::snprintf(msg, sizeof msg, "h = %.2g: export volume of a full design vs voxel model", h);
+            tt::checkRel(vExport, vModel, 0.02, msg);
+            // Two one-voxel skins on the envelope's z faces (plus the features): the export must
+            // carry them to the faces, as the voxel model does.
+            std::vector<float> skin(g.numElems(), 0.0f);
+            size_t nSkin = 0;
+            const int k0 = int(std::lround((lo[2] - g.origin[2]) / g.h)), k1 = int(std::lround((hi[2] - g.origin[2]) / g.h)) - 1;
+            for (size_t e = 0; e < skin.size(); ++e) {
+                const int k = int(e / (size_t(g.nx) * g.ny));
+                const bool on = (k == k0 || k == k1) && m.problem.cls[e] == Design;
+                if (on) skin[e] = 1.0f;
+                if (on || m.problem.cls[e] == Solid) ++nSkin;
+            }
+            const double vSkinModel = double(nSkin) * h * h * h, vSkin = generatedSurface(s, g, skin, 0.5f, 2, 0).signedVolume();
+            std::printf("  h = %.2g mm: skins + features: voxel model %.1f mm^3, export %.1f mm^3 (%+.2f %%)\n", h, vSkinModel, vSkin, 100 * (vSkin / vSkinModel - 1));
+            {
+                size_t ns = 0;
+                for (uint8_t c : m.problem.cls) ns += c == Solid;
+                const double vf = generatedSurface(s, g, std::vector<float>(g.numElems(), 0.0f), 0.5f, 2, 0).signedVolume();
+                std::printf("    (features alone: voxel model %.1f mm^3, export %.1f mm^3; skins alone: %.1f vs %.1f mm^3)\n", double(ns) * h * h * h, vf,
+                            vSkinModel - double(ns) * h * h * h, vSkin - vf);
+            }
+            std::snprintf(msg, sizeof msg, "h = %.2g: export volume of one-voxel skins on the envelope faces vs voxel model", h);
+            tt::checkRel(vSkin, vSkinModel, 0.05, msg);
+        }
     }
     return tt::finish("test_generate");
 }

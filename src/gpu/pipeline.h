@@ -3,6 +3,7 @@
 // and the adjoint/chain-rule sensitivities back to x. See docs/THEORY.md sections 4-5.
 #pragma once
 #include "../core/problem.h"
+#include "../core/am_filter.h"
 #include "solver.h"
 #include <memory>
 #include <vector>
@@ -11,7 +12,8 @@ namespace topopt::gpu {
 
 struct EvalResult {
     double objective = 0;            // sum_i w_i f_i^T u_i  [N mm]
-    double volume = 0;               // mean xPhys over in-part voxels [-]
+    double volume = 0;               // mean xPhys over in-part voxels [-] (robust: of the dilated design)
+    double volumeNominal = 0;        // of the nominal design (= volume unless robust)
     std::vector<double> compliance;  // per load case (0 for disabled cases)
     std::vector<SolveStats> stats;   // per load case
     int pcgIters = 0;                // total over load cases (including adjoint solves)
@@ -19,6 +21,10 @@ struct EvalResult {
     // relaxed von Mises stress [MPa]; with wantGrad also d(p-norm)/dx on the host.
     std::vector<double> stressPN, stressMax;
     std::vector<std::vector<real>> dStress;
+    // Deflection limits (LoadCase::dispLimits), per load case and limit: the measure q [mm] and,
+    // with wantGrad, dq/dx on the host (grid-ordered).
+    std::vector<std::vector<double>> dispQ;
+    std::vector<std::vector<std::vector<real>>> dDisp;
 };
 
 class Pipeline {
@@ -40,7 +46,12 @@ public:
 
     void setDesign(const std::vector<real>& x);   // passive voxels are overwritten (1 / 0)
     std::vector<real> design() const { return dense(x_.data()); }
-    std::vector<real> physicalDensity() const { return dense(xPhys_.data()); }
+    // The density that is built: the nominal design (robust), the printed one (overhang filter),
+    // or plain xPhys.
+    std::vector<real> physicalDensity();
+    // The field the part is exported from (filtered density; with the overhang filter, clipped
+    // where the filter removed unsupported material).
+    std::vector<real> exportField();
     std::vector<real> filteredDensity() const { return dense(xTilde_.data()); }
     // Von Mises stress [MPa] and displacement magnitude [mm] per voxel for a load case, from the
     // displacements of the last evaluate(). Voxels with physical density below `threshold` get 0.
@@ -89,6 +100,19 @@ private:
     // stress constraint only
     DeviceBuffer<real> sig_, gS_;
     std::vector<DeviceBuffer<double>> lam_;   // adjoint per load case (warm start)
+    std::vector<std::vector<DeviceBuffer<double>>> lamD_; // deflection-limit adjoints per case and limit (warm start)
+    DeviceBuffer<real> gD_;                   // scratch for deflection-limit gradients
+    // Manufacturing rules.
+    std::unique_ptr<AMFilter> am_;
+    std::vector<double> amBlue_, amXi_;       // grid-ordered blueprint / printed density of the last update
+    DeviceBuffer<real> xAlt_;                 // robust: dilated / nominal projection scratch
+    double volNominal_ = 0;
+    double etaFE() const { return set_.robust ? set_.eta + set_.robustDelta : set_.eta; }
+    double etaV() const { return set_.robust ? set_.eta - set_.robustDelta : set_.eta; }
+    double lastBeta_ = 0;
+    // d/dxPhys -> d/dxTilde (through the overhang filter when on, then the projection at eta).
+    void chainToTilde(real* buf, double beta, bool throughAM, double eta);
+    double volumeOf(const real* dens) const;
     DeviceBuffer<double> rhs_;
     std::vector<int> bcGroup_; // load cases with identical supports share a group
     int currentGroup_ = -1;

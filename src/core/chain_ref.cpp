@@ -1,7 +1,9 @@
 #include "chain_ref.h"
 #include "element.h"
+#include "am_filter.h"
 #include "ref_fe.h"
 #include <cmath>
+#include <memory>
 
 namespace topopt {
 
@@ -81,8 +83,17 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
                 dproj[e] = beta * (1 - t * t) / den;
             } else { xp[e] = xt[e]; dproj[e] = 1; }
         } else xp[e] = (c == Solid) ? 1.0 : 0.0;
-        if (c != Outside) res.volume += prob.fillAt(e) * xp[e];
     }
+    // Overhang filter: the FE (and volume) use the printed density.
+    std::unique_ptr<AMFilter> am;
+    if (set.overhangDir >= 0) {
+        am.reset(new AMFilter(g, prob.cls, set.overhangDir, set.amP, set.amEps));
+        std::vector<double> xi;
+        am->forward(xp, xi);
+        xp = xi;
+    }
+    for (size_t e = 0; e < ne; ++e)
+        if (prob.cls[e] != Outside) res.volume += prob.fillAt(e) * xp[e];
     res.volume /= nInPart;
 
     const double E0H = prob.material.E * g.h, EminH = set.eminRatio * E0H;
@@ -92,6 +103,8 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
     const KE24 ke = elementStiffness(prob.material.nu);
     std::vector<double> dcPhys(ne, 0.0);
     res.compliance.assign(prob.cases.size(), 0.0);
+    res.dispQ.assign(prob.cases.size(), {});
+    res.dDisp.assign(prob.cases.size(), {});
     for (size_t i = 0; i < prob.cases.size(); ++i) {
         const LoadCase& lc = prob.cases[i];
         if (!lc.enabled || lc.weight == 0) continue;
@@ -103,6 +116,35 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
         for (size_t q = 0; q < f.size(); ++q) c += f[q] * u[q];
         res.compliance[i] = c;
         res.objective += lc.weight * c;
+        // Deflection limits: q and, by an adjoint solve K lambda = dq/du, dq/dx.
+        for (const DispLimit& dl : lc.dispLimits) {
+            double ub[3];
+            const double q = dispMeasure(dl, u, ub);
+            res.dispQ[i].push_back(q);
+            if (!wantGrad) continue;
+            std::vector<double> w;
+            dispAdjointLoad(dl, ub, q, 3 * nn, w);
+            const std::vector<double> lamv = fe.solve(w);
+            std::vector<double> dq(ne, 0.0);
+            for (int ek = 0; ek < g.nz; ++ek)
+                for (int ej = 0; ej < g.ny; ++ej)
+                    for (int ei = 0; ei < g.nx; ++ei) {
+                        const size_t e = g.elem(ei, ej, ek);
+                        if (prob.cls[e] == Outside) continue;
+                        double ue[24], le[24];
+                        for (int m = 0; m < 8; ++m) {
+                            const size_t n = g.elemNode(ei, ej, ek, m);
+                            for (int a = 0; a < 3; ++a) { ue[3 * m + a] = u[3 * n + a]; le[3 * m + a] = lamv[3 * n + a]; }
+                        }
+                        double bl = 0;
+                        for (int r = 0; r < 24; ++r) for (int cc = 0; cc < 24; ++cc) bl += le[r] * ke[r * 24 + cc] * ue[cc];
+                        const double dE = prob.fillAt(e) * ((penal == 1.0 ? 1.0 : penal * std::pow(xp[e], penal - 1)) * (E0H - EminH));
+                        dq[e] = -dE * bl;
+                    }
+            if (am) { std::vector<double> t; am->adjoint(dq, t); dq = t; }
+            for (size_t e = 0; e < ne; ++e) dq[e] *= dproj[e];
+            res.dDisp[i].push_back(filt.transpose(dq));
+        }
         if (!wantGrad) continue;
         for (int ek = 0; ek < g.nz; ++ek)
             for (int ej = 0; ej < g.ny; ++ej)
@@ -217,6 +259,17 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
     }
 
     res.xPhys = xp;
+    // d/d(printed) -> d/d(blueprint) through the overhang filter.
+    auto toBlue = [&](std::vector<double>& v) {
+        if (!am) return;
+        std::vector<double> out;
+        am->adjoint(v, out);
+        v = out;
+    };
+    if (wantGrad) {
+        for (auto& dd : dsPhys) if (!dd.empty()) toBlue(dd);
+        toBlue(dcPhys);
+    }
     if (wantGrad && set.stressConstraint) {
         res.dStress.assign(dsPhys.size(), {});
         for (size_t i = 0; i < dsPhys.size(); ++i) {
@@ -227,10 +280,12 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
         }
     }
     if (wantGrad) {
-        std::vector<double> a(ne), b(ne);
+        std::vector<double> a(ne), b(ne), bv(ne);
+        for (size_t e = 0; e < ne; ++e) bv[e] = prob.cls[e] == Outside ? 0.0 : prob.fillAt(e) / nInPart;
+        toBlue(bv);
         for (size_t e = 0; e < ne; ++e) {
             a[e] = dcPhys[e] * dproj[e];
-            b[e] = dproj[e] * prob.fillAt(e) / nInPart;
+            b[e] = dproj[e] * bv[e];
         }
         res.dc = filt.transpose(a);
         res.dv = filt.transpose(b);
