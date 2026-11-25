@@ -73,6 +73,12 @@ Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(
     x_.resize(ne_); xNew_.resize(ne_); xTilde_.resize(ne_); xPhys_.resize(ne_);
     dc_.resize(ne_); dv_.resize(ne_); invW_.resize(ne_); tmp_.resize(ne_);
     filterWeights(dims_, R_, cls_.data(), invW_.data());
+    if (!prob_.filterNorm.empty()) {
+        if (prob_.filterNorm.size() != gne_) throw std::runtime_error("Pipeline: filterNorm has the wrong size");
+        std::vector<real> inv(gne_, real(0));
+        for (size_t e = 0; e < gne_; ++e) inv[e] = prob_.filterNorm[e] > 0 ? real(1.0 / double(prob_.filterNorm[e])) : real(0);
+        invW_.upload(toStored(inv));
+    }
     partVol_ = double(nInPart_);
     if (!prob_.fill.empty()) {
         if (prob_.fill.size() != gne_) throw std::runtime_error("Pipeline: fill array has wrong size");

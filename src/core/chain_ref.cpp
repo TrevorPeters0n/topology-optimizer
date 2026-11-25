@@ -17,7 +17,8 @@ struct Filter {
     double R;
     std::vector<double> W;
 
-    Filter(const Grid& g_, const std::vector<uint8_t>& cls_, double R_) : g(g_), cls(cls_), R(R_), W(g_.numElems(), 0.0) {
+    Filter(const Grid& g_, const std::vector<uint8_t>& cls_, double R_, const std::vector<float>& norm) : g(g_), cls(cls_), R(R_), W(g_.numElems(), 0.0) {
+        if (!norm.empty()) { for (size_t e = 0; e < W.size(); ++e) W[e] = norm[e]; return; }
         forEachPair([&](size_t e, size_t, double w) { W[e] += w; });
     }
     template <class F> void forEachPair(F&& fn) const {
@@ -68,7 +69,7 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
     }
     double R = set.rmin / g.h;
     if (R <= 0) R = 1e-3;
-    const Filter filt(g, prob.cls, R);
+    const Filter filt(g, prob.cls, R, prob.filterNorm);
     const std::vector<double> xt = filt.forward(x);
 
     const double eta = set.eta;

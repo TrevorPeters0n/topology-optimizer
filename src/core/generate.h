@@ -191,6 +191,14 @@ std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, siz
 // fraction (needs the model for the envelope volume). Throws if the budget needs a density.
 OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m);
 
+// Filter normalisation that pads the envelope with empty space (THEORY 17.16): the full kernel
+// weight, except across the faces normal to `flatAxis` (a flat plate's thickness; -1 = none),
+// where the filter stays renormalised so the plate keeps its full thickness. rVox: filter radius
+// in voxels; layers lo..hi along flatAxis are the envelope's.
+std::vector<float> paddedFilterNorm(const Grid& g, const std::vector<uint8_t>& cls, double rVox, int flatAxis, int lo, int hi);
+// The filter radius [mm] a setup runs with (the minimum thickness, when that rule is on).
+double filterRadiusOf(const GenerateSetup& s);
+
 // Builds the voxel problem. Throws std::runtime_error with a readable message if a feature
 // is too small for the voxel size, a load refers to a missing feature or load case, etc.
 GenerateModel buildGenerated(const GenerateSetup& s);

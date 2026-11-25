@@ -53,6 +53,12 @@ struct Problem {
     // one density (the optimizer averages the design and every gradient over each group). -1 or
     // empty: no grouping.
     std::vector<int32_t> designGroup;
+    // Density-filter normalisation per voxel (THEORY 17.16): the sum of filter weights the
+    // filtered density is divided by. Empty: the sum over in-part neighbours (the filter is
+    // renormalised at the part's boundary, the classic choice). The minimum-thickness rule sets
+    // the full kernel weight instead, so space outside the envelope counts as empty and a thin
+    // skin along the envelope is not cheaper than a thin member anywhere else.
+    std::vector<float> filterNorm;
     double fillAt(size_t e) const { return fill.empty() ? 1.0 : double(fill[e]); }
 };
 
@@ -132,6 +138,8 @@ struct OptSettings {
     // Floating material (THEORY 17.15): once continuation has finished, after every update the
     // Design voxels of face-connected pieces that hold no keep-solid voxel get density 0.
     bool removeIslands = false;
+    // Minimum member thickness [mm] (THEORY 17.16-17.17); 0 = off.
+    double minThickness = 0;
 };
 
 // Hook for external warm starts (e.g. a future ML surrogate): anything that can

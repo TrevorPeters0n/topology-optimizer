@@ -460,6 +460,15 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
     std::vector<int16_t> voidOf;
     classifyVoxels(s, g, p.cls, &out.featureOf, &voidOf);
     if (s.rules.any()) p.designGroup = shapeRuleGroups(s, g, p.cls);
+    if (s.settings.minThickness > 0) {
+        int klo = 0, khi = 0, ax = -1;
+        if (s.rules.flat) {
+            ax = std::clamp(s.rules.flatAxis, 0, 2);
+            klo = int(std::lround((lo[ax] - g.origin[ax]) / g.h));
+            khi = int(std::lround((hi[ax] - g.origin[ax]) / g.h)) - 1;
+        }
+        p.filterNorm = paddedFilterNorm(g, p.cls, filterRadiusOf(s) / g.h, ax, klo, khi);
+    }
     // Every feature must show up in the voxel model.
     std::vector<size_t> nvox(s.features.size(), 0);
     for (size_t e = 0; e < ne; ++e) if (out.featureOf[e] >= 0) ++nvox[out.featureOf[e]];
@@ -741,6 +750,38 @@ OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
     }
     return o;
 }
+
+std::vector<float> paddedFilterNorm(const Grid& g, const std::vector<uint8_t>& cls, double rVox, int flatAxis, int lo, int hi) {
+    const size_t ne = g.numElems();
+    std::vector<float> norm(ne, 0.0f);
+    const int rr = int(std::ceil(rVox));
+    // Same weights (and float arithmetic) as the GPU filter kernel.
+    const float R = float(rVox > 0 ? rVox : 1e-3);
+    for (int k = 0; k < g.nz; ++k)
+        for (int j = 0; j < g.ny; ++j)
+            for (int i = 0; i < g.nx; ++i) {
+                const size_t e = g.elem(i, j, k);
+                if (cls[e] == Outside) continue;
+                const int c[3] = {i, j, k};
+                double s = 0;
+                for (int dz = -rr; dz <= rr; ++dz)
+                    for (int dy = -rr; dy <= rr; ++dy)
+                        for (int dx = -rr; dx <= rr; ++dx) {
+                            const float w = R - std::sqrt(float(dx * dx + dy * dy + dz * dz));
+                            if (w <= 0.0f) continue;
+                            if (flatAxis >= 0) {
+                                const int d[3] = {dx, dy, dz};
+                                const int q = c[flatAxis] + d[flatAxis];
+                                if (q < lo || q > hi) continue; // across the plate's faces: renormalised
+                            }
+                            s += double(w);
+                        }
+                norm[e] = float(s);
+            }
+    return norm;
+}
+
+double filterRadiusOf(const GenerateSetup& s) { return s.settings.minThickness > 0 ? s.settings.minThickness : s.settings.rmin; }
 
 int referenceFeatureOf(const GenerateSetup& s) {
     if (s.referenceFeature >= 0 && s.referenceFeature < int(s.features.size())) return s.referenceFeature;
