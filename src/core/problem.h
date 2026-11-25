@@ -129,6 +129,9 @@ struct OptSettings {
     // nominal design. With delta = 0.25 the smallest member (and hole) is about rmin wide.
     bool robust = false;
     double robustDelta = 0.25;
+    // Floating material (THEORY 17.15): once continuation has finished, after every update the
+    // Design voxels of face-connected pieces that hold no keep-solid voxel get density 0.
+    bool removeIslands = false;
 };
 
 // Hook for external warm starts (e.g. a future ML surrogate): anything that can

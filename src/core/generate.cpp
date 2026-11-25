@@ -1,5 +1,6 @@
 #include "generate.h"
 #include "isosurface.h"
+#include "connectivity.h"
 #include "parallel.h"
 #include "rigid.h"
 #include "project_io.h"
@@ -730,6 +731,7 @@ std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, siz
 
 OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
     OptSettings o = s.settings;
+    o.removeIslands = true; // generated parts: floating material is removed in the final stage
     if (s.massBudget > 0 && o.formulation == Formulation::MinCompliance) {
         if (!(s.material.density > 0)) throw std::runtime_error("generate: a mass budget in grams needs the material's density.");
         size_t inPart = 0;
@@ -750,7 +752,8 @@ int referenceFeatureOf(const GenerateSetup& s) {
     return best;
 }
 
-TriMesh generatedSurface(const GenerateSetup& s, const Grid& g, const std::vector<float>& filteredIn, float iso, int upsample, int smoothIters) {
+TriMesh generatedSurface(const GenerateSetup& s, const Grid& g, const std::vector<float>& filteredIn, float iso, int upsample, int smoothIters,
+                         SurfaceReport* report) {
     if (filteredIn.size() != g.numElems()) throw std::runtime_error("generatedSurface: field size does not match the grid");
     // Shape rules: the filtered density of a group's voxels is averaged, so the exported part is
     // exactly symmetric / an exact extrusion (the filter itself blurs slightly differently next
@@ -880,6 +883,13 @@ TriMesh generatedSurface(const GenerateSetup& s, const Grid& g, const std::vecto
                 }
             }
         });
+    }
+    // Sub-voxel slivers not attached to the part (thin near-threshold density meeting an exact
+    // feature surface): drop them (THEORY 17.15).
+    {
+        SurfaceReport r;
+        r.piecesDropped = dropSmallPieces(m, g.h * g.h * g.h, &r.volumeDropped, &r.extraPieces);
+        if (report) *report = r;
     }
     return m;
 }

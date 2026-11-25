@@ -1,4 +1,5 @@
 #include "optimizer.h"
+#include "../core/connectivity.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -23,6 +24,8 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
     }
     if (designIdx_.empty()) throw std::runtime_error("Optimizer: no design voxels");
     for (uint32_t e : designIdx_) designStored_.push_back(uint32_t(pipe_->storedIndex(e)));
+    cls_ = problem.cls;
+    groupGrid_ = problem.designGroup;
     // Shape rules: compact group ids over the design variables.
     if (!problem.designGroup.empty()) {
         std::vector<int32_t> compact;
@@ -140,6 +143,33 @@ void Optimizer::averageStored(real* devStored) const {
     averageHost(v);
     for (size_t j = 0; j < v.size(); ++j) a[designStored_[j]] = real(v[j]);
     deviceUpload(devStored, a.data(), ns * sizeof(real));
+}
+
+size_t Optimizer::removeFloating(size_t* detached) {
+    pipe_->updatePhysical(beta_);
+    const std::vector<real> phys = pipe_->physicalDensity();
+    std::vector<uint8_t> mask;
+    const FloatingReport r = findFloating(pipe_->problem().grid, cls_, std::vector<float>(phys.begin(), phys.end()), 0.5, &mask);
+    if (detached) *detached = r.detachedFeaturePieces;
+    if (r.floatingVoxels == 0) return 0;
+    std::vector<real> x = pipe_->design();
+    size_t n = 0;
+    if (!groupGrid_.empty()) {
+        // Shape rules: a group loses its density if any member floats (keeps the design in the rule's subspace).
+        std::vector<uint8_t> dropGroup;
+        for (size_t e = 0; e < mask.size(); ++e)
+            if (mask[e] && groupGrid_[e] >= 0) {
+                if (size_t(groupGrid_[e]) >= dropGroup.size()) dropGroup.resize(size_t(groupGrid_[e]) + 1, 0);
+                dropGroup[groupGrid_[e]] = 1;
+            }
+        for (size_t e = 0; e < x.size(); ++e)
+            if (cls_[e] == Design && ((groupGrid_[e] >= 0 && size_t(groupGrid_[e]) < dropGroup.size() && dropGroup[groupGrid_[e]]) || mask[e]))
+                if (x[e] != 0) { x[e] = 0; ++n; }
+    } else {
+        for (size_t e = 0; e < x.size(); ++e) if (mask[e] && x[e] != 0) { x[e] = 0; ++n; }
+    }
+    pipe_->setDesign(x);
+    return n;
 }
 
 void Optimizer::updateOC() {
@@ -318,6 +348,9 @@ bool Optimizer::step(IterInfo& info) {
     if (set_.changeOnPhysical) physOld = pipe_->physicalDensity(); // of the design just analysed
 
     if (set_.optimizer == OptimizerKind::OC) updateOC(); else updateMMA(r);
+    // Floating material: only in the final continuation stage, when the design is nearly black and
+    // white (earlier, "connected at 0.5" means little and removal would fight the optimizer).
+    if (set_.removeIslands && continuationDone()) info.floatingRemoved = removeFloating(&info.detachedFeatures);
     for (size_t k = 0; k < stressCases_.size(); ++k) info.stressPN = std::max(info.stressPN, stressNorm_[k] * r.stressPN[stressCases_[k]]);
 
     const std::vector<real> xn = pipe_->design();

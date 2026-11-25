@@ -115,8 +115,10 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
                 set.stressConstraint ? "  peak vM [MPa]" : "");
     gpu::IterInfo info;
     bool more = true;
+    size_t floatingTotal = 0, floatingIters = 0;
     while (more) {
         more = opt.step(info);
+        if (info.floatingRemoved) { floatingTotal += info.floatingRemoved; ++floatingIters; }
         std::printf("%5d %14.6e %8.4f %8.4f %6.2f %6.1f %8d %8.3f", info.iter, info.objective, info.volume, info.change,
                     info.penal, info.beta, info.pcgIters, info.seconds);
         if (set.stressConstraint) std::printf("  %13.5g", info.stressMax);
@@ -124,6 +126,9 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         std::fflush(stdout);
     }
     std::printf("Stopped: %s\n", info.stopReason.c_str());
+    if (set.removeIslands)
+        std::printf("Floating material: %zu voxels removed in %zu iterations%s\n", floatingTotal, floatingIters,
+                    info.detachedFeatures ? "; WARNING: a feature is not connected to the rest of the part" : "");
     const gpu::EvalResult fin = opt.evaluateCurrent();
     const double total = now() - t0;
     const std::vector<gpu::real> rho = opt.pipeline().physicalDensity();
@@ -429,7 +434,14 @@ int main(int argc, char** argv) {
                         gs.voxelSize);
             const int up = std::stoi(option("--upsample", std::to_string(gs.exportUpsample).c_str()));
             const int sm = std::stoi(option("--smooth", std::to_string(gs.smoothIters).c_str()));
-            const SurfaceFn fn = [&gs, &gm, up, sm](const std::vector<float>& filt) { return generatedSurface(gs, gm.problem.grid, filt, 0.5f, up, sm); };
+            const SurfaceFn fn = [&gs, &gm, up, sm](const std::vector<float>& filt) {
+                SurfaceReport sr;
+                TriMesh t = generatedSurface(gs, gm.problem.grid, filt, 0.5f, up, sm, &sr);
+                if (sr.piecesDropped || sr.extraPieces)
+                    std::printf("Export: dropped %zu sub-voxel piece(s) not attached to the part (%.3g mm^3)%s\n", sr.piecesDropped, sr.volumeDropped,
+                                sr.extraPieces ? "; WARNING: the part has more than one sizeable piece" : "");
+                return t;
+            };
             const OptSettings es = effectiveSettings(gs, gm);
             if (gs.massBudget > 0 && es.formulation == Formulation::MinCompliance)
                 std::printf("Mass budget %.4g g of %s = volume fraction %.4f of the envelope\n", gs.massBudget, gs.material.name.c_str(), es.volfrac);

@@ -202,8 +202,11 @@ GenerateModel buildGenerated(const GenerateSetup& s);
 // place, so holes and pad faces stay exact while the generated members are smoothed.
 // smoothIters is counted at voxel scale (applied upsample^2 times on the finer mesh).
 // `filtered` is per voxel of model.problem.grid.
+// Sub-voxel pieces of the surface that are not attached to the part (smaller than one voxel) are
+// dropped; `report` (optional) says how many, and how many larger separate pieces were kept.
+struct SurfaceReport { size_t piecesDropped = 0, extraPieces = 0; double volumeDropped = 0; };
 TriMesh generatedSurface(const GenerateSetup& s, const Grid& grid, const std::vector<float>& filtered, float iso = 0.5f, int upsample = 2,
-                         int smoothIters = 10);
+                         int smoothIters = 10, SurfaceReport* report = nullptr);
 
 // Line segments (pairs of points) outlining a keep-out, for drawing.
 std::vector<std::array<double, 3>> keepOutWireframe(const KeepOut& k);

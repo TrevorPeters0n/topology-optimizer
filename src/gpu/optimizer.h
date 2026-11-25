@@ -22,6 +22,8 @@ struct IterInfo {
     std::vector<double> compliance;
     double stressMax = 0;   // largest relaxed von Mises over the constrained voxels and load cases [MPa] (stress constraint only)
     double stressPN = 0;    // largest normalized p-norm c * PN [MPa]; this is what is held below the limit
+    size_t floatingRemoved = 0;   // Design voxels of floating pieces set to 0 after this update (removeIslands)
+    size_t detachedFeatures = 0;  // feature pieces not connected to the main one (reported, never removed)
     std::string stopReason; // non-empty on the last iteration
 };
 
@@ -76,6 +78,10 @@ private:
     void averageHost(std::vector<double>& v) const;    // over design variables (length n)
     void averageDeviceRow(double* dev) const;          // device row of n doubles
     void averageStored(real* devStored) const;         // device stored-voxel array (dc, dv, x)
+    // Floating material: zero the design of pieces without a feature; returns the voxels removed.
+    size_t removeFloating(size_t* detached);
+    std::vector<uint8_t> cls_;                          // voxel classes (grid)
+    std::vector<int32_t> groupGrid_;                    // shape-rule group per grid voxel (or empty)
 };
 
 } // namespace topopt::gpu
