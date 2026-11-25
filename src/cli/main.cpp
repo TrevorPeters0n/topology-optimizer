@@ -433,7 +433,7 @@ int main(int argc, char** argv) {
             size_t nd = 0, ns = 0;
             for (uint8_t c : gm.problem.cls) { nd += c == Design; ns += c == Solid; }
             std::printf("Generate: %zu features, %zu keep-outs; envelope voxels: %zu design + %zu feature voxels of %.4g mm\n", gs.features.size(), gs.keepOuts.size(), nd, ns,
-                        gs.voxelSize);
+                        effectiveVoxelSize(gs));
             const int up = std::stoi(option("--upsample", std::to_string(gs.exportUpsample).c_str()));
             const int sm = std::stoi(option("--smooth", std::to_string(gs.smoothIters).c_str()));
             const SurfaceFn fn = [&gs, &gm, up, sm](const std::vector<float>& filt) {

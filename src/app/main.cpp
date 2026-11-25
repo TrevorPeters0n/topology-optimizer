@@ -1779,7 +1779,7 @@ void drawFeatureEditor(App& app, Feature& f, int q) {
                               "relative to the supports (or, for a part without supports, to the reference feature).\n"
                               "Becomes a constraint of the optimization.");
         if (dl) {
-            ImGui::SameLine(); ImGui::SetNextItemWidth(70);
+            ImGui::SameLine(); ImGui::SetNextItemWidth(S(70));
             ImGui::InputDouble("mm##dl", &dl->limit, 0, 0, "%.3g");
             dl->limit = std::max(dl->limit, 1e-6);
             int mode = dl->anyDirection ? 0 : 1;
@@ -2159,7 +2159,7 @@ void drawSetupWindow(App& app, float height) {
             if (app.openEdges) ImGui::TextColored(col::warn, "Not watertight: %zu open edges (see 'Ready to run?').", app.openEdges);
             else ImGui::TextColored(col::ok, "Watertight surface");
             if (!app.isStep) {
-                ImGui::SetNextItemWidth(120);
+                ImGui::SetNextItemWidth(S(120));
                 ImGui::InputDouble("face angle [deg]", &app.faceAngle, 5, 10, "%.0f");
                 app.faceAngle = std::clamp(app.faceAngle, 1.0, 89.0);
                 ImGui::SameLine();
@@ -2177,16 +2177,16 @@ void drawSetupWindow(App& app, float height) {
 
     if (stepHeader("2. Material", stepStatus(app, 2))) {
         const auto& lib = materialLibrary();
-        ImGui::SetNextItemWidth(200);
+        ImGui::SetNextItemWidth(S(200));
         if (ImGui::BeginCombo("##mat", app.material.name.c_str())) {
             for (int i = 0; i < int(lib.size()); ++i)
                 if (ImGui::Selectable(lib[i].name.c_str(), i == app.materialIndex)) { app.materialIndex = i; app.material = lib[i]; }
             ImGui::EndCombo();
         }
-        ImGui::SetNextItemWidth(110); ImGui::InputDouble("E [MPa]", &app.material.E, 0, 0, "%.0f"); ImGui::SameLine();
-        ImGui::SetNextItemWidth(70); ImGui::InputDouble("nu [-]", &app.material.nu, 0, 0, "%.2f");
-        ImGui::SetNextItemWidth(110); ImGui::InputDouble("yield [MPa]", &app.material.yield, 0, 0, "%.0f"); ImGui::SameLine();
-        ImGui::SetNextItemWidth(70); ImGui::InputDouble("g/cm^3", &app.material.density, 0, 0, "%.2f");
+        ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("E [MPa]", &app.material.E, 0, 0, "%.0f"); ImGui::SameLine();
+        ImGui::SetNextItemWidth(S(70)); ImGui::InputDouble("nu [-]", &app.material.nu, 0, 0, "%.2f");
+        ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("yield [MPa]", &app.material.yield, 0, 0, "%.0f"); ImGui::SameLine();
+        ImGui::SetNextItemWidth(S(70)); ImGui::InputDouble("g/cm^3", &app.material.density, 0, 0, "%.2f");
         app.material.E = std::max(app.material.E, 1e-6);
         app.material.nu = std::clamp(app.material.nu, 0.0, 0.49);
         ImGui::TextDisabled("Isotropic, 100 %% infill assumed. Values are editable.");
@@ -2200,9 +2200,9 @@ void drawSetupWindow(App& app, float height) {
             ImGui::SameLine();
             char name[128];
             std::snprintf(name, sizeof(name), "%s", app.cases[c].name.c_str());
-            ImGui::SetNextItemWidth(130);
+            ImGui::SetNextItemWidth(S(130));
             if (ImGui::InputText("##name", name, sizeof(name))) app.cases[c].name = name;
-            ImGui::SameLine(); ImGui::SetNextItemWidth(60);
+            ImGui::SameLine(); ImGui::SetNextItemWidth(S(60));
             ImGui::InputDouble("weight", &app.cases[c].weight, 0, 0, "%.2f");
             ImGui::SameLine(); ImGui::Checkbox("on", &app.cases[c].enabled);
             if (app.cases.size() > 1) { ImGui::SameLine(); if (ImGui::SmallButton("x")) removeCase = c; }
@@ -2250,7 +2250,7 @@ void drawSetupWindow(App& app, float height) {
         }
         ImGui::BeginDisabled(app.selection.empty());
         ImGui::Checkbox("also keep these faces solid, depth [mm]", &app.alsoKeepSolid);
-        ImGui::SameLine(); ImGui::SetNextItemWidth(70);
+        ImGui::SameLine(); ImGui::SetNextItemWidth(S(70));
         ImGui::InputDouble("##depth", &app.keepDepth, 0, 0, "%.2f");
         app.keepDepth = std::max(app.keepDepth, 0.0);
         auto addKeep = [&](ItemKind k) {
@@ -2276,10 +2276,10 @@ void drawSetupWindow(App& app, float height) {
         double F[3] = {app.forceVec[0], app.forceVec[1], app.forceVec[2]};
         bool forceOk = true;
         if (app.forceMode == 0) {
-            ImGui::SetNextItemWidth(260);
+            ImGui::SetNextItemWidth(S(260));
             ImGui::InputScalarN("Fx, Fy, Fz [N]", ImGuiDataType_Double, app.forceVec, 3, nullptr, nullptr, "%.3g");
         } else {
-            ImGui::SetNextItemWidth(110);
+            ImGui::SetNextItemWidth(S(110));
             ImGui::InputDouble("magnitude [N]", &app.forceMag, 0, 0, "%.4g");
             if (flat) {
                 const double sgn = app.forceMode == 1 ? -1.0 : 1.0;
@@ -2299,7 +2299,7 @@ void drawSetupWindow(App& app, float height) {
             app.selection.clear(); recolour = true;
         }
         ImGui::EndDisabled();
-        ImGui::SetNextItemWidth(110);
+        ImGui::SetNextItemWidth(S(110));
         ImGui::InputDouble("pressure [MPa]", &app.pressure, 0, 0, "%.4g");
         ImGui::SameLine();
         if (ImGui::Button("Add pressure") && app.pressure != 0) {
@@ -2368,11 +2368,11 @@ void drawRunWindow(App& app, float width, float height) {
 
     const int vStep = app.genMode ? 4 : 5, oStep = app.genMode ? 5 : 6;
     if (stepHeader(app.genMode ? "4. Voxel grid" : "5. Voxel grid", stepStatus(app, vStep))) {
-        ImGui::SetNextItemWidth(120);
+        ImGui::SetNextItemWidth(S(120));
         ImGui::InputDouble("voxel size [mm]", &app.voxelSize, 0.05, 0.5, "%.4g");
         app.voxelSize = std::max(app.voxelSize, 1e-6);
         try {
-            VoxelizeOptions o; o.h = app.voxelSize;
+            VoxelizeOptions o; o.h = app.genMode ? effectiveVoxelSize(currentGen(app)) : app.voxelSize;
             int pad = 0;
             Grid g;
             if (app.genMode) { double lo[3], hi[3]; envelopeBox(currentGen(app), lo, hi); g = voxelGridForBox(lo, hi, o, &pad); }
@@ -2409,7 +2409,7 @@ void drawRunWindow(App& app, float width, float height) {
     if (stepHeader(app.genMode ? "5. Goal and limits" : "6. Optimization", stepStatus(app, oStep))) {
         ImGui::BeginDisabled(running);
         int formIdx = app.opt.formulation == Formulation::MinVolume ? 1 : 0;
-        ImGui::SetNextItemWidth(220);
+        ImGui::SetNextItemWidth(S(220));
         if (ImGui::Combo("goal", &formIdx, "Stiffest part at a given volume\0Lightest part within limits\0")) {
             app.opt.formulation = formIdx == 1 ? Formulation::MinVolume : Formulation::MinCompliance;
             if (formIdx == 1) { app.opt.optimizer = OptimizerKind::MMA; app.opt.betaMax = 32.0; }
@@ -2418,7 +2418,7 @@ void drawRunWindow(App& app, float width, float height) {
         }
         const bool minVol = app.opt.formulation == Formulation::MinVolume;
         if (!minVol) {
-            ImGui::SetNextItemWidth(120);
+            ImGui::SetNextItemWidth(S(120));
             ImGui::InputDouble("volume fraction [-]", &app.opt.volfrac, 0.05, 0.1, "%.2f");
             app.opt.volfrac = std::clamp(app.opt.volfrac, 0.02, 1.0);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Share of the part's volume the result may use, e.g. 0.40 = 40 %% of the material.");
@@ -2426,7 +2426,7 @@ void drawRunWindow(App& app, float width, float height) {
                 bool useG = app.gen.massBudget > 0;
                 if (ImGui::Checkbox("budget in grams instead", &useG)) app.gen.massBudget = useG ? 20.0 : 0.0;
                 if (useG) {
-                    ImGui::SameLine(); ImGui::SetNextItemWidth(80);
+                    ImGui::SameLine(); ImGui::SetNextItemWidth(S(80));
                     ImGui::InputDouble("[g]", &app.gen.massBudget, 0, 0, "%.4g");
                     app.gen.massBudget = std::max(app.gen.massBudget, 0.01);
                     if (app.material.density > 0) {
@@ -2445,16 +2445,16 @@ void drawRunWindow(App& app, float width, float height) {
             bool useC = app.opt.complianceLimit > 0;
             if (ImGui::Checkbox("compliance limit", &useC)) app.opt.complianceLimit = useC ? 1.0 : 0.0;
             if (useC) {
-                ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+                ImGui::SameLine(); ImGui::SetNextItemWidth(S(90));
                 ImGui::InputDouble("[N mm]", &app.opt.complianceLimit, 0, 0, "%.4g");
                 app.opt.complianceLimit = std::max(app.opt.complianceLimit, 1e-12);
                 ImGui::TextDisabled("Per load case. Compliance = work done by the load;\nfor one point force F it is F x deflection.");
             }
         }
-        ImGui::SetNextItemWidth(120);
+        ImGui::SetNextItemWidth(S(120));
         ImGui::InputDouble("filter radius [mm]", &app.opt.rmin, 0.1, 1.0, "%.3g");
         app.opt.rmin = std::max(app.opt.rmin, 0.0);
-        ImGui::SameLine(); ImGui::TextDisabled("= %.1f voxels", app.opt.rmin / app.voxelSize);
+        ImGui::SameLine(); ImGui::TextDisabled("= %.1f voxels", app.opt.rmin / (app.genMode ? effectiveVoxelSize(currentGen(app)) : app.voxelSize));
         if (app.opt.rmin < 1.5 * app.voxelSize && !(app.opt.minThickness > 0)) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "Below 1.5 voxels the filter does little;\n2 or more keeps members resolvable.");
         if (app.opt.minThickness > 0 && app.genMode && app.opt.minThickness / 3.0 < app.voxelSize)
             ImGui::TextColored(col::muted, "Voxels refined to %.3g mm for the %.3g mm minimum\n(a member spans at least three voxels).", app.opt.minThickness / 3.0, app.opt.minThickness);
@@ -2472,7 +2472,7 @@ void drawRunWindow(App& app, float width, float height) {
                                   "optimization, checked on the exported part. The filter radius is set to it, and the voxel\n"
                                   "size to at most a third of it. Features are kept as placed (thin ones get a warning).");
             if (useMin) {
-                ImGui::SameLine(); ImGui::SetNextItemWidth(70);
+                ImGui::SameLine(); ImGui::SetNextItemWidth(S(70));
                 ImGui::InputDouble("[mm]##minth", &app.opt.minThickness, 0, 0, "%.3g");
                 app.opt.minThickness = std::max(app.opt.minThickness, 0.1);
                 app.opt.rmin = app.opt.minThickness;
@@ -2494,7 +2494,7 @@ void drawRunWindow(App& app, float width, float height) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Voxels cut by the part's surface get stiffness and volume\nin proportion to how much of them is inside. Removes the\nvoxel staircase at holes and curved faces from the\noptimizer's own stresses (THEORY.md section 14).");
         int optIdx = app.opt.optimizer == OptimizerKind::MMA ? 0 : 1;
-        ImGui::SetNextItemWidth(120);
+        ImGui::SetNextItemWidth(S(120));
         if (!minVol && ImGui::Combo("optimizer", &optIdx, "MMA\0OC (no projection)\0")) {
             app.opt.optimizer = optIdx == 0 ? OptimizerKind::MMA : OptimizerKind::OC;
             app.opt.betaMax = optIdx == 0 ? 32.0 : 0.0; // OC does not settle with sharp projection
@@ -2502,16 +2502,16 @@ void drawRunWindow(App& app, float width, float height) {
         ImGui::Checkbox("stress constraint", &app.opt.stressConstraint);
         if (app.opt.stressConstraint) {
             if (!(app.opt.stressLimit > 0)) app.opt.stressLimit = app.material.yield > 0 ? app.material.yield / std::max(app.minSFLimit, 1.0) : 10.0;
-            ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+            ImGui::SameLine(); ImGui::SetNextItemWidth(S(90));
             ImGui::InputDouble("limit [MPa]", &app.opt.stressLimit, 0, 0, "%.3g");
             app.opt.stressLimit = std::max(app.opt.stressLimit, 1e-9);
             if (app.opt.optimizer != OptimizerKind::MMA) { app.opt.optimizer = OptimizerKind::MMA; app.opt.betaMax = 32.0; }
             ImGui::TextDisabled("Holds the von Mises stress below the limit during\noptimization (MMA; keep-solid voxels are not\nincluded). Costs one extra solve per load case.");
         }
-        ImGui::SetNextItemWidth(120);
+        ImGui::SetNextItemWidth(S(120));
         ImGui::InputInt("max iterations", &app.opt.maxIter);
         app.opt.maxIter = std::clamp(app.opt.maxIter, 1, 5000);
-        ImGui::SetNextItemWidth(120);
+        ImGui::SetNextItemWidth(S(120));
         ImGui::InputInt("preview every N", &app.previewEvery);
         app.previewEvery = std::clamp(app.previewEvery, 1, 1000);
         ImGui::EndDisabled();
@@ -2575,7 +2575,7 @@ void drawRunWindow(App& app, float width, float height) {
     }
 
     if (app.haveAnalysis && stepHeader("7. Results", app.haveVerify ? (app.material.yield > 0 && app.exportMinSF > 0 && app.exportMinSF < app.minSFLimit ? 2 : 1) : 0)) {
-        ImGui::SetNextItemWidth(90);
+        ImGui::SetNextItemWidth(S(90));
         ImGui::InputDouble("minimum safety factor", &app.minSFLimit, 0, 0, "%.2f");
         if (ImGui::BeginTable("cases", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn("load case");
@@ -2683,11 +2683,11 @@ void drawRunWindow(App& app, float width, float height) {
         }
 
         bool recolour = false;
-        ImGui::SetNextItemWidth(150);
+        ImGui::SetNextItemWidth(S(150));
         recolour |= ImGui::Combo("show", &app.viewMode, app.genMode ? "density\0von Mises stress\0displacement\0safety factor\0wall thickness\0"
                                                                       : "density\0von Mises stress\0displacement\0safety factor\0");
         if (app.viewMode != 0) {
-            ImGui::SetNextItemWidth(150);
+            ImGui::SetNextItemWidth(S(150));
             if (ImGui::BeginCombo("load case", app.viewCase < int(app.caseRows.size()) ? app.caseRows[app.viewCase].name.c_str() : "")) {
                 for (int c = 0; c < int(app.caseRows.size()); ++c)
                     if (app.caseRows[c].enabled && ImGui::Selectable(app.caseRows[c].name.c_str(), c == app.viewCase)) { app.viewCase = c; app.stressScale = 0; recolour = true; }
@@ -2697,7 +2697,7 @@ void drawRunWindow(App& app, float width, float height) {
             const float scale = viewScale(app, &unit);
             if (app.viewMode == 1) {
                 float sc = scale;
-                ImGui::SetNextItemWidth(150);
+                ImGui::SetNextItemWidth(S(150));
                 if (ImGui::InputFloat("scale max [MPa]", &sc, 0, 0, "%.3g") && sc > 0) { app.stressScale = sc; recolour = true; }
             }
             // Colour legend.
@@ -2718,7 +2718,7 @@ void drawRunWindow(App& app, float width, float height) {
         ImGui::SeparatorText("Export");
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##export", app.exportPath, sizeof(app.exportPath));
-        ImGui::SetNextItemWidth(90);
+        ImGui::SetNextItemWidth(S(90));
         if (ImGui::InputInt("smoothing passes", &app.smoothIters)) { app.smoothIters = std::clamp(app.smoothIters, 0, 200); buildResultBuffer(app); }
         ImGui::BeginDisabled(running);
         if (ImGui::Button("Export STL") && app.exportPath[0]) { app.haveVerify = false; app.runner->startExport(app.exportPath, app.smoothIters); }
@@ -2734,7 +2734,7 @@ void drawRunWindow(App& app, float width, float height) {
         ImGui::Checkbox("box", &app.showBox); ImGui::SameLine();
         ImGui::Checkbox("arrows", &app.showGlyphs);
         if (app.haveResult) {
-            ImGui::SetNextItemWidth(160);
+            ImGui::SetNextItemWidth(S(160));
             if (ImGui::SliderFloat("density threshold", &app.isoLevel, 0.05f, 0.95f, "%.2f")) buildResultBuffer(app);
             ImGui::TextDisabled("Result = isosurface of the density at this level.\nExport always uses 0.50.");
         }
@@ -2979,6 +2979,7 @@ int main(int argc, char** argv) {
     std::vector<Click> clicks;
     int shotIter = 0;
     int selectFeature = -2; // -1: none selected
+    bool hideUi = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--run") autoRun = true;
@@ -2994,6 +2995,7 @@ int main(int argc, char** argv) {
         else if (a == "--size" && i + 2 < argc) { winW = std::atoi(argv[++i]); winH = std::atoi(argv[++i]); }
         else if (a == "--view" && i + 1 < argc) view = argv[++i];
         else if (a == "--select-feature" && i + 1 < argc) selectFeature = std::atoi(argv[++i]);
+        else if (a == "--hide-ui") hideUi = true;
         else if (a == "--shot-iter" && i + 1 < argc) shotIter = std::atoi(argv[++i]);
         else if ((a == "--click" || a == "--ctrl-click") && i + 2 < argc) { const float x = float(std::atof(argv[++i])), y = float(std::atof(argv[++i])); clicks.push_back(Click{x, y, a == "--ctrl-click"}); }
         else if (a == "--select-near" && i + 3 < argc) { for (int k = 0; k < 3; ++k) selectNear[k] = std::atof(argv[++i]); haveSelect = true; }
@@ -3144,7 +3146,7 @@ int main(int argc, char** argv) {
                 glDisable(GL_DEPTH_TEST);
             }
             ImGui::Render();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            if (!hideUi) ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); // --hide-ui: the 3D view only (screenshots)
 
             ++frame;
             if (!shotPath.empty()) {

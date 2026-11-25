@@ -8,6 +8,8 @@ One page per phase, with a short recap and screenshots of the app.
 - [Phase 5: symmetry and flat plate](phase-5.md)
 - [Phase 6: printable without supports (and an experimental robust option)](phase-6.md)
 - [Phase 7: templates and a 250 mm quad frame](phase-7.md)
+- [No floating material, 2 mm minimum thickness](../THICKNESS_PLAN.md) (plan, decisions and status; numbers in MILESTONES)
+- [Full 3D test: bracket with holes in three directions, with analysis and next steps](bracket-3d-test.md)
 
 **Overnight summary (phases 3-7)**: all seven phases of the plan are in.
 Everything is validated against independent references with tolerances

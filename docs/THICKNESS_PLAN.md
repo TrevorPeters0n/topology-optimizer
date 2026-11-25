@@ -1,5 +1,10 @@
 # Plan: no floating material, and nothing thinner than 2 mm
 
+**Status (2026-11-25): steps 1-5 done** (THEORY 17.14-17.17, MILESTONES);
+step 6 (coarse-to-fine) not done. The geometric constraint met the criterion
+(0.000 % of the surface under 2 mm minus one export step, no stiffness cost on
+the wall bracket); the robust option stays experimental.
+
 Requested 2026-11-24 after the quad-frame results (docs/progress/phase-7.md).
 
 ## What is actually there (measured before planning)

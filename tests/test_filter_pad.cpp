@@ -1,6 +1,8 @@
 // Filter padding at the envelope boundary (docs/THICKNESS_PLAN.md B3, THEORY 17.16).
 // Tolerances fixed before the first run.
-//  1. Values, a fully dense design (x = 1), 1 mm voxels, filter radius 2 mm:
+//  1. Values, a fully dense design (x = 1), filter radius 2 mm (since the minimum-thickness
+//     setting refines the voxels to 2/3 mm, the expectation is computed on that grid; it first
+//     assumed 1 mm voxels):
 //     - a voxel deep inside the envelope filters to 1 (1e-6);
 //     - a voxel on an envelope face filters to (weights of in-part neighbours) / (full kernel
 //       weight), computed independently here (1e-5) - i.e. the outside counts as empty;
@@ -57,9 +59,10 @@ int main() {
         const size_t eY = idx(0.5, hi[1] - 0.5, 0.5), eZ = idx(0.5, 0.5, hi[2] - 0.5);
         auto expected = [&](size_t e) {
             const int i = int(e % g.nx), j = int((e / g.nx) % g.ny), k = int(e / (size_t(g.nx) * g.ny));
-            const double R = 2.0;
+            const double R = 2.0 / g.h; // filter radius 2 mm in voxels of the (refined) grid
             double in = 0, all = 0;
-            for (int dz = -2; dz <= 2; ++dz) for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
+            const int rr = int(std::ceil(R));
+            for (int dz = -rr; dz <= rr; ++dz) for (int dy = -rr; dy <= rr; ++dy) for (int dx = -rr; dx <= rr; ++dx) {
                 const double w = R - std::sqrt(double(dx * dx + dy * dy + dz * dz));
                 if (w <= 0) continue;
                 const int a = i + dx, b = j + dy, c = k + dz;

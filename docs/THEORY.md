@@ -1340,3 +1340,63 @@ cases: "Punch-out" (full thrust, alternating motor torques; free body),
 pods, the first one holding all directions) and "Arm strike" (a side hit
 across the first arm; free body). `bracketTemplate` joins a bolted pattern
 to a loaded one. Both are ordinary setups, editable afterwards.
+
+### 17.14 Wall thickness of an exported part
+
+From the centroid of every triangle a ray is cast inward along the normal; the
+distance to the first wall it hits is the wall thickness there (a bounding-
+volume hierarchy makes this ~1 s per million triangles). This is how slicers
+check walls: unlike voxel measures it is not fooled by sharp edges (a ray
+next to an edge still crosses the whole member) and it sees sub-voxel slivers.
+Triangles whose ray runs through a feature's own body (a boss wall) are set
+apart, since features are kept as placed. Validated on a box (exact), a tube
+(1.5 mm wall within 7.5e-5), a 0.3 mm slab and a smoothed export
+(`tests/test_wall_thickness.cpp`). `topopt_cli thickness part.stl --min 2
+[--setup file]`; the CLI and the app report it after every generate run.
+
+### 17.15 Floating material
+
+Material is split into face-connected pieces (voxels that touch only along an
+edge or corner are separate: that does not print, although the finite-element
+model joins them through shared nodes). In the final continuation stage the
+Design voxels of every piece holding no feature are set to density 0 after
+each update, right after the new physical density is computed and before the
+next solve (a flood fill, 1-3 % of an iteration). Features are never removed;
+a detached feature is reported. The export drops sub-voxel pieces not
+attached to the part. Before: the 2.5D quad had 16 floating voxel columns and
+4 export slivers, quad_250 28 slivers; after: one piece
+(`tests/test_connectivity.cpp`). The floating columns were 45-degree chains
+of voxels one voxel wide, which the finite-element model treats as load paths
+(shared nodes): removing them raised the voxel-model compliance 4.5 % but
+lowered the exported part's by 0.65 %.
+
+### 17.16 Filter padding at the envelope (minimum-thickness rule)
+
+The density filter normally divides by the weights of in-part neighbours, so
+next to the envelope's faces it renormalises and a thin skin along a face is
+as "full" as a thick member inside (90 % of the thin material in phase 6 lay
+there). With the minimum-thickness rule the normalisation is the full kernel
+weight, so space outside the envelope (and holes, keep-outs) counts as empty;
+across a flat plate's faces it stays renormalised so the plate keeps its
+thickness. The normalisation belongs to one filter radius (`filterNormR`): an
+analysis without a filter must not use it (`tests/test_filter_pad.cpp`).
+
+### 17.17 Minimum member thickness: geometric length-scale constraint
+
+Zhou, Lazarov, Wang & Sigmund (2015): with the filtered density ρ̃, its
+projection ρ̄ and the eroded threshold η_e = 0.75,
+
+    g = (1/n) Σ_design ρ̄_e exp(−c |∇ρ̃_e|²) min(ρ̃_e − η_e, 0)²  ≤  ε
+
+with c = R⁴ (R the filter radius in voxels), ∇ by central differences (outside
+the part counts as empty, except across a flat plate's faces) and ε = 1e-6.
+The indicator picks the members' centre lines (zero gradient, solid); there
+the filtered density must reach 0.75, which a member narrower than about the
+filter radius cannot do (exact in 1D with the cone filter; round struts come
+out wider). The filter radius is set to the minimum thickness and the voxel
+size to at most a third of it. One extra constraint, no extra solve; active
+once the projection has started. Gradient exact to 6e-9 vs finite differences,
+GPU vs CPU 1e-7 (`tests/test_min_thickness.cpp`). On the wall bracket with a
+2 mm minimum: 0.000 % of the generated surface thinner than 1.67 mm (2 mm
+minus one export step; 5.2 % without the rule, 2.1 % with the experimental
+robust option), final-part compliance 29.0 vs 29.3 N mm without the rule.

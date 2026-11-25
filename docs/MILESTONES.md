@@ -1379,3 +1379,47 @@ linking neighbouring motor pods. It may be a real stiffening ring (against the
 arm strike and motor torques) or a domain-boundary effect of the density
 filter (renormalised at the edge, which makes material there cheap); a run
 with a larger margin or a round envelope would tell.
+
+## No floating material, nothing thinner than 2 mm (docs/THICKNESS_PLAN.md)
+
+Requested after the phase-7 quad showed floating pieces. Measured first: the
+floating pieces were 45-degree chains of single voxels (thin diagonal members
+the finite-element model joins through shared nodes) and the export slivers
+where they met a boss. Implemented in the plan's order, each step committed
+after its tests:
+
+1. Wall thickness by inward rays (THEORY 17.14, `test_wall_thickness`).
+   "Before" report vs 2 mm: quad_250 26 % of the surface thinner, wall bracket
+   (light) 27 %.
+2. Floating material removed in the final stage, export slivers dropped
+   (17.15, `test_connectivity`; one criterion revised: the voxel-model
+   compliance rises when false load paths are removed, the exported part's
+   does not).
+3. Filter padding at the envelope (17.16, `test_filter_pad`).
+4. Geometric length-scale constraint (17.17, `test_min_thickness`). A bug in
+   step 3 (the padded normalisation also applied in the unfiltered analysis
+   of a finished design) passed every first criterion while the final part's
+   compliance read 2.4e6 N mm; found from the printed numbers, fixed, and
+   criteria added (analysis = optimizer compliance; final part <= 1.5 x the
+   design without the rule).
+5. Setting "minimum member thickness" (2 mm default for setups made in the
+   app), voxels auto-refined to a third of it, warnings for thinner features,
+   wall-thickness view and summary in the app, CLI report. Varying voxel sizes
+   were considered and not chosen (the plan says why).
+6. Coarse-to-fine speed-up: not done (optional; listed as a next step).
+
+| wall bracket, 2/3 mm voxels | thinner than 1.67 mm | thinner than 2 mm | final-part compliance |
+|---|---:|---:|---:|
+| no rule | 5.2 % | 9.2 % | 29.3 N mm |
+| robust option (experimental) | 2.1 % | 6.0 % | 31.2 N mm |
+| **2 mm minimum** | **0.000 %** | 1.1 % | **29.0 N mm** |
+
+Full 3D test (`samples/bracket_3d.generate.json`, report in
+docs/progress/bracket-3d-test.md): three mounting directions, one along
+(1, 1, 1), a pipe keep-out, two load cases; 2.06 M voxels, 203 iterations,
+9 min; one piece, 0.08 % of the surface under 1.67 mm, 71 g PLA, final-part
+safety factor 1.92.
+
+Also fixed on the way: input widths in the app were not scaled for high-DPI
+displays (empty fields at 200 %); the voxel panel's estimate ignored the
+refined voxel size; `--hide-ui` for screenshots of the 3D view only.
