@@ -59,6 +59,10 @@ struct Problem {
     // the full kernel weight instead, so space outside the envelope counts as empty and a thin
     // skin along the envelope is not cheaper than a thin member anywhere else.
     std::vector<float> filterNorm;
+    double filterNormR = 0; // the filter radius [voxels] filterNorm was computed for; used only at that radius
+    // Axis of a flat plate (shape rule), -1 if none: the length-scale constraint takes no
+    // gradient through the plate's thickness.
+    int flatAxis = -1;
     double fillAt(size_t e) const { return fill.empty() ? 1.0 : double(fill[e]); }
 };
 
@@ -138,8 +142,12 @@ struct OptSettings {
     // Floating material (THEORY 17.15): once continuation has finished, after every update the
     // Design voxels of face-connected pieces that hold no keep-solid voxel get density 0.
     bool removeIslands = false;
-    // Minimum member thickness [mm] (THEORY 17.16-17.17); 0 = off.
+    // Minimum member thickness [mm] (THEORY 17.16-17.17); 0 = off. Adds the geometric length-scale
+    // constraint (Zhou et al. 2015) g <= lengthEps once the projection has started; the filter
+    // radius must equal the minimum (effectiveSettings does that for generated parts).
     double minThickness = 0;
+    double lengthEps = 1e-6;
+    double lengthEtaE = 0.75;
 };
 
 // Hook for external warm starts (e.g. a future ML surrogate): anything that can

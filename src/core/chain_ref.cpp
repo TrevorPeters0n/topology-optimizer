@@ -1,6 +1,7 @@
 #include "chain_ref.h"
 #include "element.h"
 #include "am_filter.h"
+#include "length_scale.h"
 #include "ref_fe.h"
 #include <cmath>
 #include <memory>
@@ -69,7 +70,7 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
     }
     double R = set.rmin / g.h;
     if (R <= 0) R = 1e-3;
-    const Filter filt(g, prob.cls, R, prob.filterNorm);
+    const Filter filt(g, prob.cls, R, std::abs(R - prob.filterNormR) < 1e-6 ? prob.filterNorm : std::vector<float>{});
     const std::vector<double> xt = filt.forward(x);
 
     const double eta = set.eta;
@@ -260,6 +261,13 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
     }
 
     res.xPhys = xp;
+    if (set.minThickness > 0) {
+        LengthScaleParams lp;
+        lp.R = R; lp.etaE = set.lengthEtaE; lp.beta = beta; lp.eta = set.eta; lp.flatAxis = prob.flatAxis;
+        std::vector<double> dl;
+        res.lengthG = lengthScaleConstraint(g, prob.cls, xt, lp, wantGrad ? &dl : nullptr);
+        if (wantGrad) res.dLength = filt.transpose(dl);
+    }
     // d/d(printed) -> d/d(blueprint) through the overhang filter.
     auto toBlue = [&](std::vector<double>& v) {
         if (!am) return;

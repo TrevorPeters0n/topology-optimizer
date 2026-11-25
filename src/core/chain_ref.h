@@ -21,6 +21,9 @@ struct RefEval {
     // Deflection limits, per load case and limit: the measure q [mm] and dq/dx.
     std::vector<std::vector<double>> dispQ;
     std::vector<std::vector<std::vector<double>>> dDisp;
+    // Length-scale constraint (settings.minThickness > 0): g and dg/dx.
+    double lengthG = 0;
+    std::vector<double> dLength;
 };
 
 RefEval evaluateRef(const Problem& problem, const OptSettings& settings, const std::vector<double>& x,

@@ -25,6 +25,9 @@ struct EvalResult {
     // with wantGrad, dq/dx on the host (grid-ordered).
     std::vector<std::vector<double>> dispQ;
     std::vector<std::vector<std::vector<real>>> dDisp;
+    // Length-scale constraint (settings.minThickness > 0): g and, with wantGrad, dg/dx (host, grid).
+    double lengthG = 0;
+    std::vector<real> dLength;
 };
 
 class Pipeline {

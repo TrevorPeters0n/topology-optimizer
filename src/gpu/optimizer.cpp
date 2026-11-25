@@ -90,6 +90,10 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
             if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("Deflection limits need the MMA optimizer.");
             cons_.push_back(Con{Con::Displacement, i, int(k)});
         }
+    if (set_.minThickness > 0) {
+        if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("The minimum thickness needs the MMA optimizer.");
+        cons_.push_back(Con{Con::Length, -1, -1});
+    }
     if (minVol && cons_.empty())
         throw std::runtime_error("Minimum volume needs a stress limit, a compliance limit or a deflection limit; without one the optimum is an empty design.");
     if (cons_.size() > 16) throw std::runtime_error("MMA supports at most 16 constraints (fewer load cases, or no compliance limit).");
@@ -213,6 +217,11 @@ std::vector<double> Optimizer::constraintValues(const EvalResult& r, std::vector
             const double lim = pipe_->problem().cases[k.lc].dispLimits[k.k].limit;
             g[c] = r.dispQ[k.lc][k.k] / lim - 1.0;
             div[c] = 0; // scaled on the host (host gradient)
+        } else if (k.kind == Con::Length) {
+            // Active once the projection has started (before, the design is grey and the
+            // skeleton indicator means little).
+            g[c] = beta_ > 0 ? r.lengthG / set_.lengthEps - 1.0 : -1.0;
+            div[c] = 0;
         } else {
             const double PN = r.stressPN[k.lc], smax = r.stressMax[k.lc];
             // Adaptive normalization: the p-norm over-estimates the maximum by a factor that depends
@@ -270,6 +279,10 @@ void Optimizer::updateMMA(const EvalResult& r) {
             const std::vector<real>& dd = r.dDisp[k.lc][k.k];
             const double sc = 1.0 / p.problem().cases[k.lc].dispLimits[k.k].limit;
             for (int j = 0; j < n; ++j) dg[c][j] = sc * double(dd[designIdx_[j]]);
+        } else if (k.kind == Con::Length) {
+            const double sc = beta_ > 0 ? 1.0 / set_.lengthEps : 0.0;
+            if (r.dLength.size() == ne)
+                for (int j = 0; j < n; ++j) dg[c][j] = sc * double(r.dLength[designIdx_[j]]);
         } else {
             const std::vector<real>& ds = r.dStress[k.lc];
             const double sc = stressNorm_[k.k] / set_.stressLimit;
@@ -313,6 +326,12 @@ void Optimizer::updateMMAGpu(const EvalResult& r) {
             std::vector<double> h(n, 0.0);
             for (size_t j = 0; j < n; ++j) h[j] = sc * double(dd[designIdx_[j]]);
             deviceUpload(row, h.data(), n * sizeof(double));
+        } else if (k.kind == Con::Length) {
+            const double sc = beta_ > 0 ? 1.0 / set_.lengthEps : 0.0;
+            std::vector<double> h(n, 0.0);
+            if (r.dLength.size() == ne)
+                for (size_t j = 0; j < n; ++j) h[j] = sc * double(r.dLength[designIdx_[j]]);
+            deviceUpload(row, h.data(), n * sizeof(double));
         } else {
             const std::vector<real>& ds = r.dStress[k.lc];
             const double sc = stressNorm_[k.k] / set_.stressLimit;
@@ -342,6 +361,7 @@ bool Optimizer::step(IterInfo& info) {
     info.beta = beta_;
     info.pcgIters = r.pcgIters;
     info.compliance = r.compliance;
+    info.lengthG = r.lengthG;
     for (size_t k = 0; k < stressCases_.size(); ++k) info.stressMax = std::max(info.stressMax, r.stressMax[stressCases_[k]]);
 
     std::vector<real> physOld;

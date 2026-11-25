@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "../core/length_scale.h"
 #include "../core/rigid.h"
 #include <algorithm>
 #include <cmath>
@@ -73,7 +74,9 @@ Pipeline::Pipeline(const Problem& problem, const OptSettings& settings) : prob_(
     x_.resize(ne_); xNew_.resize(ne_); xTilde_.resize(ne_); xPhys_.resize(ne_);
     dc_.resize(ne_); dv_.resize(ne_); invW_.resize(ne_); tmp_.resize(ne_);
     filterWeights(dims_, R_, cls_.data(), invW_.data());
-    if (!prob_.filterNorm.empty()) {
+    // The padded normalisation belongs to one filter radius; at another (e.g. the analysis of a
+    // finished design, which runs without a filter) the plain normalisation applies.
+    if (!prob_.filterNorm.empty() && std::abs(double(R_) - prob_.filterNormR) < 1e-6) {
         if (prob_.filterNorm.size() != gne_) throw std::runtime_error("Pipeline: filterNorm has the wrong size");
         std::vector<real> inv(gne_, real(0));
         for (size_t e = 0; e < gne_; ++e) inv[e] = prob_.filterNorm[e] > 0 ? real(1.0 / double(prob_.filterNorm[e])) : real(0);
@@ -332,6 +335,22 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
                 filterTranspose(dims_, R_, cls_.data(), invW_.data(), gS_.data(), tmp_.data());
                 res.dStress[i] = toGrid(tmp_.download());
             }
+        }
+    }
+    if (set_.minThickness > 0) {
+        // Length-scale constraint on the filtered density (host), then back through the filter.
+        const std::vector<real> t = dense(xTilde_.data());
+        const std::vector<double> rt(t.begin(), t.end());
+        LengthScaleParams lp;
+        lp.R = double(R_); lp.etaE = set_.lengthEtaE; lp.beta = beta; lp.eta = set_.eta; lp.flatAxis = prob_.flatAxis;
+        std::vector<double> dl;
+        res.lengthG = lengthScaleConstraint(prob_.grid, prob_.cls, rt, lp, wantGrad ? &dl : nullptr);
+        if (wantGrad) {
+            const std::vector<real> st = toStored(std::vector<real>(dl.begin(), dl.end()));
+            gD_.resize(ne_);
+            deviceUpload(gD_.data(), st.data(), ne_ * sizeof(real));
+            filterTranspose(dims_, R_, cls_.data(), invW_.data(), gD_.data(), tmp_.data());
+            res.dLength = toGrid(tmp_.download());
         }
     }
     if (wantGrad) {

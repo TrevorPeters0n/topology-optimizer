@@ -460,6 +460,7 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
     std::vector<int16_t> voidOf;
     classifyVoxels(s, g, p.cls, &out.featureOf, &voidOf);
     if (s.rules.any()) p.designGroup = shapeRuleGroups(s, g, p.cls);
+    if (s.rules.flat) p.flatAxis = std::clamp(s.rules.flatAxis, 0, 2);
     if (s.settings.minThickness > 0) {
         int klo = 0, khi = 0, ax = -1;
         if (s.rules.flat) {
@@ -467,7 +468,8 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
             klo = int(std::lround((lo[ax] - g.origin[ax]) / g.h));
             khi = int(std::lround((hi[ax] - g.origin[ax]) / g.h)) - 1;
         }
-        p.filterNorm = paddedFilterNorm(g, p.cls, filterRadiusOf(s) / g.h, ax, klo, khi);
+        p.filterNormR = filterRadiusOf(s) / g.h;
+        p.filterNorm = paddedFilterNorm(g, p.cls, p.filterNormR, ax, klo, khi);
     }
     // Every feature must show up in the voxel model.
     std::vector<size_t> nvox(s.features.size(), 0);
@@ -741,6 +743,12 @@ std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, siz
 OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
     OptSettings o = s.settings;
     o.removeIslands = true; // generated parts: floating material is removed in the final stage
+    if (o.minThickness > 0) {
+        o.rmin = o.minThickness; // the filter radius sets the length scale (THEORY 17.17)
+        o.robust = false;        // the geometric constraint replaces the experimental robust option
+        o.optimizer = OptimizerKind::MMA;
+        if (!(o.betaMax > 0)) o.betaMax = 32;
+    }
     if (s.massBudget > 0 && o.formulation == Formulation::MinCompliance) {
         if (!(s.material.density > 0)) throw std::runtime_error("generate: a mass budget in grams needs the material's density.");
         size_t inPart = 0;
@@ -1410,7 +1418,7 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
     const OptSettings& o = s.settings;
     j["settings"] = {{"volfrac", o.volfrac}, {"rmin_mm", o.rmin}, {"max_iter", o.maxIter}, {"stress_constraint", o.stressConstraint},
                      {"stress_limit_MPa", o.stressLimit}, {"formulation", o.formulation == Formulation::MinVolume ? "min_volume" : "min_compliance"},
-                     {"compliance_limit_Nmm", o.complianceLimit}, {"overhang_dir", o.overhangDir}, {"robust", o.robust}};
+                     {"compliance_limit_Nmm", o.complianceLimit}, {"overhang_dir", o.overhangDir}, {"robust", o.robust}, {"min_thickness_mm", o.minThickness}};
     std::ofstream f(path);
     if (!f) throw std::runtime_error("cannot write " + path);
     f << j.dump(2) << '\n';
@@ -1524,6 +1532,7 @@ GenerateSetup loadGenerate(const std::string& path) {
         s.settings.complianceLimit = o.value("compliance_limit_Nmm", 0.0);
         s.settings.overhangDir = o.value("overhang_dir", -1);
         s.settings.robust = o.value("robust", false);
+        s.settings.minThickness = o.value("min_thickness_mm", 0.0);
     }
     return s;
 }

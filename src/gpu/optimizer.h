@@ -22,6 +22,7 @@ struct IterInfo {
     std::vector<double> compliance;
     double stressMax = 0;   // largest relaxed von Mises over the constrained voxels and load cases [MPa] (stress constraint only)
     double stressPN = 0;    // largest normalized p-norm c * PN [MPa]; this is what is held below the limit
+    double lengthG = 0;           // minimum-thickness constraint value g (<= lengthEps when met)
     size_t floatingRemoved = 0;   // Design voxels of floating pieces set to 0 after this update (removeIslands)
     size_t detachedFeatures = 0;  // feature pieces not connected to the main one (reported, never removed)
     std::string stopReason; // non-empty on the last iteration
@@ -50,7 +51,8 @@ private:
 
     // MMA constraints, in order. lc = load case; k = index into stressCases_ / stressNorm_.
     // Displacement: k = index into the load case's dispLimits.
-    struct Con { enum Kind { Volume, Stress, Compliance, Displacement } kind; int lc; int k; };
+    // Length: the minimum-thickness constraint (active once the projection has started).
+    struct Con { enum Kind { Volume, Stress, Compliance, Displacement, Length } kind; int lc; int k; };
     std::vector<Con> cons_;
     bool continuationDone() const;
     double moveLimit() const;

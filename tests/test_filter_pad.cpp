@@ -97,7 +97,8 @@ int main() {
         for (int j = 0; j <= g.ny; ++j) a.load.emplace_back(uint32_t(3 * g.node(g.nx, j, 0) + 2), -1.0);
         p.cases = {a};
         OptSettings s; s.rmin = 1.0; s.solverRtol = 1e-7;
-        p.filterNorm = paddedFilterNorm(g, p.cls, s.rmin / g.h, -1, 0, 0);
+        p.filterNormR = s.rmin / g.h;
+        p.filterNorm = paddedFilterNorm(g, p.cls, p.filterNormR, -1, 0, 0);
         std::mt19937 rng(3);
         std::uniform_real_distribution<double> U(0.2, 0.9);
         std::vector<double> x(g.numElems());
