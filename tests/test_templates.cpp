@@ -86,5 +86,22 @@ int main() {
                           r.rules.mirror[0] == s.rules.mirror[0] && r.referenceFeature == s.referenceFeature && r.caseGLoad[1][2] == s.caseGLoad[1][2];
         tt::checkTrue(same, "frame template survives the project file");
     }
+    std::printf("5. Minimum member thickness setting (added with docs/THICKNESS_PLAN.md step 5)\n");
+    {
+        GenerateSetup s = quadFrameTemplate(QuadTemplate{});
+        s.settings.minThickness = 2.0;
+        tt::checkRel(effectiveVoxelSize(s), 2.0 / 3.0, 1e-12, "voxels refined to a third of the 2 mm minimum");
+        const GenerateModel m = buildGenerated(s);
+        tt::checkRel(m.problem.grid.h, 2.0 / 3.0, 1e-12, "the voxel model uses the refined size");
+        auto hasWarn = [](const std::vector<Issue>& v, const char* t) { for (const auto& i : v) if (i.level == Issue::Warning && i.title.find(t) != std::string::npos) return true; return false; };
+        tt::checkTrue(!hasWarn(checkGenerate(s), "thinner than the minimum"), "template bosses (2 mm walls) are not reported");
+        GenerateSetup thin = s;
+        thin.features[0].bossDia = thin.features[0].holeDia + 2.8; // 1.4 mm wall
+        tt::checkTrue(hasWarn(checkGenerate(thin), "thinner than the minimum"), "a 1.4 mm boss wall is reported");
+        saveGenerate("test_templates_min.json", s);
+        const GenerateSetup r = loadGenerate("test_templates_min.json");
+        std::remove("test_templates_min.json");
+        tt::checkTrue(r.settings.minThickness == 2.0, "minimum thickness survives the project file");
+    }
     return tt::finish("test_templates");
 }

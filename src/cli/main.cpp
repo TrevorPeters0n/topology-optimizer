@@ -417,6 +417,8 @@ int main(int argc, char** argv) {
                 return 0;
             }
             GenerateSetup gs = loadGenerate(args[1]);
+            if (gs.settings.minThickness > 0 && effectiveVoxelSize(gs) < gs.voxelSize - 1e-12)
+                std::printf("Minimum member thickness %.3g mm: voxels refined from %.4g to %.4g mm\n", gs.settings.minThickness, gs.voxelSize, effectiveVoxelSize(gs));
             const std::string hArg = option("--h", "");
             if (!hArg.empty()) gs.voxelSize = std::stod(hArg);
             applyStress(gs.settings);
@@ -440,6 +442,24 @@ int main(int argc, char** argv) {
                 if (sr.piecesDropped || sr.extraPieces)
                     std::printf("Export: dropped %zu sub-voxel piece(s) not attached to the part (%.3g mm^3)%s\n", sr.piecesDropped, sr.volumeDropped,
                                 sr.extraPieces ? "; WARNING: the part has more than one sizeable piece" : "");
+                // Wall thickness of the export (THEORY 17.14), feature walls set apart.
+                const double lim = gs.settings.minThickness > 0 ? gs.settings.minThickness : 2.0;
+                const std::vector<double> th = wallThickness(t);
+                const ThicknessReport tr = summarizeThickness(t, th, lim, [&gs](size_t, const double* a, const double* b) {
+                    const double mid[3] = {0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])};
+                    for (const Feature& f : gs.features) if (featureSolidSdf(f, mid) < 0) return true;
+                    return false;
+                });
+                const double step = effectiveVoxelSize(gs) / std::max(1, up);
+                const ThicknessReport tr2 = summarizeThickness(t, th, lim - step, [&gs](size_t, const double* a, const double* b) {
+                    const double mid[3] = {0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])};
+                    for (const Feature& f : gs.features) if (featureSolidSdf(f, mid) < 0) return true;
+                    return false;
+                });
+                std::printf("Wall thickness of the export: %.3f %% of the generated surface under %.3g mm, %.3f %% under %.3g mm (one export step less);"
+                            " feature walls under %.3g mm: %.4g mm^2\n",
+                            tr.areaTotal > 0 ? 100 * tr.areaBelow / tr.areaTotal : 0.0, lim, tr2.areaTotal > 0 ? 100 * tr2.areaBelow / tr2.areaTotal : 0.0,
+                            lim - step, lim, tr.exemptAreaBelow);
                 return t;
             };
             const OptSettings es = effectiveSettings(gs, gm);

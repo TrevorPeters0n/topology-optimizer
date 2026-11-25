@@ -14,6 +14,7 @@
 // Used to check the app without a person in front of it.
 #include "core/diagnose.h"
 #include "core/generate.h"
+#include "core/wall_thickness.h"
 #include <functional>
 #include "core/isosurface.h"
 #include "core/mesh.h"
@@ -362,7 +363,10 @@ struct App {
     std::vector<std::array<float, 3>> resultNormals;
     // The result surface is extracted on a worker thread (0.6 s at 2 M voxels, longer with
     // smoothing): buildResultBuffer() only asks for it, pumpResultMesh() starts and collects jobs.
-    struct MeshResult { TriMesh mesh; std::vector<std::array<float, 3>> normals; };
+    struct MeshResult { TriMesh mesh; std::vector<std::array<float, 3>> normals; std::vector<double> thickness; ThicknessReport thick; };
+    std::vector<double> resultThickness;    // per triangle of resultMesh (generate mode)
+    ThicknessReport resultThick;
+    double resultThickLimit = 0;
     std::future<MeshResult> meshJob;
     bool meshWanted = false;
     int smoothIters = 10;
@@ -733,6 +737,13 @@ void syncGenPreview(App& app) {
     if (cs != app.genColourSig) { app.genColourSig = cs; buildMeshBuffers(app); }
 }
 
+// New setups made in the app (empty, templates, examples) start with the 2 mm minimum member
+// thickness (docs/THICKNESS_PLAN.md decisions); loaded files keep what they say.
+GenerateSetup withAppDefaults(GenerateSetup g) {
+    g.settings.minThickness = 2.0;
+    return g;
+}
+
 // Switch to generate mode with a setup (empty or an example).
 void enterGenerate(App& app, const GenerateSetup& g, const std::string& status) {
     if (app.runner->active) { app.runner->stop = true; }
@@ -875,6 +886,24 @@ void colourResult(App& app) {
     }
     std::vector<gfx::Vertex> out;
     out.reserve(m.tris.size() * 3);
+    if (app.viewMode == 4 && app.resultThickness.size() == m.tris.size()) {
+        // Wall thickness per triangle: red below the minimum, through yellow, to blue at 3x the minimum.
+        const double lim = app.resultThickLimit > 0 ? app.resultThickLimit : 2.0;
+        for (size_t t = 0; t < m.tris.size(); ++t) {
+            const double th = app.resultThickness[t];
+            float c[3];
+            if (th < lim) { c[0] = 0.95f; c[1] = 0.15f; c[2] = 0.15f; }
+            else heat(float(std::clamp(1.0 - (th - lim) / (2 * lim), 0.0, 1.0) * 0.75), c);
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t v = m.tris[t][k];
+                const auto& p = m.verts[v];
+                const auto& nn = app.resultNormals[v];
+                out.push_back(gfx::Vertex{{float(p[0]), float(p[1]), float(p[2])}, {nn[0], nn[1], nn[2]}, {c[0], c[1], c[2]}});
+            }
+        }
+        app.resultBuf.upload(out, GL_TRIANGLES);
+        return;
+    }
     for (const auto& t : m.tris)
         for (int k = 0; k < 3; ++k) {
             const uint32_t v = t[k];
@@ -899,6 +928,9 @@ void pumpResultMesh(App& app, bool wait = false) {
             App::MeshResult r = app.meshJob.get();
             app.resultMesh = std::move(r.mesh);
             app.resultNormals = std::move(r.normals);
+            app.resultThickness = std::move(r.thickness);
+            app.resultThick = r.thick;
+            app.resultThickLimit = app.genRun.settings.minThickness > 0 ? app.genRun.settings.minThickness : 2.0;
             colourResult(app);
         }
         if (!app.meshWanted || app.meshJob.valid()) return;
@@ -913,6 +945,13 @@ void pumpResultMesh(App& app, bool wait = false) {
                 App::MeshResult r;
                 r.mesh = generatedSurface(gs, g, field, iso, gs.exportUpsample, smooth);
                 r.normals = vertexNormals(r.mesh);
+                r.thickness = wallThickness(r.mesh);
+                const double lim = gs.settings.minThickness > 0 ? gs.settings.minThickness : 2.0;
+                r.thick = summarizeThickness(r.mesh, r.thickness, lim, [&gs](size_t, const double* a, const double* b) {
+                    const double mid[3] = {0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])};
+                    for (const Feature& f : gs.features) if (featureSolidSdf(f, mid) < 0) return true;
+                    return false;
+                });
                 return r;
             });
         } else if (app.haveAnalysis && app.rhoFilt.size() == g.numElems()) {
@@ -1858,7 +1897,7 @@ void drawGenerateWindow(App& app, float height) {
             if (ImGui::Button("Create the frame setup")) {
                 char msg[160];
                 std::snprintf(msg, sizeof msg, "Template: %d-motor frame, %.0f mm wheelbase.", t.motors, t.wheelbase);
-                enterGenerate(app, quadFrameTemplate(t), msg);
+                enterGenerate(app, withAppDefaults(quadFrameTemplate(t)), msg);
             }
             ImGui::TreePop();
         }
@@ -1871,7 +1910,7 @@ void drawGenerateWindow(App& app, float height) {
             inputMm("loaded pattern size [mm]", &t.spacingB, 0);
             inputMm("screw hole [mm]", &t.hole, 0.5);
             input3("force on the loaded pattern [N]", t.force);
-            if (ImGui::Button("Create the bracket setup")) enterGenerate(app, bracketTemplate(t), "Template: bracket between two bolt patterns.");
+            if (ImGui::Button("Create the bracket setup")) enterGenerate(app, withAppDefaults(bracketTemplate(t)), "Template: bracket between two bolt patterns.");
             ImGui::TreePop();
         }
     }
@@ -2416,18 +2455,29 @@ void drawRunWindow(App& app, float width, float height) {
         ImGui::InputDouble("filter radius [mm]", &app.opt.rmin, 0.1, 1.0, "%.3g");
         app.opt.rmin = std::max(app.opt.rmin, 0.0);
         ImGui::SameLine(); ImGui::TextDisabled("= %.1f voxels", app.opt.rmin / app.voxelSize);
-        if (app.opt.rmin < 1.5 * app.voxelSize) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "Below 1.5 voxels the filter does little;\n2 or more keeps members resolvable.");
+        if (app.opt.rmin < 1.5 * app.voxelSize && !(app.opt.minThickness > 0)) ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "Below 1.5 voxels the filter does little;\n2 or more keeps members resolvable.");
+        if (app.opt.minThickness > 0 && app.genMode && app.opt.minThickness / 3.0 < app.voxelSize)
+            ImGui::TextColored(col::muted, "Voxels refined to %.3g mm for the %.3g mm minimum\n(a member spans at least three voxels).", app.opt.minThickness / 3.0, app.opt.minThickness);
+        else if (app.opt.minThickness > 0 && !app.genMode && app.opt.minThickness / 3.0 < app.voxelSize)
+            ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "For a %.3g mm minimum use voxels of %.3g mm or less (step 3).", app.opt.minThickness, app.opt.minThickness / 3.0);
         // Manufacturing rules (THEORY 17.11-17.12).
-        if (ImGui::Checkbox("erosion-robust design (experimental)", &app.opt.robust) && app.opt.robust) {
-            app.opt.optimizer = OptimizerKind::MMA;
-            if (!(app.opt.betaMax > 0)) app.opt.betaMax = 32.0;
+        {
+            bool useMin = app.opt.minThickness > 0;
+            if (ImGui::Checkbox("minimum member thickness", &useMin)) {
+                app.opt.minThickness = useMin ? 2.0 : 0.0;
+                if (useMin) { app.opt.optimizer = OptimizerKind::MMA; if (!(app.opt.betaMax > 0)) app.opt.betaMax = 32.0; app.opt.robust = false; }
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("No member of the generated material thinner than this (THEORY 17.17): a constraint of the\n"
+                                  "optimization, checked on the exported part. The filter radius is set to it, and the voxel\n"
+                                  "size to at most a third of it. Features are kept as placed (thin ones get a warning).");
+            if (useMin) {
+                ImGui::SameLine(); ImGui::SetNextItemWidth(70);
+                ImGui::InputDouble("[mm]##minth", &app.opt.minThickness, 0, 0, "%.3g");
+                app.opt.minThickness = std::max(app.opt.minThickness, 0.1);
+                app.opt.rmin = app.opt.minThickness;
+            }
         }
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("The design must still work when every member is eroded (robust formulation:\n"
-                              "stiffness of the eroded design, volume of the dilated one; the exported part is\n"
-                              "the nominal design). Meant to keep members at least about one filter radius wide,\n"
-                              "but in the tests it did not measurably thicken members compared with the filter\n"
-                              "alone, so no minimum size is promised. The filter radius is what sets member size.");
         bool printable = app.opt.overhangDir >= 0;
         if (ImGui::Checkbox("printable without supports", &printable)) {
             app.opt.overhangDir = printable ? 4 : -1;
@@ -2617,6 +2667,14 @@ void drawRunWindow(App& app, float width, float height) {
                     ImGui::EndTable();
                 }
             }
+            if (app.genMode && app.resultThick.areaTotal > 0) {
+                const double share = 100 * app.resultThick.areaBelow / app.resultThick.areaTotal;
+                ImGui::TextColored(share > 0.5 ? ImVec4(1, 0.75f, 0.2f, 1) : ImVec4(0.5f, 0.9f, 0.5f, 1),
+                                   "Wall thickness: %.2f %% of the surface under %.3g mm", share, app.resultThickLimit);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Measured on the shown surface like a slicer (ray from each triangle to the opposite wall).\n"
+                                      "Feature walls are not counted. 'show: wall thickness' colours it.");
+            }
             ImGui::TextColored(app.exportOpenEdges == 0 ? ImVec4(0.75f, 0.75f, 0.75f, 1) : ImVec4(1, 0.35f, 0.35f, 1), "%zu triangles, %s, %.4g mm^3", app.exportTriangles,
                                app.exportOpenEdges == 0 ? "watertight" : "NOT watertight", app.exportVolume);
             ImGui::TextDisabled("Boundary voxels weighted by how much of them is\ninside the part; peak extrapolated to the surface.\nReads about 11 / 7 / 3 %% low on a hole 12 / 16 / 24\nvoxels across. Last column: peak with keep-solid\nregions left out; if it is much lower, the peak is\nat a support or load (a modelling singularity).\nThe colour views show this model.");
@@ -2626,7 +2684,8 @@ void drawRunWindow(App& app, float width, float height) {
 
         bool recolour = false;
         ImGui::SetNextItemWidth(150);
-        recolour |= ImGui::Combo("show", &app.viewMode, "density\0von Mises stress\0displacement\0safety factor\0");
+        recolour |= ImGui::Combo("show", &app.viewMode, app.genMode ? "density\0von Mises stress\0displacement\0safety factor\0wall thickness\0"
+                                                                      : "density\0von Mises stress\0displacement\0safety factor\0");
         if (app.viewMode != 0) {
             ImGui::SetNextItemWidth(150);
             if (ImGui::BeginCombo("load case", app.viewCase < int(app.caseRows.size()) ? app.caseRows[app.viewCase].name.c_str() : "")) {
@@ -2846,14 +2905,14 @@ void drawWelcome(App& app, float w, float h) {
     if (ImGui::Button("Generate a part", ImVec2(hw, S(36)))) {
         GenerateSetup g;
         g.material = materialLibrary()[0];
-        enterGenerate(app, g, "");
+        enterGenerate(app, withAppDefaults(g), "");
     }
     ImGui::PopFont();
     ImGui::PopStyleColor(2);
     ImGui::SameLine();
-    if (ImGui::Button("Example: wall bracket", ImVec2(-FLT_MIN, S(36)))) enterGenerate(app, exampleBracket(), "Example: two wall bolts and a hanging 200 N load.");
+    if (ImGui::Button("Example: wall bracket", ImVec2(-FLT_MIN, S(36)))) enterGenerate(app, withAppDefaults(exampleBracket()), "Example: two wall bolts and a hanging 200 N load.");
     if (ImGui::Button("Template: quadcopter frame", ImVec2(-FLT_MIN, S(36))))
-        enterGenerate(app, quadFrameTemplate(app.quadT), "Template: 4-motor frame, 250 mm wheelbase. Change the numbers under 'Start from a template'.");
+        enterGenerate(app, withAppDefaults(quadFrameTemplate(app.quadT)), "Template: 4-motor frame, 250 mm wheelbase. Change the numbers under 'Start from a template'.");
     if (app.haveLoadIssue) { ImGui::Spacing(); drawIssueCard(app, app.loadIssue, 9300); }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -2985,10 +3044,10 @@ int main(int argc, char** argv) {
             bgBuf.upload({v(-1, -1, bot), v(1, -1, bot), v(1, 1, top), v(-1, -1, bot), v(1, 1, top), v(-1, 1, top)}, GL_TRIANGLES);
         }
         if (projectArg == "::example::") {
-            enterGenerate(app, exampleBracket(), "Example: two wall bolts and a hanging 200 N load.");
+            enterGenerate(app, withAppDefaults(exampleBracket()), "Example: two wall bolts and a hanging 200 N load.");
             syncGenPreview(app);
         } else if (projectArg == "::quad::") {
-            enterGenerate(app, quadFrameTemplate(app.quadT), "Template: 4-motor frame, 250 mm wheelbase.");
+            enterGenerate(app, withAppDefaults(quadFrameTemplate(app.quadT)), "Template: 4-motor frame, 250 mm wheelbase.");
             syncGenPreview(app);
         } else if (!projectArg.empty()) {
             loadProject(app, projectArg);
@@ -3092,7 +3151,7 @@ int main(int argc, char** argv) {
                 bool ready = frame >= 5;
                 // Scripted result view / export once the analysis is in.
                 if (app.haveAnalysis && !resultView.empty()) {
-                    app.viewMode = resultView == "stress" ? 1 : resultView == "disp" ? 2 : resultView == "sf" ? 3 : 0;
+                    app.viewMode = resultView == "stress" ? 1 : resultView == "disp" ? 2 : resultView == "sf" ? 3 : resultView == "thick" ? 4 : 0;
                     resultView.clear();
                     colourResult(app);
                 }

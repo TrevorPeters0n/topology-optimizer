@@ -191,6 +191,10 @@ std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, siz
 // fraction (needs the model for the envelope volume). Throws if the budget needs a density.
 OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m);
 
+// The voxel size a setup runs with: settings' minimum thickness / 3 when that is finer than the
+// chosen voxel size (a member must span at least three voxels to be represented reliably).
+double effectiveVoxelSize(const GenerateSetup& s);
+
 // Filter normalisation that pads the envelope with empty space (THEORY 17.16): the full kernel
 // weight, except across the faces normal to `flatAxis` (a flat plate's thickness; -1 = none),
 // where the filter stays renormalised so the plate keeps its full thickness. rVox: filter radius

@@ -229,12 +229,13 @@ void envelopeBox(const GenerateSetup& s, double lo[3], double hi[3]) {
     // a layer of voxels straddles the envelope boundary: the voxel model counts it whole while the
     // export clips it at the boundary (found on a quad frame whose skins lie in that layer: the
     // export had 31 % less material than the optimized design).
-    if (s.voxelSize > 0)
+    const double hv = effectiveVoxelSize(s);
+    if (hv > 0)
         for (int a = 0; a < 3; ++a) {
             const double size = hi[a] - lo[a];
-            long long n = std::max<long long>(2, (long long)std::ceil(size / s.voxelSize - 1e-9));
+            long long n = std::max<long long>(2, (long long)std::ceil(size / hv - 1e-9));
             if (n % 2) ++n;
-            const double pad = 0.5 * (double(n) * s.voxelSize - size);
+            const double pad = 0.5 * (double(n) * hv - size);
             lo[a] -= pad; hi[a] += pad;
         }
 }
@@ -450,7 +451,7 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
     double lo[3], hi[3];
     envelopeBox(s, lo, hi);
     VoxelizeOptions vo;
-    vo.h = s.voxelSize;
+    vo.h = effectiveVoxelSize(s);
     const Grid g = voxelGridForBox(lo, hi, vo);
     Problem& p = out.problem;
     p.grid = g;
@@ -789,6 +790,11 @@ std::vector<float> paddedFilterNorm(const Grid& g, const std::vector<uint8_t>& c
     return norm;
 }
 
+double effectiveVoxelSize(const GenerateSetup& s) {
+    if (s.settings.minThickness > 0) return std::min(s.voxelSize, s.settings.minThickness / 3.0);
+    return s.voxelSize;
+}
+
 double filterRadiusOf(const GenerateSetup& s) { return s.settings.minThickness > 0 ? s.settings.minThickness : s.settings.rmin; }
 
 int referenceFeatureOf(const GenerateSetup& s) {
@@ -1013,8 +1019,8 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
                 out.push_back(issue(Issue::Error, fmt("'%s': start and end are the same point", f.name.c_str()), "", {"Enter different start and end points."}, 1));
         }
         const double minDim = holes ? std::min(f.bossDia - f.holeDia, f.height) : std::min({f.height, f.kind == FeatureKind::Tube ? f.bossDia : f.sizeA, f.kind == FeatureKind::Tube ? f.bossDia : f.sizeB});
-        if (minDim > 0 && minDim < 2 * s.voxelSize)
-            out.push_back(issue(Issue::Warning, fmt("'%s' is only %.1f voxels thick", f.name.c_str(), minDim / s.voxelSize),
+        if (minDim > 0 && minDim < 2 * effectiveVoxelSize(s))
+            out.push_back(issue(Issue::Warning, fmt("'%s' is only %.1f voxels thick", f.name.c_str(), minDim / effectiveVoxelSize(s)),
                                 fmt("Its thinnest part (%.3g mm) is less than two voxels (%.3g mm each), so it will look blocky in the voxel model and may "
                                     "be missed entirely.", minDim, s.voxelSize),
                                 {fmt("Use a voxel size of %.3g mm or less in step 4.", minDim / 3)}, 4));
@@ -1196,6 +1202,24 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
             }
         }
     }
+    // Features thinner than the minimum member thickness: reported, left as placed.
+    if (o.minThickness > 0)
+        for (const Feature& f : s.features) {
+            double wall = 1e300;
+            const char* what = "";
+            if (f.kind == FeatureKind::HoleMount || f.kind == FeatureKind::BoltPattern) { wall = 0.5 * (f.bossDia - f.holeDia); what = "boss wall"; }
+            else if (f.kind == FeatureKind::Tube) { wall = f.holeDia > 0 ? 0.5 * (f.bossDia - f.holeDia) : f.bossDia; what = f.holeDia > 0 ? "tube wall" : "rod"; }
+            else { wall = std::min({f.height, f.sizeA, f.sizeB}); what = f.kind == FeatureKind::Pad ? "pad" : "block"; }
+            if (wall < o.minThickness - 1e-9)
+                out.push_back(issue(Issue::Warning, fmt("'%s' is thinner than the minimum member thickness", f.name.c_str()),
+                                    fmt("Its %s is %.3g mm, the minimum %.3g mm. Features are kept exactly as placed.", what, wall, o.minThickness),
+                                    {f.kind == FeatureKind::HoleMount || f.kind == FeatureKind::BoltPattern
+                                         ? fmt("Make the boss diameter at least %.3g mm (hole + 2 x %.3g mm).", f.holeDia + 2 * o.minThickness, o.minThickness)
+                                         : std::string("Make the feature thicker, or lower the minimum member thickness.")}, 1));
+        }
+    if (o.minThickness > 0 && o.robust)
+        out.push_back(issue(Issue::Tip, "The minimum member thickness replaces the erosion-robust option", "Only the thickness rule is used.", {}, 5));
+
     // Manufacturing rules.
     {
         double lo[3], hi[3];
