@@ -29,6 +29,7 @@
 #include "core/voxelize.h"
 #include "core/isosurface.h"
 #include "core/mesh_query.h"
+#include "core/wall_thickness.h"
 #include "gpu/analysis.h"
 #include "gpu/optimizer.h"
 #include <nlohmann/json.hpp>
@@ -350,6 +351,47 @@ int main(int argc, char** argv) {
             std::printf("%s: %zu triangles, %u faces; %zu part voxels of %.4g mm\n", s.geometryPath.c_str(), mesh.tris.size(), mesh.numFaces, vox.inside, vo.h);
             for (const auto& w : rep.warnings) std::printf("warning: %s\n", w.c_str());
             return runOptimization(p, s.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")), &mesh);
+        }
+        if (args[0] == "thickness" && args.size() >= 2) {
+            // topopt_cli thickness <part.stl> [--min 2] [--setup part.generate.json]: wall thickness
+            // (THEORY 17.14). With --setup, walls through a feature's own body are listed apart.
+            const TriMesh mesh = loadMesh(args[1]);
+            const double lim = std::stod(option("--min", "2"));
+            const std::string setupPath = option("--setup", "");
+            GenerateSetup gs;
+            if (!setupPath.empty()) gs = loadGenerate(setupPath);
+            const double t0 = now();
+            const std::vector<double> th = wallThickness(mesh);
+            auto exempt = [&](size_t, const double* a, const double* b) {
+                if (setupPath.empty()) return false;
+                const double mid[3] = {0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])};
+                for (const Feature& f : gs.features) if (featureSolidSdf(f, mid) < 0) return true;
+                return false;
+            };
+            const ThicknessReport r = summarizeThickness(mesh, th, lim, exempt);
+            std::printf("%s: %zu triangles, wall thickness measured in %.1f s\n", args[1].c_str(), mesh.tris.size(), now() - t0);
+            std::printf("  thinnest wall %.3f mm at (%.2f, %.2f, %.2f)\n", r.minimum, r.worstAt[0], r.worstAt[1], r.worstAt[2]);
+            std::printf("  surface thinner than %.3g mm: %.4g of %.6g mm^2 (%.3f %%), %zu triangles\n", lim, r.areaBelow, r.areaTotal,
+                        r.areaTotal > 0 ? 100 * r.areaBelow / r.areaTotal : 0.0, r.trianglesBelow);
+            if (!setupPath.empty()) std::printf("  feature walls thinner than %.3g mm (not counted above): %.4g mm^2\n", lim, r.exemptAreaBelow);
+            {
+                // Area-weighted distribution of the counted triangles' thickness.
+                const double edges[9] = {0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 1e300};
+                double bin[9] = {0}, tot = 0;
+                for (size_t t = 0; t < mesh.tris.size(); ++t) {
+                    const auto& p0 = mesh.verts[mesh.tris[t][0]], &p1 = mesh.verts[mesh.tris[t][1]], &p2 = mesh.verts[mesh.tris[t][2]];
+                    const double e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]}, e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+                    const double cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
+                    const double area = 0.5 * std::sqrt(cx * cx + cy * cy + cz * cz);
+                    int b = 0;
+                    while (b < 8 && !(th[t] < edges[b])) ++b;
+                    bin[b] += area; tot += area;
+                }
+                std::printf("  share of the surface by thickness: <0.01 %.1f%%  <0.05 %.1f%%  <0.1 %.1f%%  <0.25 %.1f%%  <0.5 %.1f%%  <1 %.1f%%  <1.5 %.1f%%  <2 %.1f%%  >=2 %.1f%%\n",
+                            100 * bin[0] / tot, 100 * bin[1] / tot, 100 * bin[2] / tot, 100 * bin[3] / tot, 100 * bin[4] / tot, 100 * bin[5] / tot,
+                            100 * bin[6] / tot, 100 * bin[7] / tot, 100 * bin[8] / tot);
+            }
+            return r.areaBelow > 0 ? 1 : 0;
         }
         if (args[0] == "generate" && args.size() >= 2) {
             // Generate a part from features (docs/GENERATE_PLAN.md). "generate --example <file>" writes the example project.
