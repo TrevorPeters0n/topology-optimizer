@@ -69,6 +69,7 @@ private:
     int iter_ = 0, sincePenal_ = 0, sinceBeta_ = 0;
     double objScale_ = 0;
     double volLimit_ = 0;               // robust: limit on the dilated volume (adapted)
+    double volumeTarget() const;        // volfrac, or the volume-continuation limit of this iteration
     std::vector<int> stressCases_;      // load cases that carry a stress constraint
     std::vector<double> stressNorm_;    // adaptive normalization c per constraint (0 = not initialised)
     int itersAtFinal_ = 0;              // iterations done since continuation finished

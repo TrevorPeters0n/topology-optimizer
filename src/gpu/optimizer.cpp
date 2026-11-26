@@ -54,7 +54,7 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
         std::fill(x0.begin(), x0.end(), 1.0f);
     } else {
         // Uniform start that meets the volume limit exactly, accounting for keep-solid voxels.
-        const double v = (set_.volfrac * pipe_->partVolumeVoxels() - nSolid) / nDesign;
+        const double v = (volumeTarget() * pipe_->partVolumeVoxels() - nSolid) / nDesign;
         std::fill(x0.begin(), x0.end(), float(std::clamp(v, 0.0, 1.0)));
     }
     xHost_.assign(x0.begin(), x0.end());
@@ -116,6 +116,13 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
 // At 0.05 the peak tracks the limit from the first iterations (docs/MILESTONES.md).
 double Optimizer::moveLimit() const {
     return set_.formulation == Formulation::MinVolume ? std::min(set_.move, 0.05) : set_.move;
+}
+
+double Optimizer::volumeTarget() const {
+    if (set_.volStart <= set_.volfrac || set_.robust || set_.formulation == Formulation::MinVolume) return set_.volfrac;
+    const double n = set_.penalStep > 0 ? set_.penalEvery * std::max(0.0, set_.penalEnd - set_.penalStart) / set_.penalStep : 0.0;
+    const double t = n > 0 ? std::clamp(double(std::max(iter_, 1) - 1) / n, 0.0, 1.0) : 1.0;
+    return set_.volStart * std::pow(set_.volfrac / set_.volStart, t);
 }
 
 bool Optimizer::continuationDone() const {
@@ -190,7 +197,7 @@ void Optimizer::updateOC() {
         const double lmid = 0.5 * (l1 + l2);
         ocUpdate(ne, p.cls(), p.x(), p.dc(), p.dv(), real(lmid), real(set_.move), p.xNew());
         const double vol = p.updatePhysical(beta_, p.xNew());
-        if (vol > set_.volfrac) l1 = lmid; else l2 = lmid;
+        if (vol > volumeTarget()) l1 = lmid; else l2 = lmid;
     }
     deviceCopy(p.x(), p.xNew(), ne * sizeof(real));
 }
@@ -206,8 +213,9 @@ std::vector<double> Optimizer::constraintValues(const EvalResult& r, std::vector
         if (k.kind == Con::Volume) {
             // Robust formulation: the dilated volume is limited, with the limit adapted every 20
             // iterations so that the nominal design uses volfrac (Wang, Lazarov & Sigmund 2011).
-            if (volLimit_ == 0 || (set_.robust && iter_ % 20 == 1 && r.volumeNominal > 0))
-                volLimit_ = set_.robust && r.volumeNominal > 0 ? set_.volfrac * r.volume / r.volumeNominal : set_.volfrac;
+            if (!set_.robust) volLimit_ = volumeTarget();
+            else if (volLimit_ == 0 || (iter_ % 20 == 1 && r.volumeNominal > 0))
+                volLimit_ = r.volumeNominal > 0 ? set_.volfrac * r.volume / r.volumeNominal : set_.volfrac;
             g[c] = r.volume / volLimit_ - 1.0;
             div[c] = volLimit_;
         } else if (k.kind == Con::Compliance) {

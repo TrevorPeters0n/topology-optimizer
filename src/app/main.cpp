@@ -4,7 +4,7 @@
 // inspect stresses / displacements / safety factors, export a verified STL.
 //
 //   topopt_app [--open <geometry>] [--project <file.topopt.json>] [--voxel <h mm>]
-//              [--view iso|x|y|z] [--select-near x y z] [--click px py] [--ctrl-click px py] [--run]
+//              [--view iso|x|y|z] [--cam <yaw deg> <pitch deg>] [--select-near x y z] [--click px py] [--ctrl-click px py] [--run]
 //              [--result-view density|stress|disp|sf] [--export <out.stl>]
 //              [--save-project <file.topopt.json>] [--size <w> <h>]
 //              [--screenshot <out.ppm>] [--shot-iter <n>]
@@ -2974,6 +2974,8 @@ int main(int argc, char** argv) {
     std::string openPath, projectArg, shotPath, view = "iso", resultView, exportArg, saveArg;
     int winW = 1600, winH = 950;
     double voxelArg = 0, selectNear[3] = {0, 0, 0};
+    float camYaw = 0, camPitch = 0;
+    bool haveCam = false;
     bool haveSelect = false, autoRun = false;
     struct Click { float x, y; bool ctrl; };
     std::vector<Click> clicks;
@@ -2994,6 +2996,7 @@ int main(int argc, char** argv) {
         else if (a == "--save-project" && i + 1 < argc) saveArg = argv[++i];
         else if (a == "--size" && i + 2 < argc) { winW = std::atoi(argv[++i]); winH = std::atoi(argv[++i]); }
         else if (a == "--view" && i + 1 < argc) view = argv[++i];
+        else if (a == "--cam" && i + 2 < argc) { camYaw = float(std::atof(argv[++i]) * 3.14159265 / 180); camPitch = float(std::atof(argv[++i]) * 3.14159265 / 180); haveCam = true; }
         else if (a == "--select-feature" && i + 1 < argc) selectFeature = std::atoi(argv[++i]);
         else if (a == "--hide-ui") hideUi = true;
         else if (a == "--shot-iter" && i + 1 < argc) shotIter = std::atoi(argv[++i]);
@@ -3066,6 +3069,7 @@ int main(int argc, char** argv) {
             if (view == "x") { app.cam.yaw = 0; app.cam.pitch = 0; }
             else if (view == "y") { app.cam.yaw = -1.5708f; app.cam.pitch = 0; }
             else if (view == "z") { app.cam.yaw = -1.5708f; app.cam.pitch = 1.55f; }
+            if (haveCam) { app.cam.yaw = camYaw; app.cam.pitch = std::clamp(camPitch, -1.55f, 1.55f); }
             if (autoRun) startRun(app);
         } else if (!shotPath.empty()) {
             std::fprintf(stderr, "%s\n", app.status.c_str());

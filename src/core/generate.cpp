@@ -744,6 +744,7 @@ std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, siz
 OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
     OptSettings o = s.settings;
     o.removeIslands = true; // generated parts: floating material is removed in the final stage
+    o.volStart = 0.12;      // low volume fractions start at 12 % and thin down (THEORY 17.18)
     if (o.minThickness > 0) {
         o.rmin = o.minThickness; // the filter radius sets the length scale (THEORY 17.17)
         o.robust = false;        // the geometric constraint replaces the experimental robust option

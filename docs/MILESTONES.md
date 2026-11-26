@@ -1423,3 +1423,23 @@ safety factor 1.92.
 Also fixed on the way: input widths in the app were not scaled for high-DPI
 displays (empty fields at 200 %); the voxel panel's estimate ignored the
 refined voxel size; `--hide-ui` for screenshots of the 3D view only.
+
+## Volume study of the 3D bracket (2, 4, 6, 8 %)
+
+Report with STL links: docs/progress/bracket-3d-volume-study.md. The first
+2 % run diverged (uniform start at density 0.015: compliance x600 in four
+iterations, volume up to 0.18). Volume continuation (THEORY 17.18) fixed it;
+`test_volume_continuation` reproduces the divergence on 2 mm voxels without
+continuation (compliance jump x1.9e6, volume 0.11) and passes with it (volume
+within 4.5 % of the falling limit, jumps <= x1.34, 0.0200 at the end).
+
+| volume | mass | final-part SF at 250 N | thinner than 1.67 mm | infill share (2 walls) |
+|---|---:|---:|---:|---:|
+| 2 % | 11.9 g | 0.79 | 2.0 % | 28 % |
+| 4 % | 23.8 g | 1.06 | 0.37 % | 44 % |
+| 6 % | 35.6 g | 1.43 | 0.14 % | 49 % |
+| 8 % | 47.5 g | 1.65 | 0.07 % | 55 % |
+| 12 % | 71.2 g | 1.92 | 0.08 % | 63 % |
+
+Found: the minimum-thickness tolerance is averaged over the whole envelope,
+so it allows more thin material per gram at low volume (open).

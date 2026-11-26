@@ -93,6 +93,11 @@ struct OptSettings {
     // variables at the move limit (measured on the cantilever benchmark, docs/MILESTONES.md).
     OptimizerKind optimizer = OptimizerKind::MMA;
     double move = 0.2;           // per-iteration move limit on x (MinVolume uses at most 0.05, see Optimizer)
+    // Volume continuation (THEORY 17.18): with volfrac below volStart the volume limit starts at
+    // volStart and falls geometrically to volfrac over the SIMP continuation (the iterations p
+    // takes to reach penalEnd). 0 = off. A uniform start at a few percent density is so thin
+    // that one MMA step can cut every load path (measured at 2 %: compliance x600 in 3 iterations).
+    double volStart = 0;
     // Run the MMA update on the GPU (src/gpu/mma_gpu.cu; same iterates as the CPU class to
     // ~1e-11, tests/test_mma_gpu.cpp). false: the multithreaded CPU reference.
     bool mmaOnGpu = true;

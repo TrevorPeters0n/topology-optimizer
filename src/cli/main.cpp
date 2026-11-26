@@ -138,6 +138,9 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     mnd /= double(nIn);
     std::printf("Final design: weighted compliance %.6e N mm, volume fraction %.4f, grayness (mean 4 rho (1-rho)) %.2f %%\n",
                 fin.objective, fin.volume, 100 * mnd);
+    if (set.minThickness > 0)
+        std::printf("Minimum member thickness constraint: g = %.3e, limit %.1e (%s)\n", fin.lengthG, set.lengthEps,
+                    fin.lengthG <= 1.05 * set.lengthEps ? "met" : "NOT met: parts of the design are thinner than the minimum");
     for (size_t i = 0; i < prob.cases.size(); ++i)
         std::printf("  load case '%s': compliance %.6e N mm, PCG %d its, true rel. residual %.1e\n", prob.cases[i].name.c_str(),
                     fin.compliance[i], fin.stats[i].iters, fin.stats[i].trueRelRes);
@@ -240,6 +243,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         js["objective_Nmm"] = fin.objective;
         js["volume_fraction"] = fin.volume;
         js["grayness"] = mnd;
+        if (set.minThickness > 0) js["length_scale_g"] = fin.lengthG;
         js["compliance_Nmm"] = fin.compliance;
         js["seconds"] = total;
         js["gpu_buffer_bytes_peak"] = gpu::deviceBytesPeak();
@@ -462,7 +466,8 @@ int main(int argc, char** argv) {
                             lim - step, lim, tr.exemptAreaBelow);
                 return t;
             };
-            const OptSettings es = effectiveSettings(gs, gm);
+            OptSettings es = effectiveSettings(gs, gm);
+            if (!option("--vol-start", "").empty()) es.volStart = std::stod(option("--vol-start", "0")); // 0 = no volume continuation
             if (gs.massBudget > 0 && es.formulation == Formulation::MinCompliance)
                 std::printf("Mass budget %.4g g of %s = volume fraction %.4f of the envelope\n", gs.massBudget, gs.material.name.c_str(), es.volfrac);
             return runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), sm, nullptr, fn);

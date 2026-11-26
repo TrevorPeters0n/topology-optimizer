@@ -1400,3 +1400,21 @@ GPU vs CPU 1e-7 (`tests/test_min_thickness.cpp`). On the wall bracket with a
 2 mm minimum: 0.000 % of the generated surface thinner than 1.67 mm (2 mm
 minus one export step; 5.2 % without the rule, 2.1 % with the experimental
 robust option), final-part compliance 29.0 vs 29.3 N mm without the rule.
+
+### 17.18 Volume continuation for low volume fractions
+
+The usual start is a uniform design that meets the volume limit. At 2 % that
+is a density of ~0.015 everywhere: so thin that a single MMA step (move limit
+0.2, or even 0.05) removes whole load paths. Measured on the 3D bracket
+(0.67 mm voxels): compliance x600 within 4 iterations, after which the
+objective, scaled by its first value, dominated MMA's subproblem and the
+volume jumped to 0.18. For generated parts the volume limit therefore starts
+at `volStart` = 12 % (a fraction that ran smoothly) and falls geometrically
+to the target during the SIMP continuation (40 iterations: p 1 -> 3), so
+members thin out instead of vanishing:
+
+    V_lim(it) = V_start (V / V_start)^t,   t = min(1, (it - 1) / 40)
+
+Off when the target is at least `volStart`, for minimum volume and for the
+robust option. `tests/test_volume_continuation.cpp`; on the 3D bracket at 2 %
+the volume follows the limit within ~4 % and ends at 0.0200.
