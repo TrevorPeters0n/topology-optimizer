@@ -50,3 +50,30 @@ A limit of 25 MPa in the optimizer can therefore give a final part well
 above 25 MPa. Planned: after the run, compare the final part's safety factor
 with the target; if it misses, rerun with the limit scaled by the measured
 ratio, starting from the previous design. Each correction is reported.
+
+**Experiment 3** (same as experiment 1, with the thickness constraint switched
+on only from beta = 8, `OptSettings::lengthBetaStart`, set for minimum volume in
+generated parts): **stable.** The peak voxel stress stays at the 25 MPa
+limit (21-25 MPa) through every projection step, and the volume settles at
+about 2.6 % of the envelope. 400 iterations (the limit; the volume was still
+creeping down by ~0.01 % per iteration), 16 min.
+
+| | result |
+|---|---|
+| part | 15.0 g, one piece, watertight; thickness constraint met (g = 1.00e-6) |
+| optimizer's constrained stress (voxel model, keep-solid excluded) | 25.2 MPa, at the limit |
+| voxel model, all voxels | 27.9 MPa (SF 1.79) |
+| **exported part, surface** | **47.4 MPa, SF 1.05**, at the junction of a strut and the upper wall-bolt boss; 31.0 MPa (SF 1.6) away from keep-solid regions |
+
+The exported part reads 1.9x the optimizer's stress at the junction (1.24x
+away from it). So the goal works as an optimization, but its safety factor is
+not yet what the part gets. Two pieces of work remain before it can be the
+default:
+
+- the correction loop (rerun with the limit scaled by the measured ratio);
+- item #2: control the junction with the bosses, where the largest gap sits.
+
+The trade it implies for this bracket: with solid strength and a safety
+factor of 2 at the junction, the limit would have to be about 13 MPa, a part
+of very roughly 12 % volume. The constraint mainly helps by placing material
+where the stress is, not by making the part lighter at this load.

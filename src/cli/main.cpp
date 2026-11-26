@@ -302,6 +302,13 @@ int main(int argc, char** argv) {
             if (!mi.empty()) o.maxIter = std::stoi(mi);
             if (!ps.empty()) o.penalStart = std::stod(ps);
             if (!mv.empty()) o.move = std::stod(mv);
+            // Speed experiments (docs/SPEEDUP_OPTIONS.md)
+            const std::string bme = option("--beta-min-every", ""), stl = option("--stage-tol", ""), srt = option("--solver-rtol", "");
+            if (!bme.empty()) o.betaMinEvery = std::stoi(bme);
+            if (!stl.empty()) o.stageTol = std::stod(stl);
+            if (!srt.empty()) o.solverRtol = std::stod(srt);
+            const std::string sre = option("--solver-rtol-early", "");
+            if (!sre.empty()) o.solverRtolEarly = std::stod(sre);
             const double cl = std::stod(option("--compliance-limit", "0"));
             if (cl > 0) o.complianceLimit = cl;
         };

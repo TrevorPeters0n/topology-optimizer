@@ -750,6 +750,8 @@ OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
         o.robust = false;        // the geometric constraint replaces the experimental robust option
         o.optimizer = OptimizerKind::MMA;
         if (!(o.betaMax > 0)) o.betaMax = 32;
+        // Minimum volume: the thickness constraint only once the design is sharp (problem.h).
+        if (o.formulation == Formulation::MinVolume) o.lengthBetaStart = 8;
     }
     if (s.massBudget > 0 && o.formulation == Formulation::MinCompliance) {
         if (!(s.material.density > 0)) throw std::runtime_error("generate: a mass budget in grams needs the material's density.");

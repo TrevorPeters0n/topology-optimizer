@@ -89,6 +89,12 @@ struct OptSettings {
     // doubles every betaEvery iterations up to betaMax. betaMax <= 0 disables projection.
     double betaStart = 1.0, betaMax = 32.0, eta = 0.5;
     int betaEvery = 25;
+    // Adaptive projection steps (docs/SPEEDUP_OPTIONS.md): with betaMinEvery > 0, beta doubles as soon
+    // as the current step has settled - at least betaMinEvery iterations at this beta and the
+    // minimized quantity (compliance, or volume for MinVolume) varied by at most stageTol
+    // (relative) over the last 3 of them - and at the latest after betaEvery iterations.
+    int betaMinEvery = 0;
+    double stageTol = 0.005;
     // MMA is the default: with Heaviside projection the OC heuristic keeps bouncing design
     // variables at the move limit (measured on the cantilever benchmark, docs/MILESTONES.md).
     OptimizerKind optimizer = OptimizerKind::MMA;
@@ -118,6 +124,9 @@ struct OptSettings {
     bool changeOnPhysical = true;
     double tolObjective = 1e-4;  // ... or when the objective changed by less than this (relative) over 5 iterations
     double solverRtol = 1e-5;
+    // Looser solver tolerance while the design is still forming (penalty ramp and beta < 8); 0 = off.
+    // The final iterations and every analysis after the run use solverRtol (docs/SPEEDUP_OPTIONS.md).
+    double solverRtolEarly = 0;
     int solverMaxIter = 400;
 
     // ---- stress constraint (milestone 6, docs/THEORY.md section 11); needs MMA ----
@@ -152,6 +161,11 @@ struct OptSettings {
     // radius must equal the minimum (effectiveSettings does that for generated parts).
     double minThickness = 0;
     double lengthEps = 1e-6;
+    // The constraint is switched on once beta >= lengthBetaStart (and beta > 0). Minimum volume
+    // needs a sharp design first: on a grey design the indicator calls every member thin, and
+    // removing the grey material satisfies it as well as minimum volume does, so the two overrule
+    // a stress limit (3D bracket: peak 780 MPa vs a 25 MPa limit). docs/progress/improvements.md.
+    double lengthBetaStart = 0;
     double lengthEtaE = 0.75;
 };
 

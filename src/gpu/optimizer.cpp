@@ -228,7 +228,7 @@ std::vector<double> Optimizer::constraintValues(const EvalResult& r, std::vector
         } else if (k.kind == Con::Length) {
             // Active once the projection has started (before, the design is grey and the
             // skeleton indicator means little).
-            g[c] = beta_ > 0 ? r.lengthG / set_.lengthEps - 1.0 : -1.0;
+            g[c] = lengthActive() ? r.lengthG / set_.lengthEps - 1.0 : -1.0;
             div[c] = 0;
         } else {
             const double PN = r.stressPN[k.lc], smax = r.stressMax[k.lc];
@@ -288,7 +288,7 @@ void Optimizer::updateMMA(const EvalResult& r) {
             const double sc = 1.0 / p.problem().cases[k.lc].dispLimits[k.k].limit;
             for (int j = 0; j < n; ++j) dg[c][j] = sc * double(dd[designIdx_[j]]);
         } else if (k.kind == Con::Length) {
-            const double sc = beta_ > 0 ? 1.0 / set_.lengthEps : 0.0;
+            const double sc = lengthActive() ? 1.0 / set_.lengthEps : 0.0;
             if (r.dLength.size() == ne)
                 for (int j = 0; j < n; ++j) dg[c][j] = sc * double(r.dLength[designIdx_[j]]);
         } else {
@@ -335,7 +335,7 @@ void Optimizer::updateMMAGpu(const EvalResult& r) {
             for (size_t j = 0; j < n; ++j) h[j] = sc * double(dd[designIdx_[j]]);
             deviceUpload(row, h.data(), n * sizeof(double));
         } else if (k.kind == Con::Length) {
-            const double sc = beta_ > 0 ? 1.0 / set_.lengthEps : 0.0;
+            const double sc = lengthActive() ? 1.0 / set_.lengthEps : 0.0;
             std::vector<double> h(n, 0.0);
             if (r.dLength.size() == ne)
                 for (size_t j = 0; j < n; ++j) h[j] = sc * double(r.dLength[designIdx_[j]]);
@@ -360,6 +360,8 @@ bool Optimizer::step(IterInfo& info) {
     if (finished_) return false;
     const double t0 = now();
     ++iter_;
+    const bool early = set_.solverRtolEarly > set_.solverRtol && (penal_ < set_.penalEnd - 1e-12 || beta_ < 8);
+    pipe_->solver().params().rtol = early ? set_.solverRtolEarly : set_.solverRtol;
     const EvalResult r = pipe_->evaluate(penal_, beta_, true);
     info = IterInfo{};
     info.iter = iter_;
@@ -423,7 +425,17 @@ bool Optimizer::step(IterInfo& info) {
                 if (penal_ >= set_.penalEnd - 1e-12 && set_.betaMax > 0) { beta_ = set_.betaStart; sinceBeta_ = 0; }
             }
         } else if (set_.betaMax > 0 && beta_ < set_.betaMax - 1e-12) {
-            if (++sinceBeta_ >= set_.betaEvery) {
+            ++sinceBeta_;
+            bool settled = false;
+            if (set_.betaMinEvery > 0 && sinceBeta_ >= set_.betaMinEvery && history_.size() >= 2) {
+                const bool mv = set_.formulation == Formulation::MinVolume;
+                auto f = [mv](const IterInfo& h) { return mv ? h.volume : h.objective; };
+                const double a = f(info), b = f(history_[history_.size() - 1]), c = f(history_[history_.size() - 2]);
+                const double lo = std::min({a, b, c}), hi = std::max({a, b, c});
+                const bool same = history_[history_.size() - 2].beta == beta_ && history_[history_.size() - 2].penal == penal_;
+                settled = same && hi - lo <= set_.stageTol * std::abs(hi);
+            }
+            if (settled || sinceBeta_ >= set_.betaEvery) {
                 beta_ = std::min(set_.betaMax, 2 * beta_);
                 sinceBeta_ = 0;
             }
