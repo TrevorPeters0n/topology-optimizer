@@ -99,6 +99,38 @@ squares are the bolt bosses.
 
 ## 3. Strength and stiffness
 
+> **Correction (2026-11-28): the safety factors in the first table below are
+> wrong.** They, and the "away from the bosses" column, were set by the
+> stress on the M4 hole wall of the upper wall bolt, at 2.2 mm from its axis.
+> The model holds that wall rigidly, which makes the stress there a
+> singularity of the model, not a material stress (THEORY 12.5). The
+> "outside keep-solid" filter did not catch it, because the hole voxels that
+> the exact hole surface partly fills are not feature voxels.
+>
+> Re-checked with the exported STL files and the same analysis, leaving out
+> the voxels next to held and loaded nodes (`topopt_cli check`):
+>
+> | volume | mass | peak stress at 250 N, away from supports and loads | safety factor (solid PLA, 50 MPa) | skewed case | hanging load for SF 2, solid PLA | same, across layers (25 MPa) |
+> |---|---:|---:|---:|---:|---:|---:|
+> | 2 % | 11.9 g | 21.2 MPa | **2.36** | 2.97 | 295 N | 147 N |
+> | 4 % | 23.8 g | 13.8 MPa | **3.62** | 7.48 | 452 N | 226 N |
+> | 6 % | 35.6 g | 10.2 MPa | **4.88** | 10.5 | 610 N | 305 N |
+> | 8 % | 47.5 g | 8.8 MPa | **5.67** | 12.7 | 709 N | 354 N |
+> | 12 % | 71.2 g | 7.5 MPa | **6.69** | 15.5 | 836 N | 418 N |
+>
+> - **Where the peak is.** For 4-12 % it is still close to the upper bolt
+>   (about 2.3 mm from its axis, near the boss's outer face). The bolt region
+>   is idealised: a real joint clamps the boss face against the wall and
+>   bears on the hole. It needs its own check. With M4 bolts and a few
+>   hundred newtons the bearing stress is only a few MPa, but the clamping
+>   and the wall are not modelled.
+> - **What this means.** Even the 12 g part (2 %) carries 250 N with a
+>   safety factor above 2 in solid PLA. Allowing for the weaker strength
+>   across layers, it carries about 150 N with a factor of 2. The other
+>   observations below (stiffness per gram constant, the lightest part
+>   strongest per gram) still hold.
+
+
 Each exported part was re-analysed (the "final part" check). The model is
 linear, so stress scales with load. The last three columns give the hanging
 load each part can carry with a safety factor of 2.
@@ -204,6 +236,13 @@ carries about 180 N in-plane, or about 90 N if its peak is across layers.
   instead of being guessed.
 
 ## 6. Which one to print?
+
+> **Updated with the corrected safety factors (2026-11-28).** For 250 N in
+> solid, along-the-line PLA, every part meets a factor of 2. If the peak may
+> pull across layers (25 MPa), the 6 % part (36 g, ~300 N) and heavier ones
+> meet it, and the 4 % part (24 g, ~225 N) nearly does. The original advice
+> below used the wrong numbers.
+
 
 For 250 N with a real margin, none of the light ones: they would need the
 strength-driven goal. For a lighter load, choose by the table. Up to about
