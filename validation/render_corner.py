@@ -17,8 +17,8 @@ fig, axes = plt.subplots(1, len(paths), figsize=(6.5 * len(paths), 6), squeeze=F
 for ax, path in zip(axes[0], paths):
     with open(path, "rb") as fh:
         assert fh.read(4) == b"TOPD"
-        _, nx, ny, nz = struct.unpack("<4i", fh.read(16))
-        fh.read(8)
+        ver, nx, ny, nz = struct.unpack("<4i", fh.read(16))
+        fh.read(8 + (24 if ver >= 2 else 0))  # h [, origin]
         rho = np.frombuffer(fh.read(), dtype="<f4").reshape((nz, ny, nx))
     side = rho.mean(axis=1)[z0:z1, x0:x1]
     ax.imshow(side, origin="lower", cmap="gray_r", vmin=0, vmax=1, extent=(x0, x1, z0, z1), interpolation="nearest")

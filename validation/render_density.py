@@ -18,8 +18,10 @@ def load(path):
     if path.endswith(".bin"):
         with open(path, "rb") as fh:
             assert fh.read(4) == b"TOPD"
-            _, nx, ny, nz = struct.unpack("<4i", fh.read(16))
+            ver, nx, ny, nz = struct.unpack("<4i", fh.read(16))
             (h,) = struct.unpack("<d", fh.read(8))
+            if ver >= 2:
+                fh.read(24)  # origin (version 2)
             rho = np.frombuffer(fh.read(), dtype="<f4")
     else:
         meta = json.load(open(path.replace("_density.f32", ".json")))

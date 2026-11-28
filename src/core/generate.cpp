@@ -794,6 +794,7 @@ std::vector<float> paddedFilterNorm(const Grid& g, const std::vector<uint8_t>& c
 }
 
 double effectiveVoxelSize(const GenerateSetup& s) {
+    if (s.voxelOverride > 0) return s.voxelOverride;
     if (s.settings.minThickness > 0) return std::min(s.voxelSize, s.settings.minThickness / 3.0);
     return s.voxelSize;
 }

@@ -30,6 +30,7 @@
 #include "core/isosurface.h"
 #include "core/mesh_query.h"
 #include "core/wall_thickness.h"
+#include "core/warm_start.h"
 #include "gpu/analysis.h"
 #include "gpu/optimizer.h"
 #include <nlohmann/json.hpp>
@@ -81,7 +82,8 @@ void printAnalysis(const Problem& prob, const gpu::Analysis& a, double minSF) {
 using SurfaceFn = std::function<TriMesh(const std::vector<float>& filtered)>;
 
 int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10,
-                    const TriMesh* partMesh = nullptr, const SurfaceFn& surfaceFn = nullptr) {
+                    const TriMesh* partMesh = nullptr, const SurfaceFn& surfaceFn = nullptr, InitialDensitySource* init = nullptr,
+                    std::vector<float>* stageDesign = nullptr) {
     const Grid& g = prob.grid;
     std::printf("Grid %d x %d x %d voxels of %.4g mm (%zu elements, %zu dofs)\n", g.nx, g.ny, g.nz, g.h, g.numElems(), g.numDofs());
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
@@ -105,7 +107,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     }
     for (const std::string& w : supportWarnings(prob)) std::printf("WARNING: %s\n", w.c_str());
     const double t0 = now();
-    gpu::Optimizer opt(prob, set);
+    gpu::Optimizer opt(prob, set, init);
     std::printf("Multigrid levels: %d\n", opt.pipeline().solver().numLevels());
     printMemory();
     if (set.stressConstraint)
@@ -129,6 +131,19 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     if (set.removeIslands)
         std::printf("Floating material: %zu voxels removed in %zu iterations%s\n", floatingTotal, floatingIters,
                     info.detachedFeatures ? "; WARNING: a feature is not connected to the rest of the part" : "");
+    // Design variables for a later start (warm start, coarse-to-fine); outside voxels are marked -1.
+    std::vector<float> design;
+    {
+        const std::vector<gpu::real> xd = opt.pipeline().design();
+        design.resize(xd.size());
+        for (size_t e = 0; e < xd.size(); ++e) design[e] = float(xd[e]);
+        for (size_t e = 0; e < design.size(); ++e) if (prob.cls[e] == Outside) design[e] = -1.f;
+    }
+    if (stageDesign) { // a stage of a longer run: no final analysis
+        *stageDesign = std::move(design);
+        std::printf("Stage done: %d iterations in %.1f s\n", info.iter, now() - t0);
+        return 0;
+    }
     const gpu::EvalResult fin = opt.evaluateCurrent();
     const double total = now() - t0;
     const std::vector<gpu::real> rho = opt.pipeline().physicalDensity();
@@ -229,6 +244,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     if (!outDir.empty()) {
         std::filesystem::create_directories(outDir);
         saveDensity(outDir + "/density.bin", g, rhoF);
+        saveDensity(outDir + "/design.bin", g, design);
         ResultFields rf;
         rf.grid = g; rf.penal = opt.penal(); rf.beta = opt.beta(); rf.physical = rhoF; rf.filtered = filtF;
         saveResult(outDir + "/result.bin", rf);
@@ -254,7 +270,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
             js["load_cases"].push_back({{"name", c.name}, {"enabled", c.enabled}, {"compliance_Nmm", c.compliance}, {"max_von_mises_MPa", c.maxVonMises},
                                         {"p999_von_mises_MPa", c.p999VonMises}, {"safety_factor", c.safetyFactor}, {"max_displacement_mm", c.maxDisp}});
         std::ofstream(outDir + "/summary.json") << js.dump(2) << '\n';
-        std::printf("Wrote %s/{density.bin, result.bin, history.csv, summary.json}\n", outDir.c_str());
+        std::printf("Wrote %s/{density.bin, design.bin, result.bin, history.csv, summary.json}\n", outDir.c_str());
     }
     return 0;
 }
@@ -477,7 +493,40 @@ int main(int argc, char** argv) {
             if (!option("--vol-start", "").empty()) es.volStart = std::stod(option("--vol-start", "0")); // 0 = no volume continuation
             if (gs.massBudget > 0 && es.formulation == Formulation::MinCompliance)
                 std::printf("Mass budget %.4g g of %s = volume fraction %.4f of the envelope\n", gs.massBudget, gs.material.name.c_str(), es.volfrac);
-            return runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), sm, nullptr, fn);
+            // Starting design (docs/SPEEDUP_OPTIONS.md): --warm-start <design.bin> from an earlier run, or
+            // --coarse-to-fine: the penalty ramp and the first projection steps on coarser voxels.
+            std::unique_ptr<FieldInitialDensity> init;
+            const std::string ws = option("--warm-start", "");
+            if (!ws.empty()) {
+                Grid wg;
+                std::vector<float> wx = loadDensity(ws, wg);
+                init = std::make_unique<FieldInitialDensity>(wg, std::move(wx));
+                es.penalStart = es.penalEnd;
+                es.betaStart = std::stod(option("--warm-beta", "4"));
+                es.volStart = 0;
+                std::printf("Warm start from %s (%d x %d x %d voxels of %.4g mm): p = %.3g, beta from %.3g\n", ws.c_str(), wg.nx, wg.ny, wg.nz, wg.h,
+                            es.penalEnd, es.betaStart);
+            } else if (flag("--coarse-to-fine")) {
+                GenerateSetup gc = gs;
+                const double hf = effectiveVoxelSize(gs);
+                gc.voxelOverride = gs.settings.minThickness > 0 ? std::max(1.5 * hf, gs.settings.minThickness / 2) : 1.5 * hf;
+                const double betaSwitch = std::stod(option("--c2f-beta", "8"));
+                const GenerateModel gmc = buildGenerated(gc);
+                OptSettings ec = effectiveSettings(gc, gmc);
+                if (!option("--vol-start", "").empty()) ec.volStart = es.volStart;
+                ec.betaMax = betaSwitch;
+                ec.tolObjective = 1e-3; // a stage, not the final design
+                std::printf("Coarse-to-fine: stage 1 on %.4g mm voxels up to beta = %.3g\n", gc.voxelOverride, betaSwitch);
+                std::vector<float> xc;
+                runOptimization(gmc.problem, ec, "", "", 2.0, sm, nullptr, nullptr, nullptr, &xc);
+                init = std::make_unique<FieldInitialDensity>(gmc.problem.grid, std::move(xc));
+                es.penalStart = es.penalEnd;
+                es.betaStart = betaSwitch;
+                es.volStart = 0;
+                std::printf("Coarse-to-fine: stage 2 on %.4g mm voxels from beta = %.3g\n", hf, betaSwitch);
+            }
+            return runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), sm, nullptr, fn,
+                                   init.get());
         }
         if (args[0] == "isosurface" && args.size() >= 2) {
             // topopt_cli isosurface <density.bin> [--iso 0.5] [--smooth n] [--out file.stl]

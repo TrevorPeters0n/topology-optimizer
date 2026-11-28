@@ -24,7 +24,8 @@ namespace topopt {
 
 Problem loadProject(const std::string& jsonPath, OptSettings& settings);
 
-// Density field file: magic "TOPD", int32 version(1), int32 nx,ny,nz, float64 h, then nx*ny*nz float32.
+// Density field file: magic "TOPD", int32 version, int32 nx,ny,nz, float64 h, [version 2: float64 origin
+// x,y,z], then nx*ny*nz float32. Written as version 2; version 1 files (no origin) are still read.
 void saveDensity(const std::string& path, const Grid& g, const std::vector<float>& rho);
 std::vector<float> loadDensity(const std::string& path, Grid& g);
 

@@ -101,6 +101,8 @@ struct ShapeRules {
 };
 
 struct GenerateSetup {
+    // Transient, not saved: forces the voxel size (the coarse stage of coarse-to-fine, docs/SPEEDUP_OPTIONS.md).
+    double voxelOverride = 0;
     std::vector<Feature> features;
     std::vector<KeepOut> keepOuts;
     // Envelope: bounding box of the features enlarged by this margin [mm] on each side

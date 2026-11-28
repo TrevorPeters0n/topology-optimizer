@@ -1418,3 +1418,50 @@ members thin out instead of vanishing:
 Off when the target is at least `volStart`, for minimum volume and for the
 robust option. `tests/test_volume_continuation.cpp`; on the 3D bracket at 2 %
 the volume follows the limit within ~4 % and ends at 0.0200.
+
+### 17.19 Build orientation
+
+A slicer adds support under every surface that faces down by more than the
+overhang angle (45 degrees) and does not rest on the plate. For a build
+direction d (up) a triangle with outward normal n needs support when
+n.d < -cos 45 deg and it is higher than 0.5 mm above the lowest point along d;
+the flat contact with the plate is the down-facing area within that 0.5 mm.
+The 26 directions of a cube's faces, edges and corners are scored and sorted
+by overhang area (in steps of 1 % of the surface), then by plate contact;
+directions with less than 20 mm^2 of plate contact come last.
+`src/core/orientation.cpp`, `tests/test_orientation.cpp` (box: exact;
+mushroom from voxels: cap underside 230 vs 240 mm^2 built stem down, none cap
+down).
+
+### 17.20 Starting designs from earlier results: warm start, coarse-to-fine
+
+A design-variable field is resampled by position onto another voxel grid:
+trilinear interpolation between voxel centres, where voxels outside the part
+(stored as -1) are skipped and the weights renormalised over the rest, so the
+density next to the envelope is not thinned. Exact on the same grid; linear
+fields are reproduced to 5e-8 on a finer, shifted grid
+(`tests/test_warm_start.cpp`). Every run writes its design variables
+(`design.bin`, density file version 2, which also stores the grid origin).
+
+- **Warm start** (`generate --warm-start design.bin [--warm-beta 4]`): the run
+  starts from the earlier design at the end of the penalty ramp (p = 3) and at
+  the given projection step, without volume continuation.
+- **Coarse-to-fine** (`generate --coarse-to-fine [--c2f-beta 8]`): the penalty
+  ramp and the projection steps up to beta = 8 run on coarser voxels (1.5x the
+  fine size, at least half the minimum thickness: 1 mm for a 2 mm minimum,
+  3.4x fewer voxels). The design is then resampled and the run continues on
+  the fine voxels from beta = 8.
+
+### 17.21 Adaptive projection steps and early solver tolerance
+
+- **Adaptive projection steps:** with a fixed schedule, every projection step
+  (beta = 1, 2, 4, 8, 16) lasts 25 iterations, although most steps settle
+  sooner. With `betaMinEvery` = 8, beta doubles once at least 8 iterations
+  have run at the current value and the minimised quantity varied by at most
+  0.5 % over the last 3. The 25 iterations remain the upper bound.
+- **Early solver tolerance:** while the design is still forming (penalty ramp
+  and beta < 8) the linear solves stop at a relative residual of 1e-3
+  (`solverRtolEarly`) instead of 1e-5, in the iterations where the design
+  moves most and small sensitivity errors matter least. The later iterations
+  and every analysis after the run use 1e-5. Whether the result is unchanged
+  is measured on the speed benchmark (docs/SPEEDUP_OPTIONS.md), not assumed.

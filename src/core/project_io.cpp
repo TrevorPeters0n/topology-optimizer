@@ -176,10 +176,11 @@ Problem loadProject(const std::string& path, OptSettings& s) {
 void saveDensity(const std::string& path, const Grid& g, const std::vector<float>& rho) {
     std::ofstream out(path, std::ios::binary);
     if (!out) throw std::runtime_error("cannot write " + path);
-    const int32_t hdr[4] = {1, g.nx, g.ny, g.nz};
+    const int32_t hdr[4] = {2, g.nx, g.ny, g.nz};
     out.write("TOPD", 4);
     out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
     out.write(reinterpret_cast<const char*>(&g.h), sizeof(double));
+    out.write(reinterpret_cast<const char*>(g.origin), 3 * sizeof(double));
     out.write(reinterpret_cast<const char*>(rho.data()), std::streamsize(rho.size() * sizeof(float)));
 }
 
@@ -227,9 +228,10 @@ std::vector<float> loadDensity(const std::string& path, Grid& g) {
     int32_t hdr[4];
     in.read(magic, 4);
     in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    if (std::memcmp(magic, "TOPD", 4) != 0 || hdr[0] != 1) throw std::runtime_error("not a density file: " + path);
+    if (std::memcmp(magic, "TOPD", 4) != 0 || (hdr[0] != 1 && hdr[0] != 2)) throw std::runtime_error("not a density file: " + path);
     g.nx = hdr[1]; g.ny = hdr[2]; g.nz = hdr[3];
     in.read(reinterpret_cast<char*>(&g.h), sizeof(double));
+    if (hdr[0] == 2) in.read(reinterpret_cast<char*>(g.origin), 3 * sizeof(double));
     std::vector<float> rho(g.numElems());
     in.read(reinterpret_cast<char*>(rho.data()), std::streamsize(rho.size() * sizeof(float)));
     if (!in) throw std::runtime_error("truncated density file: " + path);
