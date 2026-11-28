@@ -14,6 +14,12 @@ namespace topopt {
 const std::vector<Material>& materialLibrary() {
     static const std::vector<Material> lib = {
         {"PLA", 3500.0, 0.36, 50.0, 1.24},
+        // FDM prints are weaker across their layers than along the extruded lines (commonly about half,
+        // strongly dependent on temperature, layer height and cooling). With the print direction not
+        // part of the model, this entry uses that weaker value for every direction, so the safety
+        // factor holds however the part is printed. Stiffness and density as solid (printed with
+        // enough walls to be solid; docs/progress/bracket-3d-volume-study.md section 5).
+        {"PLA (FDM, across layers)", 3500.0, 0.36, 25.0, 1.24},
         {"PETG", 2100.0, 0.38, 45.0, 1.27},
         {"ABS", 2200.0, 0.35, 40.0, 1.04},
         {"Standard resin", 2800.0, 0.35, 55.0, 1.18},

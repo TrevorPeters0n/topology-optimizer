@@ -93,8 +93,11 @@ struct OptSettings {
     // as the current step has settled - at least betaMinEvery iterations at this beta and the
     // minimized quantity (compliance, or volume for MinVolume) varied by at most stageTol
     // (relative) over the last 3 of them - and at the latest after betaEvery iterations.
-    int betaMinEvery = 0;
+    int betaMinEvery = 0;           // 0: fixed schedule (generated parts default to 8; -1 = off there)
     double stageTol = 0.005;
+    // Generated parts only: run the first stages on coarser voxels (THEORY 17.20) when the part is
+    // large enough to profit (kCoarseToFineMinVoxels design voxels). Saved as "coarse_to_fine".
+    bool coarseToFine = true;
     // MMA is the default: with Heaviside projection the OC heuristic keeps bouncing design
     // variables at the move limit (measured on the cantilever benchmark, docs/MILESTONES.md).
     OptimizerKind optimizer = OptimizerKind::MMA;
@@ -126,7 +129,7 @@ struct OptSettings {
     double solverRtol = 1e-5;
     // Looser solver tolerance while the design is still forming (penalty ramp and beta < 8); 0 = off.
     // The final iterations and every analysis after the run use solverRtol (docs/SPEEDUP_OPTIONS.md).
-    double solverRtolEarly = 0;
+    double solverRtolEarly = 0;     // generated parts default to 1e-3 (-1 = off there)
     int solverMaxIter = 400;
 
     // ---- stress constraint (milestone 6, docs/THEORY.md section 11); needs MMA ----
@@ -156,6 +159,12 @@ struct OptSettings {
     // Floating material (THEORY 17.15): once continuation has finished, after every update the
     // Design voxels of face-connected pieces that hold no keep-solid voxel get density 0.
     bool removeIslands = false;
+    // ... starting only after this many iterations at the final continuation stage. Right after the
+    // last projection step the design is not crisp yet, and a member still joined through grey
+    // (< 0.5) voxels counts as floating: removing it cut a load path on the quad sample with the
+    // fast schedule (compliance x3e5 for a few iterations, final part +11 %). Plateau stops wait
+    // 5 iterations after any removal.
+    int removeIslandsAfter = 10;
     // Minimum member thickness [mm] (THEORY 17.16-17.17); 0 = off. Adds the geometric length-scale
     // constraint (Zhou et al. 2015) g <= lengthEps once the projection has started; the filter
     // radius must equal the minimum (effectiveSettings does that for generated parts).

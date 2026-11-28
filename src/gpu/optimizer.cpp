@@ -380,7 +380,10 @@ bool Optimizer::step(IterInfo& info) {
     if (set_.optimizer == OptimizerKind::OC) updateOC(); else updateMMA(r);
     // Floating material: only in the final continuation stage, when the design is nearly black and
     // white (earlier, "connected at 0.5" means little and removal would fight the optimizer).
-    if (set_.removeIslands && continuationDone()) info.floatingRemoved = removeFloating(&info.detachedFeatures);
+    if (set_.removeIslands && continuationDone() && itersAtFinal_ >= set_.removeIslandsAfter) {
+        info.floatingRemoved = removeFloating(&info.detachedFeatures);
+        if (info.floatingRemoved) lastRemovalIter_ = iter_;
+    }
     for (size_t k = 0; k < stressCases_.size(); ++k) info.stressPN = std::max(info.stressPN, stressNorm_[k] * r.stressPN[stressCases_[k]]);
 
     const std::vector<real> xn = pipe_->design();
@@ -396,8 +399,9 @@ bool Optimizer::step(IterInfo& info) {
     info.change = change;
 
     // --- stopping criteria (only once all continuation has finished)
-    const bool contDone = continuationDone();
-    if (contDone) ++itersAtFinal_;
+    // With floating-material removal, no stop before its first pass has run.
+    const bool contDone = continuationDone() && (!set_.removeIslands || itersAtFinal_ >= set_.removeIslandsAfter);
+    if (continuationDone()) ++itersAtFinal_;
     if (contDone && change < set_.tolChange) info.stopReason = "design change below tolerance";
     if (contDone && set_.tolObjective > 0 && info.stopReason.empty() && history_.size() >= 5) {
         // Plateau: objective varied by less than tolObjective (relative) over the last 5
@@ -412,7 +416,7 @@ bool Optimizer::step(IterInfo& info) {
             hi = std::max(hi, f(history_[k]));
             sameParams = sameParams && history_[k].penal == penal_ && history_[k].beta == beta_;
         }
-        if (sameParams && (hi - lo) <= set_.tolObjective * std::abs(hi)) info.stopReason = "objective plateau";
+        if (sameParams && (hi - lo) <= set_.tolObjective * std::abs(hi) && iter_ - lastRemovalIter_ >= 5) info.stopReason = "objective plateau";
     }
     if (info.stopReason.empty() && iter_ >= set_.maxIter) info.stopReason = "maximum iteration count";
 

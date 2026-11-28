@@ -14,6 +14,8 @@
 // Used to check the app without a person in front of it.
 #include "core/diagnose.h"
 #include "core/generate.h"
+#include "core/warm_start.h"
+#include "core/orientation.h"
 #include "core/wall_thickness.h"
 #include <functional>
 #include "core/isosurface.h"
@@ -82,7 +84,9 @@ struct IterRow { int iter; double objective, volume, change, penal, beta, second
 // code does not depend on the GPU headers).
 struct CaseRow { std::string name; bool enabled = false; double compliance = 0, maxVM = 0, p999 = 0, maxDisp = 0, sf = 0; bool converged = true;
                  std::vector<double> defl; std::vector<std::string> deflName; std::vector<double> deflLimit; };
-struct VerifyRow { std::string name; double compliancePct = 0, stressPct = 0, p999Pct = 0, surface = 0, sf = 0, surfaceFree = 0; std::vector<double> defl; };
+// surface: peak away from supports and loads (THEORY 12.5), sf based on it; atSupports: the peak
+// including the voxels next to supports and loads (a singularity of the model).
+struct VerifyRow { std::string name; double compliancePct = 0, stressPct = 0, p999Pct = 0, surface = 0, sf = 0, atSupports = 0; std::vector<double> defl; };
 
 // Runs GPU work (optimization, stress analysis, export + verification) on its own thread;
 // the UI thread only reads the fields guarded by `mu` and sets the atomic flags.
@@ -99,6 +103,7 @@ struct Runner {
     int previewEvery = 5;
     Problem prob;
     OptSettings set;
+    std::shared_ptr<CoarseStage> coarse;    // coarse-to-fine: run this stage first (THEORY 17.20)
     double penal = 3.0, beta = 0.0;
     std::vector<float> rhoPhys, rhoFilt;    // final fields
     TriMesh partMesh;                       // original geometry (empty if unknown)
@@ -112,6 +117,7 @@ struct Runner {
     std::string exportedPath;
     size_t exportTriangles = 0, exportOpenEdges = 0;
     double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
+    std::vector<BuildOrientation> orientations; // print orientations, best first (THEORY 17.19)
     std::vector<VerifyRow> verifyRows;
     std::vector<std::vector<float>> finalVonMises, finalDispMag; // fields of the final-part model, for the views
 #ifdef TOPOPT_APP_GPU
@@ -154,13 +160,13 @@ struct Runner {
         });
     }
 
-    void startOptimize(Problem p, OptSettings o, int every) {
+    void startOptimize(Problem p, OptSettings o, int every, std::shared_ptr<CoarseStage> c = nullptr) {
         {
             std::lock_guard<std::mutex> lk(mu);
             hist.clear(); rho.clear(); rhoDirty = false; finished = false; error.clear(); stopReason.clear(); note.clear();
             previewEvery = std::max(1, every);
-            prob = std::move(p); set = o;
-            phase = "Optimizing";
+            prob = std::move(p); set = o; coarse = std::move(c);
+            phase = coarse ? "Optimizing (coarse voxels)" : "Optimizing";
         }
         launch([this] { optimize(); });
     }
@@ -191,8 +197,8 @@ struct Runner {
 
 #ifdef TOPOPT_APP_GPU
     void optimize() {
-        Problem p; OptSettings o;
-        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; }
+        Problem p; OptSettings o; std::shared_ptr<CoarseStage> cs;
+        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; cs = coarse; }
         std::vector<float> phys, filt;
         double pen = 3, bet = 0;
         std::string reason;
@@ -211,8 +217,38 @@ struct Runner {
             note = msg;
             phase = "Optimizing";
         }
+        // Coarse-to-fine: the first stage on coarser voxels; its design starts the fine stage.
+        std::unique_ptr<FieldInitialDensity> init;
+        int iterOffset = 0;
+        if (cs && !stop) {
+            const Problem& pc = cs->model.problem;
+            gpu::Optimizer opt(pc, cs->settings);
+            gpu::IterInfo info;
+            bool more = true;
+            while (more && !stop) {
+                while (pause && !stop) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (stop) break;
+                more = opt.step(info);
+                const bool preview = !more || info.iter % previewEvery == 0;
+                std::vector<float> d;
+                if (preview) { // shown on the fine grid
+                    const std::vector<gpu::real> dc = opt.pipeline().physicalDensity();
+                    d = resampleField(pc.grid, std::vector<float>(dc.begin(), dc.end()), p.grid);
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                { double mc = 0; for (double c : info.compliance) mc = std::max(mc, c); hist.push_back(IterRow{info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters, info.stressMax, mc}); }
+                if (preview) { rho = std::move(d); rhoDirty = true; }
+            }
+            iterOffset = info.iter;
+            const std::vector<gpu::real> xd = opt.pipeline().design();
+            std::vector<float> x(xd.size());
+            for (size_t e = 0; e < xd.size(); ++e) x[e] = pc.cls[e] == Outside ? -1.f : float(xd[e]);
+            init = std::make_unique<FieldInitialDensity>(pc.grid, std::move(x));
+            std::lock_guard<std::mutex> lk(mu);
+            phase = "Optimizing";
+        }
         {
-            gpu::Optimizer opt(p, o); // scoped: its GPU buffers are released before the analysis allocates
+            gpu::Optimizer opt(p, o, init.get()); // scoped: its GPU buffers are released before the analysis allocates
             { std::lock_guard<std::mutex> lk(mu); gpuMB = gpu::deviceBytesAllocated() / 1048576.0; }
             gpu::IterInfo info;
             bool more = true;
@@ -224,7 +260,7 @@ struct Runner {
                 std::vector<gpu::real> d;
                 if (preview) d = opt.pipeline().physicalDensity();
                 std::lock_guard<std::mutex> lk(mu);
-                { double mc = 0; for (double c : info.compliance) mc = std::max(mc, c); hist.push_back(IterRow{info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters, info.stressMax, mc}); }
+                { double mc = 0; for (double c : info.compliance) mc = std::max(mc, c); hist.push_back(IterRow{iterOffset + info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters, info.stressMax, mc}); }
                 if (preview) { rho.assign(d.begin(), d.end()); rhoDirty = true; }
             }
             opt.evaluateCurrent(); // refresh filtered / physical density of the final design
@@ -277,16 +313,18 @@ struct Runner {
         const TriMesh mesh = sf ? sf(filt, smooth) : exportSurface(p, filt, 0.5f, smooth, ramp.empty() ? nullptr : &ramp);
         if (!path.empty()) saveSTLBinary(path, mesh);
         const gpu::VerifyReport v = gpu::verifyExport(p, o, mesh, a);
+        const std::vector<BuildOrientation> orient = rankBuildOrientations(mesh);
         std::lock_guard<std::mutex> lk(mu);
         partRamp = ramp;
         if (!path.empty()) exportedPath = path;
         exportTriangles = v.triangles; exportOpenEdges = v.openEdges; exportVolume = v.meshVolume; exportMassPct = v.massChangePct;
-        exportMinSF = v.surfaceMinSafetyFactor;
+        exportMinSF = v.surfaceMinSafetyFactorAway;
+        orientations = orient;
         verifyRows.clear();
         for (size_t i = 0; i < p.cases.size(); ++i)
             if (a.cases[i].enabled)
-                verifyRows.push_back(VerifyRow{p.cases[i].name, v.complianceChangePct[i], v.stressChangePct[i], v.stressP999ChangePct[i], v.surfaceStress[i],
-                                               p.material.yield > 0 && v.surfaceStress[i] > 0 ? p.material.yield / v.surfaceStress[i] : 0.0, v.surfaceStressFree[i],
+                verifyRows.push_back(VerifyRow{p.cases[i].name, v.complianceChangePct[i], v.stressChangePct[i], v.stressP999ChangePct[i], v.surfaceStressAway[i],
+                                               p.material.yield > 0 && v.surfaceStressAway[i] > 0 ? p.material.yield / v.surfaceStressAway[i] : 0.0, v.surfaceStress[i],
                                                v.meshAnalysis.cases[i].deflection});
         finalVonMises = v.meshAnalysis.vonMises;
         finalDispMag = v.meshAnalysis.dispMag;
@@ -374,6 +412,7 @@ struct App {
     std::string exportedPath;
     size_t exportTriangles = 0, exportOpenEdges = 0;
     double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
+    std::vector<BuildOrientation> orientations; // print orientations, best first (THEORY 17.19)
     std::vector<VerifyRow> verifyRows;
     // view
     gfx::Camera cam;
@@ -1160,8 +1199,15 @@ void startRun(App& app) {
         const Grid grid = gm.problem.grid;
         app.runner->setSurface([g, grid](const std::vector<float>& f, int smooth) { return generatedSurface(g, grid, f, 0.5f, g.exportUpsample, smooth); });
         OptSettings es;
-        try { es = effectiveSettings(g, gm); } catch (const std::exception& e) { app.runError = e.what(); return; }
-        app.runner->startOptimize(std::move(gm.problem), es, app.previewEvery);
+        std::shared_ptr<CoarseStage> cs;
+        try {
+            es = effectiveSettings(g, gm);
+            if (es.coarseToFine) {
+                cs = std::make_shared<CoarseStage>();
+                if (!prepareCoarseStage(g, gm, es, *cs, 8, kCoarseToFineMinVoxels)) cs.reset();
+            }
+        } catch (const std::exception& e) { app.runError = e.what(); return; }
+        app.runner->startOptimize(std::move(gm.problem), es, app.previewEvery, std::move(cs));
         return;
     }
     app.runner->setSurface(nullptr);
@@ -1237,6 +1283,7 @@ void pollRunner(App& app) {
             app.exportedPath = r.exportedPath;
             app.exportTriangles = r.exportTriangles; app.exportOpenEdges = r.exportOpenEdges;
             app.exportVolume = r.exportVolume; app.exportMassPct = r.exportMassPct; app.exportMinSF = r.exportMinSF;
+            app.orientations = r.orientations;
             app.verifyRows = r.verifyRows;
             app.haveVerify = true;
             if (app.partRamp.size() != r.partRamp.size()) app.partRamp = r.partRamp; // surface now follows the CAD geometry
@@ -2478,6 +2525,12 @@ void drawRunWindow(App& app, float width, float height) {
                 app.opt.rmin = app.opt.minThickness;
             }
         }
+        if (app.genMode) {
+            ImGui::Checkbox("coarse-to-fine (faster)", &app.opt.coarseToFine);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Large parts: the first part of the run uses coarser voxels, then the design is carried over\n"
+                                  "to the fine voxels for the rest (THEORY 17.20). About 1.8x faster on the 3D bracket, same part.");
+        }
         bool printable = app.opt.overhangDir >= 0;
         if (ImGui::Checkbox("printable without supports", &printable)) {
             app.opt.overhangDir = printable ? 4 : -1;
@@ -2620,14 +2673,33 @@ void drawRunWindow(App& app, float width, float height) {
         }
         if (app.massGrams > 0) ImGui::Text("Material: %.4g mm^3, %.3g g", app.materialVolume, app.massGrams);
         else ImGui::Text("Material: %.4g mm^3", app.materialVolume);
+        if (app.haveVerify && !app.orientations.empty()) {
+            const BuildOrientation& b = app.orientations.front();
+            double worst = 0;
+            for (const BuildOrientation& o : app.orientations) worst = std::max(worst, o.overhangShare);
+            ImGui::Text("Print with %s up: %.1f %% of the surface needs support", b.name.c_str(), 100 * b.overhangShare);
+            if (ImGui::IsItemHovered()) {
+                std::string tip = "Surface facing down more than 45 degrees from the build direction (not on the plate),\nfor 26 directions. Best first:\n";
+                for (size_t k = 0; k < std::min<size_t>(5, app.orientations.size()); ++k) {
+                    char line[160];
+                    std::snprintf(line, sizeof(line), "  %-8s %5.1f %%, %5.0f mm^2 on the plate, %5.1f mm tall\n", app.orientations[k].name.c_str(),
+                                  100 * app.orientations[k].overhangShare, app.orientations[k].plateArea, app.orientations[k].height);
+                    tip += line;
+                }
+                char last[80];
+                std::snprintf(last, sizeof(last), "Worst direction: %.1f %%.", 100 * worst);
+                tip += last;
+                ImGui::SetTooltip("%s", tip.c_str());
+            }
+        }
         ImGui::TextDisabled("Table above: all-or-nothing voxel model, stress at\nvoxel centres. Peaks at curved or stepped surfaces\nare unreliable there (p99.9 = 99.9th percentile).");
         if (app.haveVerify) {
             ImGui::SeparatorText("Final part (smooth surface)");
             if (ImGui::BeginTable("final", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchProp)) {
                 ImGui::TableSetupColumn("load case");
-                ImGui::TableSetupColumn("surface vM\n[MPa]");
+                ImGui::TableSetupColumn("peak vM\n[MPa]");
                 ImGui::TableSetupColumn("safety\nfactor");
-                ImGui::TableSetupColumn("outside\nkeep-solid");
+                ImGui::TableSetupColumn("incl. supports\nand loads *");
                 ImGui::TableHeadersRow();
                 for (const VerifyRow& v : app.verifyRows) {
                     ImGui::TableNextRow();
@@ -2636,10 +2708,13 @@ void drawRunWindow(App& app, float width, float height) {
                     ImGui::TableNextColumn();
                     if (v.sf > 0) ImGui::TextColored(v.sf < app.minSFLimit ? ImVec4(1, 0.35f, 0.35f, 1) : ImVec4(0.5f, 0.9f, 0.5f, 1), "%.2f", v.sf);
                     else ImGui::TextDisabled("n/a");
-                    ImGui::TableNextColumn(); ImGui::Text("%.3g", v.surfaceFree);
+                    ImGui::TableNextColumn(); ImGui::Text("%.3g", v.atSupports);
                 }
                 ImGui::EndTable();
             }
+            ImGui::TextDisabled("* Next to supports and loads a rigid hold or a concentrated load is\n"
+                                "a singularity of the model, not a material stress; the safety factor\n"
+                                "leaves it out. A real bolt or pin there needs its own check.");
             {
                 bool anyDefl = false;
                 for (const CaseRow& c : app.caseRows) anyDefl = anyDefl || (c.enabled && !c.defl.empty());

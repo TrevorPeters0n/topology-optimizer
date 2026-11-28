@@ -1443,3 +1443,48 @@ within 4.5 % of the falling limit, jumps <= x1.34, 0.0200 at the end).
 
 Found: the minimum-thickness tolerance is averaged over the whole envelope,
 so it allows more thin material per gram at low volume (open).
+
+## Faster generation, and the safety factor away from supports (2026-11-26 to 11-28)
+
+**Speed** (docs/SPEEDUP_OPTIONS.md has the full benchmark). New defaults for
+generated parts, each checked against criteria fixed beforehand (compliance,
+final-part safety factor, thin surface, one piece, volume):
+
+- coarse-to-fine: 1 mm voxels up to beta = 8, then the fine grid; for parts
+  of at least 300 K design voxels;
+- adaptive projection steps: only with a minimum thickness, see below;
+- looser solves (1e-3) while the design forms;
+- stop on a 0.1 % plateau.
+
+Result on the 3D bracket: x4.06 at 12 % (9 min -> 2.2 min), x3.79 at 4 %.
+Warm start from an earlier design is a CLI option (`--warm-start`).
+`test_speed` and `test_warm_start` are new.
+
+Two problems surfaced in the full test suite (`test_connectivity`, quad
+sample) and were fixed:
+
+- **Floating-material removal right after the last projection step** cut a
+  load path (compliance x3e5 for a few iterations; final part +11 %). The
+  design was not crisp yet, and a strut joined only through grey voxels
+  counted as floating. Removal now starts after 10 iterations at the final
+  stage, and no plateau stop happens within 5 iterations of a removal.
+- **Adaptive projection steps without a minimum thickness** froze a one-voxel
+  diagonal link: a motor mount ended up attached by edges only. Adaptive
+  steps are therefore on only when a minimum thickness is set (the default
+  for new setups).
+
+**Safety factor away from supports and loads** (THEORY 12.5,
+`test_stress_away`). The peak stress behind every safety factor of the 3D
+bracket studies was on the M4 hole wall, which the support holds rigidly: a
+singularity of the model. The old "outside keep-solid" column was
+contaminated too, because hole voxels partly filled by the exact hole surface
+are not feature voxels. The headline safety factor now leaves out voxels
+next to held or loaded nodes (plus one voxel around them); the full peak is
+still printed. `topopt_cli check <setup> <part.stl> <result.bin>` re-analyses
+an exported part.
+
+**Also new:**
+
+- print orientation in the CLI and app reports (THEORY 17.19);
+- a "PLA (FDM, across layers)" material (yield 25 MPa);
+- `--cam yaw pitch` for screenshots.

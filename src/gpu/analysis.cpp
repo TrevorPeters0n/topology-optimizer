@@ -172,6 +172,10 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
     r.surfaceStress.assign(nc, 0.0);
     r.surfaceStressFree.assign(nc, 0.0);
     r.surfaceStressAt.assign(nc, {0.0, 0.0, 0.0});
+    r.surfaceStressAway.assign(nc, 0.0);
+    r.surfaceStressFreeAt.assign(nc, {0.0, 0.0, 0.0});
+    r.surfaceStressAwayAt.assign(nc, {0.0, 0.0, 0.0});
+    const std::vector<uint8_t> bcMask = supportLoadMask(problem, 1);
     std::vector<uint8_t> keepSolid(problem.cls.size());
     for (size_t e = 0; e < keepSolid.size(); ++e) keepSolid[e] = problem.cls[e] == Solid;
     for (size_t i = 0; i < nc; ++i) {
@@ -185,13 +189,50 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
         r.stressP999ChangePct.push_back(pct(m.p999VonMises, f.p999VonMises));
         if (!m.enabled) continue;
         r.surfaceStress[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, r.surfaceStressAt[i].data());
-        r.surfaceStressFree[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, nullptr, &keepSolid);
+        r.surfaceStressFree[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, r.surfaceStressFreeAt[i].data(), &keepSolid);
+        r.surfaceStressAway[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, r.surfaceStressAwayAt[i].data(), &bcMask);
         if (problem.material.yield > 0 && r.surfaceStress[i] > 0) {
             const double sf = problem.material.yield / r.surfaceStress[i];
             r.surfaceMinSafetyFactor = r.surfaceMinSafetyFactor == 0 ? sf : std::min(r.surfaceMinSafetyFactor, sf);
         }
+        if (problem.material.yield > 0 && r.surfaceStressAway[i] > 0) {
+            const double sf = problem.material.yield / r.surfaceStressAway[i];
+            r.surfaceMinSafetyFactorAway = r.surfaceMinSafetyFactorAway == 0 ? sf : std::min(r.surfaceMinSafetyFactorAway, sf);
+        }
     }
     return r;
+}
+
+std::vector<uint8_t> supportLoadMask(const Problem& problem, int halo) {
+    const Grid& g = problem.grid;
+    std::vector<uint8_t> nodeBC(g.numNodes(), 0);
+    for (const LoadCase& c : problem.cases) {
+        if (!c.enabled) continue;
+        for (size_t n = 0; n < c.fixed.size() && n < nodeBC.size(); ++n) if (c.fixed[n]) nodeBC[n] = 1;
+        for (const auto& l : c.load) if (l.second != 0 && l.first / 3 < nodeBC.size()) nodeBC[l.first / 3] = 1;
+    }
+    std::vector<uint8_t> m(g.numElems(), 0);
+    for (int k = 0; k < g.nz; ++k)
+        for (int j = 0; j < g.ny; ++j)
+            for (int i = 0; i < g.nx; ++i)
+                for (int q = 0; q < 8; ++q)
+                    if (nodeBC[g.elemNode(i, j, k, q)]) { m[g.elem(i, j, k)] = 1; break; }
+    for (int h = 0; h < halo; ++h) {
+        std::vector<uint8_t> grown = m;
+        for (int k = 0; k < g.nz; ++k)
+            for (int j = 0; j < g.ny; ++j)
+                for (int i = 0; i < g.nx; ++i) {
+                    if (!m[g.elem(i, j, k)]) continue;
+                    for (int dk = -1; dk <= 1; ++dk)
+                        for (int dj = -1; dj <= 1; ++dj)
+                            for (int di = -1; di <= 1; ++di) {
+                                const int a = i + di, b = j + dj, c = k + dk;
+                                if (a >= 0 && b >= 0 && c >= 0 && a < g.nx && b < g.ny && c < g.nz) grown[g.elem(a, b, c)] = 1;
+                            }
+                }
+        m.swap(grown);
+    }
+    return m;
 }
 
 } // namespace topopt::gpu

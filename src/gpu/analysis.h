@@ -66,6 +66,14 @@ struct VerifyReport {
     // regions, and a rigidly held or point-loaded surface is a stress singularity that the
     // extrapolation exaggerates; if the two numbers differ a lot, the peak is at a support or load.
     std::vector<double> surfaceStressFree;
+    std::vector<std::array<double, 3>> surfaceStressFreeAt;
+    // The peak away from supports and loads (THEORY 12.5): voxels touching a held or loaded node,
+    // and one voxel around them, are left out. A rigidly held or point-loaded surface is a
+    // singularity of the model (its stress grows without bound as voxels shrink), so the safety
+    // factor to act on is based on this; surfaceStress keeps the peak including those spots.
+    std::vector<double> surfaceStressAway;
+    std::vector<std::array<double, 3>> surfaceStressAwayAt;
+    double surfaceMinSafetyFactorAway = 0;
     Analysis meshAnalysis;
 };
 
@@ -90,5 +98,9 @@ struct SurfaceExtrapolation {
 };
 double surfacePeakStress(const Grid& grid, const TriMesh& surface, const std::vector<float>& vonMises, const SurfaceExtrapolation& opt = {},
                          double where[3] = nullptr, const std::vector<uint8_t>* skip = nullptr);
+
+// Voxels next to the supports and loads of the enabled load cases: every voxel with a held node
+// (any fixed direction) or a loaded node, grown by `halo` voxels. 1 = left out of the peak.
+std::vector<uint8_t> supportLoadMask(const Problem& problem, int halo = 1);
 
 } // namespace topopt::gpu

@@ -151,3 +151,53 @@ done (each history gives many pairs of early and final designs). *Estimated
 - [Sanu, Aragón & Bessa: Neural topology optimization: the good, the bad, and the ugly (arXiv 2407.13954)](https://arxiv.org/html/2407.13954v1)
 - [3D topology optimization using convolutional neural networks (arXiv 1808.07440)](https://arxiv.org/pdf/1808.07440)
 - [Behzadi & Ilieş: Real-time topology optimization in 3D via deep transfer learning (arXiv 2102.07657)](https://arxiv.org/pdf/2102.07657)
+
+## Results (2026-11-26 to 11-28): engineering options implemented
+
+Benchmark: the 3D bracket at 12 % and at 4 % volume, 2 mm minimum thickness.
+Each variant must pass criteria fixed before the runs:
+
+- compliance <= 1.02 x the baseline;
+- final-part safety factor >= 0.97 x;
+- surface under 1.67 mm <= max(0.1 %, 1.5 x the baseline);
+- one piece;
+- volume within 0.5 %.
+
+Time is GPU time without laptop-sleep gaps. Laptop timings vary between
+sessions by ~5 % (a rerun of the baseline gave the identical design in 568 s
+instead of 539 s), so the counts of iterations and of linear-solver (PCG)
+iterations are given too.
+
+| variant | 12 %: iterations (fine + coarse) | time | speed-up | compliance | 4 %: speed-up | compliance | pass |
+|---|---|---:|---:|---:|---:|---:|---|
+| baseline (fixed schedule) | 203 | 539 s | 1 | 41.05 N mm | 1 (1143 s) | 113.8 N mm | |
+| adaptive projection steps | 137 | 410 s | x1.31 | -0.01 % | x1.90 | +0.35 % | yes |
+| looser early solves (1e-3) | 203 (PCG -41 %) | 445 s | x1.21 | 0.00 % | x1.49 | +0.20 % | yes |
+| coarse-to-fine (1 mm to beta 8) | 77 + 121 | 302 s | x1.78 | -0.93 % | x1.85 | +0.52 % | yes |
+| **all three** | **58 + 70** | **190 s** | **x2.84** | **-0.71 %** | **x2.75** | +0.98 % | yes |
+| warm start, 6 % from the 8 % design | 107 | 411 s | x1.98 (vs the 6 % baseline) | +0.10 % | | | yes |
+| **all three + stop on a 0.1 % plateau** (instead of 0.01 %) | **32 + 70** | **133 s** | **x4.06** | -0.60 % | **x3.79** | +1.10 % | yes |
+
+Coarse-to-fine even found slightly stiffer parts on 12 %, and every
+combination left less thin surface than the baseline. The 8 % source run for
+the warm start used the new defaults: x2.04.
+
+The plateau: at beta = 32 the compliance was within 0.1 % of its final value
+after ~16 iterations. The last ~25 iterations improved it by less than 0.2 %.
+
+**Now the defaults for generated parts** (`effectiveSettings`, CLI and app):
+
+- adaptive projection steps (`betaMinEvery` = 8);
+- early tolerance 1e-3;
+- 0.1 % plateau;
+- coarse-to-fine when the part has at least 300 K design voxels (setting
+  "coarse-to-fine (faster)" in the app, `coarse_to_fine` in the setup file,
+  `--no-coarse-to-fine` on the command line).
+
+**Overall: x3.8-4.1** on the 3D bracket (9 min -> 2.2 min at 12 %). The
+small example bracket in `tests/test_speed.cpp` gains x2.4 (without the
+plateau change).
+
+**Warm start stays a CLI option** (`--warm-start design.bin`). From the 8 %
+design it was no faster than a fresh 6 % run with the new defaults, because
+it runs the projection steps on the fine grid.

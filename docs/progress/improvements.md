@@ -7,12 +7,12 @@ what was done for each item, what was measured, and what is still open.
 
 | # | item | status |
 |---|---|---|
-| 1 | Goal "lightest part that is strong enough" (safety factor 2) by default | in progress |
-| 2 | Stress at feature junctions (fillets) | open |
-| 3 | Build orientation suggestion (+ teardrop holes) | in progress: scoring code and test written |
+| 1 | Goal "lightest part that is strong enough" (safety factor 2) by default | in progress: works with the thickness rule (fix below); correction loop open |
+| 2 | Stress at feature junctions (fillets) | **re-diagnosed**: the peak was at the held bolt-hole wall, not a junction; safety factor now taken away from supports and loads (THEORY 12.5) |
+| 3 | Build orientation suggestion (+ teardrop holes) | in progress: scoring code and test written, not yet in the CLI/app |
 | 4 | Export surface quality (terracing, seams) | open |
 | 5 | Bolt-path clearance only where a bolt needs it | open |
-| 6 | Coarse-to-fine speed-up | open |
+| 6 | Coarse-to-fine speed-up | **done**, with adaptive steps, early tolerance and a 0.1 % plateau: x3.8-4.1 (docs/SPEEDUP_OPTIONS.md) |
 | 7 | Re-check the quad perimeter rail | open |
 | 8 | FDM material (strength across layers), infill-aware mass | open (from the volume study) |
 | 9 | Minimum-thickness tolerance scaled with the volume fraction | open (from the volume study) |
@@ -63,17 +63,20 @@ creeping down by ~0.01 % per iteration), 16 min.
 | part | 15.0 g, one piece, watertight; thickness constraint met (g = 1.00e-6) |
 | optimizer's constrained stress (voxel model, keep-solid excluded) | 25.2 MPa, at the limit |
 | voxel model, all voxels | 27.9 MPa (SF 1.79) |
-| **exported part, surface** | **47.4 MPa, SF 1.05**, at the junction of a strut and the upper wall-bolt boss; 31.0 MPa (SF 1.6) away from keep-solid regions |
+| exported part, surface, all of it | 47.4 MPa (SF 1.05) at (2.50, 17.14, 10.90) |
+| exported part, outside keep-solid | 31.0 MPa (SF 1.6) |
 
-The exported part reads 1.9x the optimizer's stress at the junction (1.24x
-away from it). So the goal works as an optimization, but its safety factor is
-not yet what the part gets. Two pieces of work remain before it can be the
+**Correction (2026-11-28).** The 47.4 MPa is not at a strut junction, as
+first written here. (2.50, 17.14, 10.90) lies 2.32 mm from the upper wall
+bolt's axis at (y, z) = (15, 10), on the M4 hole wall, which the support
+holds rigidly. The same holds for every part of the volume study. That peak
+is a singularity of the rigid support. Since THEORY 12.5 the safety factor
+is taken away from supports and loads.
+
+So the real gap between optimizer and final part is the 1.24x away from the
+supports (31.0 vs 25 MPa), not 1.9x. What remains before this goal can be the
 default:
 
-- the correction loop (rerun with the limit scaled by the measured ratio);
-- item #2: control the junction with the bosses, where the largest gap sits.
-
-The trade it implies for this bracket: with solid strength and a safety
-factor of 2 at the junction, the limit would have to be about 13 MPa, a part
-of very roughly 12 % volume. The constraint mainly helps by placing material
-where the stress is, not by making the part lighter at this load.
+- the correction loop: rerun with the limit scaled by the measured ratio,
+  now ~1.2x;
+- a check with the default speed-ups (adaptive steps, coarse-to-fine).

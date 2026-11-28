@@ -31,6 +31,7 @@
 #include "core/mesh_query.h"
 #include "core/wall_thickness.h"
 #include "core/warm_start.h"
+#include "core/orientation.h"
 #include "gpu/analysis.h"
 #include "gpu/optimizer.h"
 #include <nlohmann/json.hpp>
@@ -185,6 +186,8 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     const gpu::Analysis analysis = gpu::analyzeDensity(prob, set, rhoF, opt.penal());
     printAnalysis(prob, analysis, minSF);
 
+    double finalSF = 0;
+    nlohmann::json finalCases;
     // Final part: the smooth surface that would be exported (clipped by the true CAD surface when
     // the geometry is known), analysed with partial-volume voxels, peak stress extrapolated to the
     // surface. These are the numbers to act on (docs/THEORY.md section 12).
@@ -206,14 +209,30 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         if (prob.material.density > 0) std::printf(", mass %.4g g", v.meshVolume * prob.material.density / 1000.0);
         std::printf("\n");
         if (!exportPath.empty()) std::printf("  written to %s\n", exportPath.c_str());
-        std::printf("  %-20s %14s %10s %16s %10s   %-26s %s\n", "load case", "compl. [N mm]", "(vs field)", "surface vM [MPa]", "safety f.", "at x, y, z [mm]", "outside keep-solid [MPa]");
+        {
+            // Build orientation for FDM printing (THEORY 17.19): least surface needing support first.
+            const std::vector<BuildOrientation> bo = rankBuildOrientations(mesh);
+            if (!bo.empty()) {
+                std::printf("  Print orientation (surface facing down > 45 deg needs support; up = build direction):\n");
+                for (size_t k = 0; k < std::min<size_t>(3, bo.size()); ++k)
+                    std::printf("    %-8s %5.1f %% of the surface needs support (%6.0f mm^2), %5.0f mm^2 flat on the plate, %5.1f mm tall%s\n", bo[k].name.c_str(),
+                                100 * bo[k].overhangShare, bo[k].overhangArea, bo[k].plateArea, bo[k].height, k == 0 ? "   <- suggested" : "");
+                const BuildOrientation& w = *std::max_element(bo.begin(), bo.end(), [](const BuildOrientation& a, const BuildOrientation& b) { return a.overhangArea < b.overhangArea; });
+                std::printf("    worst: %s, %.1f %%\n", w.name.c_str(), 100 * w.overhangShare);
+            }
+        }
+        // Peak surface stress away from supports and loads (THEORY 12.5) is what the safety factor uses;
+        // the peak including them (a singularity of the rigid support / concentrated load) is shown too.
+        std::printf("  %-20s %14s %10s %13s %9s   %-26s %13s   %-26s\n", "load case", "compl. [N mm]", "(vs field)", "peak vM [MPa]", "safety f.", "at x, y, z [mm]",
+                    "incl. supp. *", "at x, y, z [mm]");
         for (size_t i = 0; i < prob.cases.size(); ++i) {
             if (!analysis.cases[i].enabled) continue;
             char sf[32];
-            if (prob.material.yield > 0 && v.surfaceStress[i] > 0) std::snprintf(sf, sizeof(sf), "%.2f", prob.material.yield / v.surfaceStress[i]);
+            if (prob.material.yield > 0 && v.surfaceStressAway[i] > 0) std::snprintf(sf, sizeof(sf), "%.2f", prob.material.yield / v.surfaceStressAway[i]);
             else std::snprintf(sf, sizeof(sf), "n/a");
-            std::printf("  %-20s %14.5e %+9.2f%% %16.4g %10s   (%6.2f, %6.2f, %6.2f)   %.4g\n", prob.cases[i].name.c_str(), v.complianceMesh[i], v.complianceChangePct[i],
-                        v.surfaceStress[i], sf, v.surfaceStressAt[i][0], v.surfaceStressAt[i][1], v.surfaceStressAt[i][2], v.surfaceStressFree[i]);
+            std::printf("  %-20s %14.5e %+9.2f%% %13.4g %9s   (%6.2f, %6.2f, %6.2f)   %13.4g   (%6.2f, %6.2f, %6.2f)\n", prob.cases[i].name.c_str(), v.complianceMesh[i],
+                        v.complianceChangePct[i], v.surfaceStressAway[i], sf, v.surfaceStressAwayAt[i][0], v.surfaceStressAwayAt[i][1], v.surfaceStressAwayAt[i][2],
+                        v.surfaceStress[i], v.surfaceStressAt[i][0], v.surfaceStressAt[i][1], v.surfaceStressAt[i][2]);
         }
         bool anyLimit = false;
         for (const LoadCase& lc : prob.cases) anyLimit = anyLimit || (lc.enabled && !lc.dispLimits.empty());
@@ -231,14 +250,20 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
             }
         }
         std::printf("  Surface stress is read slightly low on curved features: about -11 %% / -7 %% / -3 %% for a hole 12 / 16 / 24 voxels across.\n");
-        std::printf("  A peak on a supported or loaded surface (inside a keep-solid region) is a modelling singularity, not a material stress:\n"
-                    "  compare with the last column, which leaves keep-solid voxels out.\n");
+        std::printf("  * The peak including the voxels next to supports and loads: a rigidly held or concentrated-load surface is a\n"
+                    "    singularity of the model (it grows as voxels shrink), not a material stress; the safety factor leaves it out.\n"
+                    "    A real bolt or pin there needs its own check (bearing, clamping).\n");
         if (prob.material.yield > 0) {
-            if (v.surfaceMinSafetyFactor < minSF)
-                std::printf("  WARNING: lowest safety factor of the final part is %.2f, below %.2f (yield %.4g MPa).\n", v.surfaceMinSafetyFactor, minSF, prob.material.yield);
+            if (v.surfaceMinSafetyFactorAway < minSF)
+                std::printf("  WARNING: lowest safety factor of the final part is %.2f, below %.2f (yield %.4g MPa).\n", v.surfaceMinSafetyFactorAway, minSF, prob.material.yield);
             else
-                std::printf("  Lowest safety factor of the final part %.2f (limit %.2f).\n", v.surfaceMinSafetyFactor, minSF);
+                std::printf("  Lowest safety factor of the final part %.2f (limit %.2f).\n", v.surfaceMinSafetyFactorAway, minSF);
         }
+        finalSF = v.surfaceMinSafetyFactorAway;
+        for (size_t i = 0; i < prob.cases.size(); ++i)
+            if (analysis.cases[i].enabled)
+                finalCases.push_back({{"name", prob.cases[i].name}, {"compliance_Nmm", v.complianceMesh[i]}, {"peak_von_mises_MPa", v.surfaceStressAway[i]},
+                                      {"peak_at_supports_and_loads_MPa", v.surfaceStress[i]}});
     }
 
     if (!outDir.empty()) {
@@ -260,6 +285,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         js["volume_fraction"] = fin.volume;
         js["grayness"] = mnd;
         if (set.minThickness > 0) js["length_scale_g"] = fin.lengthG;
+        if (!finalCases.is_null()) js["final_part"] = {{"min_safety_factor", finalSF}, {"load_cases", finalCases}};
         js["compliance_Nmm"] = fin.compliance;
         js["seconds"] = total;
         js["gpu_buffer_bytes_peak"] = gpu::deviceBytesPeak();
@@ -323,6 +349,8 @@ int main(int argc, char** argv) {
             if (!bme.empty()) o.betaMinEvery = std::stoi(bme);
             if (!stl.empty()) o.stageTol = std::stod(stl);
             if (!srt.empty()) o.solverRtol = std::stod(srt);
+            const std::string tob = option("--tol-objective", "");
+            if (!tob.empty()) o.tolObjective = std::stod(tob);
             const std::string sre = option("--solver-rtol-early", "");
             if (!sre.empty()) o.solverRtolEarly = std::stod(sre);
             const double cl = std::stod(option("--compliance-limit", "0"));
@@ -383,6 +411,41 @@ int main(int argc, char** argv) {
             std::printf("%s: %zu triangles, %u faces; %zu part voxels of %.4g mm\n", s.geometryPath.c_str(), mesh.tris.size(), mesh.numFaces, vox.inside, vo.h);
             for (const auto& w : rep.warnings) std::printf("warning: %s\n", w.c_str());
             return runOptimization(p, s.settings, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), std::stoi(option("--smooth", "10")), &mesh);
+        }
+        if (args[0] == "check" && args.size() >= 4) {
+            // topopt_cli check <setup.generate.json> <part.stl> <result.bin>: re-analyse an exported part
+            // against its setup (final-part check, THEORY 12 and 12.5) without optimizing again.
+            GenerateSetup gs = loadGenerate(args[1]);
+            const GenerateModel gm = buildGenerated(gs);
+            const OptSettings es = effectiveSettings(gs, gm);
+            const ResultFields rf = loadResult(args[3]);
+            const Grid& g = gm.problem.grid;
+            if (rf.grid.nx != g.nx || rf.grid.ny != g.ny || rf.grid.nz != g.nz || std::abs(rf.grid.h - g.h) > 1e-9 * g.h)
+                throw std::runtime_error("check: the result file's grid does not match the setup's voxel grid");
+            const TriMesh mesh = loadMesh(args[2]);
+            const double t0 = now();
+            const gpu::Analysis an = gpu::analyzeDensity(gm.problem, es, rf.physical, rf.penal);
+            const gpu::VerifyReport v = gpu::verifyExport(gm.problem, es, mesh, an);
+            std::printf("%s: %zu triangles, %s, %.5g mm^3", args[2].c_str(), v.triangles, v.openEdges == 0 ? "watertight" : "NOT watertight", v.meshVolume);
+            if (gs.material.density > 0) std::printf(", %.4g g of %s", v.meshVolume * gs.material.density / 1000.0, gs.material.name.c_str());
+            std::printf(" (%.1f s)\n", now() - t0);
+            std::printf("  %-24s %14s %13s %9s   %-26s %13s   %s\n", "load case", "compl. [N mm]", "peak vM [MPa]", "safety f.", "at x, y, z [mm]", "incl. supp.",
+                        "at x, y, z [mm]");
+            for (size_t i = 0; i < gm.problem.cases.size(); ++i) {
+                if (!an.cases[i].enabled) continue;
+                std::printf("  %-24s %14.5e %13.4g %9.3g   (%6.2f, %6.2f, %6.2f)   %13.4g   (%6.2f, %6.2f, %6.2f)\n", gm.problem.cases[i].name.c_str(), v.complianceMesh[i],
+                            v.surfaceStressAway[i], gs.material.yield > 0 ? gs.material.yield / v.surfaceStressAway[i] : 0.0, v.surfaceStressAwayAt[i][0],
+                            v.surfaceStressAwayAt[i][1], v.surfaceStressAwayAt[i][2], v.surfaceStress[i], v.surfaceStressAt[i][0], v.surfaceStressAt[i][1],
+                            v.surfaceStressAt[i][2]);
+            }
+            for (size_t i = 0; i < gm.problem.cases.size(); ++i)
+                if (an.cases[i].enabled)
+                    std::printf("  %-24s outside keep-solid voxels (older measure): %.4g MPa at (%.2f, %.2f, %.2f)\n", gm.problem.cases[i].name.c_str(),
+                                v.surfaceStressFree[i], v.surfaceStressFreeAt[i][0], v.surfaceStressFreeAt[i][1], v.surfaceStressFreeAt[i][2]);
+            if (gs.material.yield > 0)
+                std::printf("  Lowest safety factor %.3g (away from supports and loads; %.3g including them), yield %.4g MPa\n", v.surfaceMinSafetyFactorAway,
+                            v.surfaceMinSafetyFactor, gs.material.yield);
+            return 0;
         }
         if (args[0] == "thickness" && args.size() >= 2) {
             // topopt_cli thickness <part.stl> [--min 2] [--setup part.generate.json]: wall thickness
@@ -506,24 +569,16 @@ int main(int argc, char** argv) {
                 es.volStart = 0;
                 std::printf("Warm start from %s (%d x %d x %d voxels of %.4g mm): p = %.3g, beta from %.3g\n", ws.c_str(), wg.nx, wg.ny, wg.nz, wg.h,
                             es.penalEnd, es.betaStart);
-            } else if (flag("--coarse-to-fine")) {
-                GenerateSetup gc = gs;
-                const double hf = effectiveVoxelSize(gs);
-                gc.voxelOverride = gs.settings.minThickness > 0 ? std::max(1.5 * hf, gs.settings.minThickness / 2) : 1.5 * hf;
-                const double betaSwitch = std::stod(option("--c2f-beta", "8"));
-                const GenerateModel gmc = buildGenerated(gc);
-                OptSettings ec = effectiveSettings(gc, gmc);
-                if (!option("--vol-start", "").empty()) ec.volStart = es.volStart;
-                ec.betaMax = betaSwitch;
-                ec.tolObjective = 1e-3; // a stage, not the final design
-                std::printf("Coarse-to-fine: stage 1 on %.4g mm voxels up to beta = %.3g\n", gc.voxelOverride, betaSwitch);
-                std::vector<float> xc;
-                runOptimization(gmc.problem, ec, "", "", 2.0, sm, nullptr, nullptr, nullptr, &xc);
-                init = std::make_unique<FieldInitialDensity>(gmc.problem.grid, std::move(xc));
-                es.penalStart = es.penalEnd;
-                es.betaStart = betaSwitch;
-                es.volStart = 0;
-                std::printf("Coarse-to-fine: stage 2 on %.4g mm voxels from beta = %.3g\n", hf, betaSwitch);
+            } else if (flag("--coarse-to-fine") || (es.coarseToFine && !flag("--no-coarse-to-fine"))) {
+                // On by default for large parts; --coarse-to-fine forces it, --no-coarse-to-fine turns it off.
+                CoarseStage cs;
+                if (prepareCoarseStage(gs, gm, es, cs, std::stod(option("--c2f-beta", "8")), flag("--coarse-to-fine") ? 0 : kCoarseToFineMinVoxels)) {
+                    std::printf("Coarse-to-fine: stage 1 on %.4g mm voxels up to beta = %.3g\n", cs.voxel, cs.betaSwitch);
+                    std::vector<float> xc;
+                    runOptimization(cs.model.problem, cs.settings, "", "", 2.0, sm, nullptr, nullptr, nullptr, &xc);
+                    init = std::make_unique<FieldInitialDensity>(cs.model.problem.grid, std::move(xc));
+                    std::printf("Coarse-to-fine: stage 2 on %.4g mm voxels from beta = %.3g\n", effectiveVoxelSize(gs), cs.betaSwitch);
+                }
             }
             return runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), sm, nullptr, fn,
                                    init.get());

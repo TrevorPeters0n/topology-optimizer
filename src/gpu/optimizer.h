@@ -74,6 +74,7 @@ private:
     std::vector<int> stressCases_;      // load cases that carry a stress constraint
     std::vector<double> stressNorm_;    // adaptive normalization c per constraint (0 = not initialised)
     int itersAtFinal_ = 0;              // iterations done since continuation finished
+    int lastRemovalIter_ = -1000;       // iteration of the last floating-material removal
     bool finished_ = false;
     std::vector<IterInfo> history_;
     // Shape rules: compact group of each design variable j (empty = no grouping), group sizes.

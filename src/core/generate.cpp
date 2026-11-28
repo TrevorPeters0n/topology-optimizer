@@ -744,6 +744,15 @@ std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, siz
 OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
     OptSettings o = s.settings;
     o.removeIslands = true; // generated parts: floating material is removed in the final stage
+    // Speed (docs/SPEEDUP_OPTIONS.md, benchmark in MILESTONES): adaptive projection steps and looser
+    // solves while the design forms. 0 = default, negative = off.
+    // Adaptive steps only with a minimum thickness: without a length scale, fast sharpening froze a
+    // one-voxel diagonal link and left a motor mount attached by edges only (quad_plate sample,
+    // test_connectivity); the length-scale constraint rules such members out.
+    if (o.betaMinEvery == 0) o.betaMinEvery = o.minThickness > 0 ? 8 : -1;
+    if (o.solverRtolEarly == 0) o.solverRtolEarly = 1e-3;
+    // Stop on a 0.1 % plateau: the last ~25 iterations at 0.01 % improved compliance by < 0.2 %.
+    o.tolObjective = std::max(o.tolObjective, 1e-3);
     o.volStart = 0.12;      // low volume fractions start at 12 % and thin down (THEORY 17.18)
     if (o.minThickness > 0) {
         o.rmin = o.minThickness; // the filter radius sets the length scale (THEORY 17.17)
@@ -791,6 +800,27 @@ std::vector<float> paddedFilterNorm(const Grid& g, const std::vector<uint8_t>& c
                 norm[e] = float(s);
             }
     return norm;
+}
+
+bool prepareCoarseStage(const GenerateSetup& s, const GenerateModel& fineModel, OptSettings& fine, CoarseStage& out, double betaSwitch,
+                        size_t minDesignVoxels) {
+    size_t nd = 0;
+    for (uint8_t c : fineModel.problem.cls) nd += c == Design;
+    if (nd < minDesignVoxels || !(fine.betaMax > betaSwitch)) return false;
+    GenerateSetup gc = s;
+    const double hf = effectiveVoxelSize(s);
+    gc.voxelOverride = s.settings.minThickness > 0 ? std::max(1.5 * hf, s.settings.minThickness / 2) : 1.5 * hf;
+    out.voxel = gc.voxelOverride;
+    out.betaSwitch = betaSwitch;
+    out.model = buildGenerated(gc);
+    out.settings = effectiveSettings(gc, out.model);
+    out.settings.volStart = fine.volStart;
+    out.settings.betaMax = betaSwitch;
+    out.settings.tolObjective = 1e-3; // a stage, not the final design
+    fine.penalStart = fine.penalEnd;
+    fine.betaStart = betaSwitch;
+    fine.volStart = 0;
+    return true;
 }
 
 double effectiveVoxelSize(const GenerateSetup& s) {
@@ -1446,7 +1476,7 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
     const OptSettings& o = s.settings;
     j["settings"] = {{"volfrac", o.volfrac}, {"rmin_mm", o.rmin}, {"max_iter", o.maxIter}, {"stress_constraint", o.stressConstraint},
                      {"stress_limit_MPa", o.stressLimit}, {"formulation", o.formulation == Formulation::MinVolume ? "min_volume" : "min_compliance"},
-                     {"compliance_limit_Nmm", o.complianceLimit}, {"overhang_dir", o.overhangDir}, {"robust", o.robust}, {"min_thickness_mm", o.minThickness}};
+                     {"compliance_limit_Nmm", o.complianceLimit}, {"overhang_dir", o.overhangDir}, {"robust", o.robust}, {"min_thickness_mm", o.minThickness}, {"coarse_to_fine", o.coarseToFine}};
     std::ofstream f(path);
     if (!f) throw std::runtime_error("cannot write " + path);
     f << j.dump(2) << '\n';
@@ -1561,6 +1591,7 @@ GenerateSetup loadGenerate(const std::string& path) {
         s.settings.overhangDir = o.value("overhang_dir", -1);
         s.settings.robust = o.value("robust", false);
         s.settings.minThickness = o.value("min_thickness_mm", 0.0);
+        s.settings.coarseToFine = o.value("coarse_to_fine", true);
     }
     return s;
 }

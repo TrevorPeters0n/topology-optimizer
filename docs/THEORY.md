@@ -912,6 +912,43 @@ safety factor from it, and the same peak with keep-solid voxels left out.
   shapes the design; the final-part analysis judges it.
 - Everything in section 8.3 about the material model still applies.
 
+### 12.5 The safety factor is taken away from supports and loads
+
+A support in this program holds its nodes rigidly, and a load is spread over
+a feature's interface nodes. A wall bolt, for example, holds its whole hole
+wall fixed. Next to such a boundary the computed stress is a property of the
+idealisation (a singularity, or close to one), not of the part: it grows as
+the voxels shrink. A real bolt clamps the boss face and bears on the hole,
+which is a separate check.
+
+In every part of the 3D-bracket volume study, the "peak stress" and the
+safety factor printed from it were set exactly there: on the M4 hole wall,
+2.16 mm from the bolt axis (hole radius 2.15 mm).
+
+The final-part check therefore reports two peaks:
+
+- **The peak away from supports and loads:** voxels touching a held node or
+  a loaded node, grown by one voxel, are left out
+  (`gpu::supportLoadMask`). This sets the safety factor and the warning.
+- **The peak including them:** printed next to it, labelled as a modelling
+  singularity.
+
+Unlike the older "outside keep-solid" value, the features themselves count,
+except right at their held or loaded surfaces. A boss wall away from the bolt
+is included, and so is the junction where a strut meets a boss.
+
+Validation (`tests/test_stress_away.cpp`), on a cantilever 60 x 6 x 6 mm
+(0.5 mm voxels, clamped, tip line load):
+
+- The peak away from the boundaries matches beam theory at its position
+  within 1.5 %.
+- With an added single-node load at mid-span, the stress at that node is 2.1x
+  beam theory (singular), and the peak away from it still matches beam
+  theory within 1.3 %.
+
+A clamped edge turned out to be only a weak singularity at this resolution
+(+1.6 %), unlike the bolt-hole hold of the bracket (+22 % in the 12 % part).
+
 ---
 
 ## 13. Minimum volume: the lightest part that is strong enough (`src/gpu/optimizer.cpp`)

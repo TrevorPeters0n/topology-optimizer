@@ -193,6 +193,21 @@ std::string describeFreeBody(const GenerateSetup& s, const GenerateModel& m, siz
 // fraction (needs the model for the envelope volume). Throws if the budget needs a density.
 OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m);
 
+// Coarse-to-fine (THEORY 17.20): the penalty ramp and the projection steps up to betaSwitch run on
+// coarser voxels (1.5x the fine size, at least half the minimum thickness), then the run continues on
+// the fine voxels from the resampled design.
+struct CoarseStage {
+    GenerateModel model;   // the setup voxelized at `voxel`
+    OptSettings settings;  // stops once beta reaches betaSwitch and the design has settled
+    double voxel = 0, betaSwitch = 8;
+};
+// Builds the coarse stage of setup s and adjusts `fine` (the fine stage's settings) to continue from
+// it: p = penalEnd, beta from betaSwitch, no volume continuation. Returns false and changes nothing
+// when the fine grid has fewer than minDesignVoxels design voxels (not worth it).
+inline constexpr size_t kCoarseToFineMinVoxels = 300000; // below this the fine run is short anyway
+bool prepareCoarseStage(const GenerateSetup& s, const GenerateModel& fineModel, OptSettings& fine, CoarseStage& out, double betaSwitch = 8,
+                        size_t minDesignVoxels = 0);
+
 // The voxel size a setup runs with: settings' minimum thickness / 3 when that is finer than the
 // chosen voxel size (a member must span at least three voxels to be represented reliably).
 double effectiveVoxelSize(const GenerateSetup& s);
