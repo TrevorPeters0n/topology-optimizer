@@ -339,7 +339,13 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
     }
     if (set_.minThickness > 0) {
         // Length-scale constraint on the filtered density (host), then back through the filter.
-        const std::vector<real> t = dense(xTilde_.data());
+        // With the overhang filter: on the printed density filtered again (THEORY 17.22; on the
+        // blueprint, material the overhang filter caps thickened for free, improvements.md #11).
+        if (am_) {
+            gD_.resize(ne_);
+            filterForward(dims_, R_, cls_.data(), invW_.data(), xPhys_.data(), gD_.data());
+        }
+        const std::vector<real> t = dense(am_ ? gD_.data() : xTilde_.data());
         const std::vector<double> rt(t.begin(), t.end());
         LengthScaleParams lp;
         lp.R = double(R_); lp.etaE = set_.lengthEtaE; lp.beta = beta; lp.eta = set_.eta; lp.flatAxis = prob_.flatAxis;
@@ -350,6 +356,11 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
             gD_.resize(ne_);
             deviceUpload(gD_.data(), st.data(), ne_ * sizeof(real));
             filterTranspose(dims_, R_, cls_.data(), invW_.data(), gD_.data(), tmp_.data());
+            if (am_) { // d/d(printed) -> d/d(filtered blueprint) -> d/dx
+                chainToTilde(tmp_.data(), beta, true, etaFE());
+                filterTranspose(dims_, R_, cls_.data(), invW_.data(), tmp_.data(), gD_.data());
+                deviceCopy(tmp_.data(), gD_.data(), ne_ * sizeof(real));
+            }
             res.dLength = toGrid(tmp_.download());
         }
     }

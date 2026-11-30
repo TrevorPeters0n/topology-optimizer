@@ -5,6 +5,7 @@
 #include "../core/problem.h"
 #include "solver.h"
 #include <array>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -33,13 +34,43 @@ struct Analysis {
     double materialVolume = 0;   // sum of density * h^3 [mm^3]
     double massGrams = 0;        // 0 if the material has no density
     double minSafetyFactor = 0;  // over enabled cases; 0 if no yield strength
+    // With keepStress: the full solid-material stress tensor at the centroid of every voxel with
+    // density >= threshold (grid index in stressElems), per load case 6 values per entry in Voigt
+    // order xx, yy, zz, xy, yz, zx [MPa]. Empty for disabled cases.
+    std::vector<uint32_t> stressElems;
+    std::vector<std::vector<float>> stress6;
 };
 
 // Solves every enabled load case for the given physical density (per voxel,
 // 0..1) with E = E_min + rho^penal (E0 - E_min) and evaluates stresses.
 // Stress is the solid-material stress sigma = D(E0) * strain at the voxel
 // centroid, reported for voxels with density >= threshold.
-Analysis analyzeDensity(const Problem& problem, const OptSettings& settings, const std::vector<float>& rhoPhys, double penal, double threshold = 0.5);
+Analysis analyzeDensity(const Problem& problem, const OptSettings& settings, const std::vector<float>& rhoPhys, double penal, double threshold = 0.5,
+                        bool keepStress = false);
+
+// Layer-aware strength of a printed part (improvements.md #10, THEORY 12.7). Layers lie normal to
+// the build direction n. For a stress state s (Voigt, MPa) the failure index is the larger of
+//   in the layers:     von Mises / yield
+//   between layers:    sqrt((max(sn, 0) / yieldZ)^2 + (tau / shearZ)^2),  sn = n.s.n, tau = |s.n - sn n|
+// (pressure across layers does not open them). It scales linearly with the load, so the safety
+// factor is 1 / index. mode: 0 in the layers, 1 pulling layers apart, 2 shearing the bond (the larger
+// of the two terms between layers). Needs material.layerAware().
+double layerFailureIndex(const Material& m, const float s[6], const double n[3], int* mode = nullptr);
+
+struct LayerStrength {
+    double axis[3] = {0, 0, 1};      // layer normal (unit); a build direction and its opposite give the same layers
+    std::vector<double> peak;        // per load case: equivalent stress yield x index, extrapolated to the
+                                     // surface, away from supports and loads [MPa] (0 for disabled cases)
+    std::vector<std::array<double, 3>> at;
+    std::vector<int> mode;           // what governs at that peak (see layerFailureIndex)
+    double minSafetyFactor = 0;      // yield / largest peak
+    int governingCase = -1;
+};
+// The 13 layer orientations of the cube's 26 build directions (6 axes, 12 edge and 8 corner
+// diagonals, opposite directions merged), for the final part `fin` (analysed with keepStress).
+std::vector<LayerStrength> layerStrength(const Problem& problem, const TriMesh& mesh, const Analysis& fin, const std::vector<uint8_t>& skip);
+// The entry whose axis is parallel to dir (either sign); nullptr if none.
+const LayerStrength* layerStrengthFor(const std::vector<LayerStrength>& ls, const double dir[3]);
 
 // Peak von Mises stress [MPa] per load case of the FULLY SOLID part, over the voxels a stress
 // constraint would cover (keep-solid voxels left out if settings.stressExcludeSolid). No design
@@ -67,13 +98,16 @@ struct VerifyReport {
     // extrapolation exaggerates; if the two numbers differ a lot, the peak is at a support or load.
     std::vector<double> surfaceStressFree;
     std::vector<std::array<double, 3>> surfaceStressFreeAt;
-    // The peak away from supports and loads (THEORY 12.5): voxels touching a held or loaded node,
+    // The peak away from supports and loads (THEORY 12.6): voxels touching a held or loaded node,
     // and one voxel around them, are left out. A rigidly held or point-loaded surface is a
     // singularity of the model (its stress grows without bound as voxels shrink), so the safety
     // factor to act on is based on this; surfaceStress keeps the peak including those spots.
     std::vector<double> surfaceStressAway;
     std::vector<std::array<double, 3>> surfaceStressAwayAt;
     double surfaceMinSafetyFactorAway = 0;
+    // With a layer-aware material: the same check per build direction (layers), away from
+    // supports and loads. Empty otherwise.
+    std::vector<LayerStrength> layer;
     Analysis meshAnalysis;
 };
 
@@ -98,6 +132,11 @@ struct SurfaceExtrapolation {
 };
 double surfacePeakStress(const Grid& grid, const TriMesh& surface, const std::vector<float>& vonMises, const SurfaceExtrapolation& opt = {},
                          double where[3] = nullptr, const std::vector<uint8_t>* skip = nullptr);
+// The same for nf fields at once (the closest-point queries are shared): value(e, f) is field f at
+// voxel e (> 0 where solid). peak, where and srcElem (the voxel the peak came from) have nf entries.
+void surfacePeakStressMulti(const Grid& grid, const TriMesh& surface, int nf, const std::function<double(size_t, int)>& value,
+                            const SurfaceExtrapolation& opt, const std::vector<uint8_t>* skip, double* peak, std::array<double, 3>* where,
+                            size_t* srcElem);
 
 // Voxels next to the supports and loads of the enabled load cases: every voxel with a held node
 // (any fixed direction) or a loaded node, grown by `halo` voxels. 1 = left out of the peak.

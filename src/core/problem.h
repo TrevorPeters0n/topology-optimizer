@@ -23,6 +23,14 @@ struct Material {
     double nu = 0.3;     // Poisson ratio [-]
     double yield = 0.0;  // yield strength [MPa]
     double density = 0.0; // [g/cm^3]; 0 = unknown (mass is then not reported)
+    // Layer-aware strength of a printed part (FDM; improvements.md #10, THEORY 12.7). 0 = isotropic:
+    // `yield` holds in every direction. With yieldZ > 0, `yield` is the strength along the layers
+    // (von Mises), yieldZ the tensile strength across them and shearZ the shear strength of the
+    // bond between layers (0: yieldZ / sqrt(3)). The final part is then checked per build direction.
+    double yieldZ = 0.0;  // [MPa]
+    double shearZ = 0.0;  // [MPa]
+    bool layerAware() const { return yieldZ > 0 && yield > 0; }
+    double interlayerShear() const { return shearZ > 0 ? shearZ : yieldZ / 1.7320508075688772; }
 };
 
 struct LoadCase {
@@ -125,6 +133,11 @@ struct OptSettings {
     // raw design variable (top3d's criterion). Design variables in void regions have almost no
     // effect on the structure and can keep moving after the structure has converged.
     bool changeOnPhysical = true;
+    // Minimum volume: also stop when the volume fell by less than minVolTol (relative) over the last
+    // minVolWindow iterations at the final parameters - the end of a slow creep (3D bracket: 2.93 ->
+    // 2.04 % over 290 iterations, mostly in the first 100). 0 = off.
+    int minVolWindow = 0;
+    double minVolTol = 0.005;
     double tolObjective = 1e-4;  // ... or when the objective changed by less than this (relative) over 5 iterations
     double solverRtol = 1e-5;
     // Looser solver tolerance while the design is still forming (penalty ramp and beta < 8); 0 = off.
@@ -138,6 +151,10 @@ struct OptSettings {
     // normalization that makes the p-norm track the true maximum.
     bool stressConstraint = false;
     double stressLimit = 0.0;        // [MPa], e.g. yield / safety factor
+    // Generated parts: required safety factor (0 = none). With it the stress constraint is on and its
+    // limit is yield / safetyFactor; the CLI and app check the final part and, if it misses, rerun
+    // with the limit corrected by the measured ratio (docs/progress/improvements.md #1).
+    double safetyFactor = 0.0;      // with MinCompliance: the volume fraction is searched instead
     double stressP = 8.0;            // p-norm exponent
     double stressQ = 0.5;            // relaxation exponent q (stress of gray material = rho^q * solid stress)
     double stressAlpha = 0.5;        // damping of the normalization update
@@ -170,6 +187,12 @@ struct OptSettings {
     // radius must equal the minimum (effectiveSettings does that for generated parts).
     double minThickness = 0;
     double lengthEps = 1e-6;
+    // g is averaged over all design voxels, so at a low volume fraction the same eps allows more thin
+    // material per gram (3D bracket: 0.08 % of the surface under 1.67 mm at 12 %, 1.97 % at 2 %).
+    // With lengthEpsRefVolume > 0 the limit is eps * min(1, volume / lengthEpsRefVolume): the target
+    // volume (stiffness goal) or the current one (minimum volume). Off: with 0.12 the thin surface at
+    // 2 % fell only from 2.1 to 0.9 % and the safety factor 8 % (docs/progress/improvements.md #9).
+    double lengthEpsRefVolume = 0;
     // The constraint is switched on once beta >= lengthBetaStart (and beta > 0). Minimum volume
     // needs a sharp design first: on a grey design the indicator calls every member thin, and
     // removing the grey material satisfies it as well as minimum volume does, so the two overrule

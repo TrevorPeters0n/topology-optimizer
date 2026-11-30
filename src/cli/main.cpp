@@ -80,11 +80,80 @@ void printAnalysis(const Problem& prob, const gpu::Analysis& a, double minSF) {
     std::printf("\n");
 }
 
+const char* layerModeName(int m) { return m == 0 ? "in the layers" : m == 1 ? "layers pulled apart" : "layer bond sheared"; }
+
+// Print orientation for FDM (THEORY 17.19) and, with a layer-aware material, the final part's
+// safety factor per build direction (THEORY 12.7). Returns the safety factor to act on: with a
+// layer-aware material the one in the suggested orientation (or the build direction the design was
+// made printable for), else the isotropic one. `js` (optional) gets the table.
+double reportOrientation(const Problem& prob, const OptSettings& set, const TriMesh& mesh, const gpu::VerifyReport& v, double minSF,
+                         nlohmann::json* js = nullptr) {
+    std::vector<BuildOrientation> bo = rankBuildOrientations(mesh);
+    if (bo.empty()) return v.surfaceMinSafetyFactorAway;
+    const bool layer = !v.layer.empty();
+    for (auto& o : bo)
+        if (const gpu::LayerStrength* l = gpu::layerStrengthFor(v.layer, o.dir)) o.strengthSF = l->minSafetyFactor;
+    size_t sug = suggestBuildOrientation(bo, minSF);
+    // A design made printable without supports for one direction is printed that way.
+    const size_t fixedIdx = buildOrientationIndex(bo, set.overhangDir);
+    const bool fixedDir = fixedIdx < bo.size();
+    if (fixedDir) sug = fixedIdx;
+    std::printf("  Print orientation (surface facing down > 45 deg needs support; up = build direction)%s:\n",
+                layer ? ", with the safety factor of the part printed that way" : "");
+    std::vector<size_t> rows;
+    for (size_t k = 0; k < std::min<size_t>(3, bo.size()); ++k) rows.push_back(k);
+    size_t strongest = 0, weakest = 0;
+    for (size_t k = 1; k < bo.size(); ++k) {
+        if (bo[k].strengthSF > bo[strongest].strengthSF) strongest = k;
+        if (bo[k].strengthSF < bo[weakest].strengthSF) weakest = k;
+    }
+    for (size_t extra : {sug, strongest})
+        if (std::find(rows.begin(), rows.end(), extra) == rows.end() && (layer || extra == sug)) rows.push_back(extra);
+    for (size_t k : rows) {
+        const BuildOrientation& o = bo[k];
+        std::printf("    %-8s %5.1f %% of the surface needs support (%6.0f mm^2), %5.0f mm^2 flat on the plate, %5.1f mm tall", o.name.c_str(),
+                    100 * o.overhangShare, o.overhangArea, o.plateArea, o.height);
+        if (layer) {
+            const gpu::LayerStrength* l = gpu::layerStrengthFor(v.layer, o.dir);
+            if (l && l->governingCase >= 0)
+                std::printf(", SF %5.2f (%s, '%s')", o.strengthSF, layerModeName(l->mode[l->governingCase]), prob.cases[l->governingCase].name.c_str());
+        }
+        std::printf("%s\n", k == sug ? (fixedDir ? "   <- made printable for this one" : "   <- suggested") : k == strongest && layer ? "   (strongest)" : "");
+    }
+    const BuildOrientation& w = *std::max_element(bo.begin(), bo.end(), [](const BuildOrientation& a, const BuildOrientation& b) { return a.overhangArea < b.overhangArea; });
+    std::printf("    most support: %s, %.1f %%", w.name.c_str(), 100 * w.overhangShare);
+    if (layer) std::printf("; weakest: %s, SF %.2f", bo[weakest].name.c_str(), bo[weakest].strengthSF);
+    std::printf("\n");
+    if (layer && !fixedDir && bo[sug].strengthSF < minSF)
+        std::printf("    No orientation reaches the safety factor %.2f; the strongest is suggested, whatever support it needs.\n", minSF);
+    else if (layer && !fixedDir && sug != 0)
+        std::printf("    %s needs the least support but reaches only SF %.2f; %s is the first with at least %.2f.\n", bo[0].name.c_str(), bo[0].strengthSF,
+                    bo[sug].name.c_str(), minSF);
+    if (js) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& o : bo) {
+            nlohmann::json r = {{"name", o.name}, {"support_share", o.overhangShare}, {"plate_area_mm2", o.plateArea}, {"height_mm", o.height}};
+            if (layer) r["safety_factor"] = o.strengthSF;
+            arr.push_back(r);
+        }
+        (*js)["orientations"] = arr;
+        (*js)["suggested_orientation"] = bo[sug].name;
+    }
+    return layer ? bo[sug].strengthSF : v.surfaceMinSafetyFactorAway;
+}
+
 using SurfaceFn = std::function<TriMesh(const std::vector<float>& filtered)>;
+
+// What a run hands back to a caller that may run again (the safety-factor correction loop).
+struct RunReport {
+    double finalSF = 0;          // lowest final-part safety factor away from supports and loads (0 = none)
+    std::vector<float> design;   // design variables, outside voxels -1
+    double materialVolume = 0;   // [mm^3] of the optimized field
+};
 
 int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10,
                     const TriMesh* partMesh = nullptr, const SurfaceFn& surfaceFn = nullptr, InitialDensitySource* init = nullptr,
-                    std::vector<float>* stageDesign = nullptr) {
+                    std::vector<float>* stageDesign = nullptr, RunReport* report = nullptr) {
     const Grid& g = prob.grid;
     std::printf("Grid %d x %d x %d voxels of %.4g mm (%zu elements, %zu dofs)\n", g.nx, g.ny, g.nz, g.h, g.numElems(), g.numDofs());
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
@@ -155,8 +224,8 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     std::printf("Final design: weighted compliance %.6e N mm, volume fraction %.4f, grayness (mean 4 rho (1-rho)) %.2f %%\n",
                 fin.objective, fin.volume, 100 * mnd);
     if (set.minThickness > 0)
-        std::printf("Minimum member thickness constraint: g = %.3e, limit %.1e (%s)\n", fin.lengthG, set.lengthEps,
-                    fin.lengthG <= 1.05 * set.lengthEps ? "met" : "NOT met: parts of the design are thinner than the minimum");
+        std::printf("Minimum member thickness constraint: g = %.3e, limit %.2e (%s)\n", fin.lengthG, opt.lengthEpsilon(),
+                    fin.lengthG <= 1.05 * opt.lengthEpsilon() ? "met" : "NOT met: parts of the design are thinner than the minimum");
     for (size_t i = 0; i < prob.cases.size(); ++i)
         std::printf("  load case '%s': compliance %.6e N mm, PCG %d its, true rel. residual %.1e\n", prob.cases[i].name.c_str(),
                     fin.compliance[i], fin.stats[i].iters, fin.stats[i].trueRelRes);
@@ -185,9 +254,11 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     const std::vector<float> rhoF(rho.begin(), rho.end()), filtF(filt.begin(), filt.end());
     const gpu::Analysis analysis = gpu::analyzeDensity(prob, set, rhoF, opt.penal());
     printAnalysis(prob, analysis, minSF);
+    if (report) { report->design = design; report->materialVolume = analysis.materialVolume; }
 
     double finalSF = 0;
     nlohmann::json finalCases;
+    nlohmann::json orientJs;
     // Final part: the smooth surface that would be exported (clipped by the true CAD surface when
     // the geometry is known), analysed with partial-volume voxels, peak stress extrapolated to the
     // surface. These are the numbers to act on (docs/THEORY.md section 12).
@@ -209,19 +280,10 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         if (prob.material.density > 0) std::printf(", mass %.4g g", v.meshVolume * prob.material.density / 1000.0);
         std::printf("\n");
         if (!exportPath.empty()) std::printf("  written to %s\n", exportPath.c_str());
-        {
-            // Build orientation for FDM printing (THEORY 17.19): least surface needing support first.
-            const std::vector<BuildOrientation> bo = rankBuildOrientations(mesh);
-            if (!bo.empty()) {
-                std::printf("  Print orientation (surface facing down > 45 deg needs support; up = build direction):\n");
-                for (size_t k = 0; k < std::min<size_t>(3, bo.size()); ++k)
-                    std::printf("    %-8s %5.1f %% of the surface needs support (%6.0f mm^2), %5.0f mm^2 flat on the plate, %5.1f mm tall%s\n", bo[k].name.c_str(),
-                                100 * bo[k].overhangShare, bo[k].overhangArea, bo[k].plateArea, bo[k].height, k == 0 ? "   <- suggested" : "");
-                const BuildOrientation& w = *std::max_element(bo.begin(), bo.end(), [](const BuildOrientation& a, const BuildOrientation& b) { return a.overhangArea < b.overhangArea; });
-                std::printf("    worst: %s, %.1f %%\n", w.name.c_str(), 100 * w.overhangShare);
-            }
-        }
-        // Peak surface stress away from supports and loads (THEORY 12.5) is what the safety factor uses;
+        // Build orientation for FDM printing (THEORY 17.19) and, with a layer-aware material, the
+        // safety factor per build direction (THEORY 12.7).
+        const double layerSF = reportOrientation(prob, set, mesh, v, minSF, &orientJs);
+        // Peak surface stress away from supports and loads (THEORY 12.6) is what the safety factor uses;
         // the peak including them (a singularity of the rigid support / concentrated load) is shown too.
         std::printf("  %-20s %14s %10s %13s %9s   %-26s %13s   %-26s\n", "load case", "compl. [N mm]", "(vs field)", "peak vM [MPa]", "safety f.", "at x, y, z [mm]",
                     "incl. supp. *", "at x, y, z [mm]");
@@ -253,13 +315,18 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         std::printf("  * The peak including the voxels next to supports and loads: a rigidly held or concentrated-load surface is a\n"
                     "    singularity of the model (it grows as voxels shrink), not a material stress; the safety factor leaves it out.\n"
                     "    A real bolt or pin there needs its own check (bearing, clamping).\n");
+        finalSF = v.layer.empty() ? v.surfaceMinSafetyFactorAway : layerSF;
         if (prob.material.yield > 0) {
-            if (v.surfaceMinSafetyFactorAway < minSF)
-                std::printf("  WARNING: lowest safety factor of the final part is %.2f, below %.2f (yield %.4g MPa).\n", v.surfaceMinSafetyFactorAway, minSF, prob.material.yield);
+            char how[160] = "";
+            if (!v.layer.empty())
+                std::snprintf(how, sizeof how, " printed %s, layer-aware (along the layers only, as in the table: %.2f)",
+                              orientJs.value("suggested_orientation", std::string()).c_str(), v.surfaceMinSafetyFactorAway);
+            if (finalSF < minSF)
+                std::printf("  WARNING: lowest safety factor of the final part%s is %.2f, below %.2f (yield %.4g MPa).\n", how, finalSF, minSF, prob.material.yield);
             else
-                std::printf("  Lowest safety factor of the final part %.2f (limit %.2f).\n", v.surfaceMinSafetyFactorAway, minSF);
+                std::printf("  Lowest safety factor of the final part%s %.2f (limit %.2f).\n", how, finalSF, minSF);
         }
-        finalSF = v.surfaceMinSafetyFactorAway;
+        if (report) report->finalSF = finalSF;
         for (size_t i = 0; i < prob.cases.size(); ++i)
             if (analysis.cases[i].enabled)
                 finalCases.push_back({{"name", prob.cases[i].name}, {"compliance_Nmm", v.complianceMesh[i]}, {"peak_von_mises_MPa", v.surfaceStressAway[i]},
@@ -285,7 +352,10 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         js["volume_fraction"] = fin.volume;
         js["grayness"] = mnd;
         if (set.minThickness > 0) js["length_scale_g"] = fin.lengthG;
-        if (!finalCases.is_null()) js["final_part"] = {{"min_safety_factor", finalSF}, {"load_cases", finalCases}};
+        if (!finalCases.is_null()) {
+            js["final_part"] = {{"min_safety_factor", finalSF}, {"load_cases", finalCases}};
+            if (!orientJs.is_null()) for (auto it = orientJs.begin(); it != orientJs.end(); ++it) js["final_part"][it.key()] = it.value();
+        }
         js["compliance_Nmm"] = fin.compliance;
         js["seconds"] = total;
         js["gpu_buffer_bytes_peak"] = gpu::deviceBytesPeak();
@@ -353,6 +423,8 @@ int main(int argc, char** argv) {
             if (!tob.empty()) o.tolObjective = std::stod(tob);
             const std::string sre = option("--solver-rtol-early", "");
             if (!sre.empty()) o.solverRtolEarly = std::stod(sre);
+            const std::string lbs = option("--length-beta-start", "");
+            if (!lbs.empty()) o.lengthBetaStart = std::stod(lbs);
             const double cl = std::stod(option("--compliance-limit", "0"));
             if (cl > 0) o.complianceLimit = cl;
         };
@@ -361,16 +433,49 @@ int main(int argc, char** argv) {
             return false;
         };
         if (args.empty() || args[0] == "--help" || args[0] == "help") {
-            std::printf("usage:\n  topopt_cli info\n  topopt_cli run <project.json> [--out dir]\n"
-                        "  topopt_cli bench <cantilever|mbb> [nx ny nz] [--top3d] [--optimizer oc|mma] [--volfrac v] [--rmin mm] [--max-iter n] [--out dir]\n"
-                        "  topopt_cli solve <nx> <ny> <nz> [--rtol r]\n");
+            std::printf(
+                "Topology Optimizer command line (units: mm, N, MPa, g). Manual: docs/LLM_MANUAL.md\n"
+                "\n"
+                "Generate a part from features (the main workflow):\n"
+                "  topopt_cli generate <setup.generate.json> [options]   optimize, report, optionally export\n"
+                "      --export <part.stl>      write the final part (smoothed, exact feature surfaces) and check it\n"
+                "      --out <dir>              write density.bin, design.bin, result.bin, history.csv, summary.json\n"
+                "      --h <mm>                 voxel size override (a minimum thickness refines it to <= min/3)\n"
+                "      --upsample <n>           export detail 1-3 (surface built at voxel/n)\n"
+                "      --smooth <n>             smoothing passes of the export (default from the setup, 10)\n"
+                "      --min-sf <x>             warn when the final part's safety factor is below x (default 2)\n"
+                "      --max-iter <n>           iteration limit\n"
+                "      --no-coarse-to-fine | --coarse-to-fine   turn the coarse first stage off / force it on\n"
+                "      --warm-start <design.bin> [--warm-beta b]  start from an earlier run's design\n"
+                "      --stress-limit <MPa> --min-volume --compliance-limit <N mm>  goal overrides (see the manual)\n"
+                "  topopt_cli generate --example <file>    write the example bracket setup\n"
+                "  topopt_cli generate --quad <file> [--motors n] [--wheelbase mm]   write the multirotor frame template\n"
+                "\n"
+                "Check an exported part:\n"
+                "  topopt_cli check <setup.generate.json> <part.stl> <result.bin>   re-analyse it (stresses, safety factor)\n"
+                "  topopt_cli thickness <part.stl> [--min 2] [--setup setup.generate.json]   wall thickness like a slicer\n"
+                "\n"
+                "Optimize an existing part (CAD geometry + face selections, made in the app):\n"
+                "  topopt_cli run-setup <file.topopt.json> [--out dir] [--export part.stl] [--h mm] [--partial-volume]\n"
+                "  topopt_cli voxelize <part.stl|.step> --h <mm> [--out dir]\n"
+                "  topopt_cli run <project.json> [--out dir]          box-based project (older format)\n"
+                "\n"
+                "Other:\n"
+                "  topopt_cli info                         GPU and material library\n"
+                "  topopt_cli isosurface <density.bin> [--iso 0.5] [--smooth n] [--out part.stl]\n"
+                "  topopt_cli bench <cantilever|mbb|lbracket> [nx ny nz] [--volfrac v] [--rmin mm] [--max-iter n] [--out dir]\n"
+                "  topopt_cli solve <nx> <ny> <nz> [--rtol r]   one finite-element solve (timing)\n");
             return args.empty() ? 1 : 0;
         }
         if (args[0] == "info") {
             std::printf("Device: %s\n", gpu::deviceName());
             printMemory();
-            std::printf("Material library (E [MPa], nu, yield [MPa]):\n");
-            for (const auto& m : materialLibrary()) std::printf("  %-18s %9.0f  %.2f  %6.0f\n", m.name.c_str(), m.E, m.nu, m.yield);
+            std::printf("Material library (E [MPa], nu, yield [MPa]; layer-aware prints also: across the layers, interlayer shear [MPa]):\n");
+            for (const auto& m : materialLibrary()) {
+                std::printf("  %-26s %9.0f  %.2f  %6.0f", m.name.c_str(), m.E, m.nu, m.yield);
+                if (m.layerAware()) std::printf("  %6.0f  %6.1f", m.yieldZ, m.interlayerShear());
+                std::printf("\n");
+            }
             return 0;
         }
         if (args[0] == "run" && args.size() >= 2) {
@@ -414,8 +519,16 @@ int main(int argc, char** argv) {
         }
         if (args[0] == "check" && args.size() >= 4) {
             // topopt_cli check <setup.generate.json> <part.stl> <result.bin>: re-analyse an exported part
-            // against its setup (final-part check, THEORY 12 and 12.5) without optimizing again.
+            // against its setup (final-part check, THEORY 12 and 12.6) without optimizing again.
             GenerateSetup gs = loadGenerate(args[1]);
+            // --material <library name>: check the part as made of another material (e.g. the
+            // layer-aware PLA entry), without editing the setup.
+            const std::string matName = option("--material", "");
+            if (!matName.empty()) {
+                bool found = false;
+                for (const Material& m : materialLibrary()) if (m.name == matName) { gs.material = m; found = true; }
+                if (!found) throw std::runtime_error("check: no material '" + matName + "' in the library (topopt_cli materials)");
+            }
             const GenerateModel gm = buildGenerated(gs);
             const OptSettings es = effectiveSettings(gs, gm);
             const ResultFields rf = loadResult(args[3]);
@@ -443,8 +556,14 @@ int main(int argc, char** argv) {
                     std::printf("  %-24s outside keep-solid voxels (older measure): %.4g MPa at (%.2f, %.2f, %.2f)\n", gm.problem.cases[i].name.c_str(),
                                 v.surfaceStressFree[i], v.surfaceStressFreeAt[i][0], v.surfaceStressFreeAt[i][1], v.surfaceStressFreeAt[i][2]);
             if (gs.material.yield > 0)
-                std::printf("  Lowest safety factor %.3g (away from supports and loads; %.3g including them), yield %.4g MPa\n", v.surfaceMinSafetyFactorAway,
-                            v.surfaceMinSafetyFactor, gs.material.yield);
+                std::printf("  Lowest safety factor %.3g (away from supports and loads; %.3g including them), yield %.4g MPa%s\n", v.surfaceMinSafetyFactorAway,
+                            v.surfaceMinSafetyFactor, gs.material.yield, v.layer.empty() ? "" : " along the layers");
+            const std::string minArg = option("--min-sf", "");
+            const double minSF = !minArg.empty() ? std::stod(minArg) : es.safetyFactor > 0 ? es.safetyFactor : 2.0;
+            const double sf = reportOrientation(gm.problem, es, mesh, v, minSF);
+            if (!v.layer.empty())
+                std::printf("  Layer-aware safety factor in the suggested orientation %.3g (yield %.4g MPa along, %.4g across the layers, %.4g interlayer shear)\n", sf,
+                            gs.material.yield, gs.material.yieldZ, gs.material.interlayerShear());
             return 0;
         }
         if (args[0] == "thickness" && args.size() >= 2) {
@@ -518,6 +637,12 @@ int main(int argc, char** argv) {
             if (hasErrors(checkGenerate(gs))) return 2;
             const GenerateModel gm = buildGenerated(gs);
             for (const std::string& w : gm.warnings) std::printf("WARNING: %s\n", w.c_str());
+            {
+                const std::vector<Issue> share = checkFeaturesShare(gs, gm);
+                for (const Issue& i : share)
+                    std::printf("%s: %s. %s\n", i.level == Issue::Error ? "ERROR" : "WARNING", i.title.c_str(), i.fixes.empty() ? "" : i.fixes[0].c_str());
+                if (hasErrors(share)) return 2;
+            }
             for (size_t c = 0; c < gm.freeBody.size(); ++c)
                 if (gm.freeBody[c].free) std::printf("NOTE: %s\n", describeFreeBody(gs, gm, c).c_str());
             size_t nd = 0, ns = 0;
@@ -554,8 +679,70 @@ int main(int argc, char** argv) {
             };
             OptSettings es = effectiveSettings(gs, gm);
             if (!option("--vol-start", "").empty()) es.volStart = std::stod(option("--vol-start", "0")); // 0 = no volume continuation
+            if (!option("--length-eps-ref", "").empty()) es.lengthEpsRefVolume = std::stod(option("--length-eps-ref", "0")); // 0 = unscaled
             if (gs.massBudget > 0 && es.formulation == Formulation::MinCompliance)
                 std::printf("Mass budget %.4g g of %s = volume fraction %.4f of the envelope\n", gs.massBudget, gs.material.name.c_str(), es.volfrac);
+            // Lightest part with a required safety factor, stiffness goal: search the volume fraction.
+            // Each run is a normal generated run (fast defaults); its final part's safety factor away
+            // from supports and loads (THEORY 12.6) decides. The safety factor rises smoothly with the
+            // volume (3D bracket: roughly as volume^0.6), so the next guess comes from that power law,
+            // or from log-log interpolation once the target is bracketed. The lightest passing run wins.
+            if (es.safetyFactor > 0 && es.formulation == Formulation::MinCompliance && gs.material.yield > 0) {
+                const double S = es.safetyFactor;
+                const OptSettings base = es;
+                const double minFrac = featuresShare(gm.problem); // fill-weighted, as the optimizer counts it
+                std::vector<SearchTrial> trials;
+                double v = std::clamp(base.volfrac, minFrac * 1.5 + 0.005, 0.6);
+                double bestV = -1;
+                std::printf("Lightest part with safety factor >= %.3g (stiffness goal): searching the volume fraction, start %.4f\n", S, v);
+                for (int k = 0; k < 7; ++k) {
+                    OptSettings ek = base;
+                    ek.volfrac = v;
+                    std::unique_ptr<FieldInitialDensity> ini;
+                    if (ek.coarseToFine && !flag("--no-coarse-to-fine")) {
+                        CoarseStage cs;
+                        if (prepareCoarseStage(gs, gm, ek, cs, 8, kCoarseToFineMinVoxels)) {
+                            std::printf("\n== Search run %d: volume fraction %.4f (coarse stage on %.4g mm voxels)\n", k + 1, v, cs.voxel);
+                            std::vector<float> xc;
+                            runOptimization(cs.model.problem, cs.settings, "", "", 2.0, sm, nullptr, nullptr, nullptr, &xc);
+                            ini = std::make_unique<FieldInitialDensity>(cs.model.problem.grid, std::move(xc));
+                        }
+                    }
+                    if (!ini) std::printf("\n== Search run %d: volume fraction %.4f\n", k + 1, v);
+                    RunReport rep;
+                    runOptimization(gm.problem, ek, option("--out", ""), option("--export", ""), S, sm, nullptr, fn, ini.get(), nullptr, &rep);
+                    trials.push_back({v, rep.finalSF});
+                    std::printf("== Search run %d: volume fraction %.4f -> final-part safety factor %.3g (required %.3g)\n", k + 1, v, rep.finalSF, S);
+                    if (rep.finalSF >= 0.98 * S && (bestV < 0 || v < bestV)) bestV = v;
+                    const double next = nextSearchVolume(trials, S, minFrac * 1.2 + 0.002, 0.6);
+                    if (next < 0) break;
+                    v = next;
+                }
+                std::printf("\nVolume search (required safety factor %.3g):\n", S);
+                for (size_t k = 0; k < trials.size(); ++k)
+                    std::printf("  run %zu: volume fraction %.4f -> safety factor %.3g%s\n", k + 1, trials[k].volfrac, trials[k].sf, trials[k].sf >= 0.98 * S ? "  (passes)" : "");
+                if (bestV < 0) {
+                    std::printf("No run reached the required safety factor.\n");
+                    return 1;
+                }
+                if (std::abs(trials.back().volfrac - bestV) > 1e-12) {
+                    // The files on disk belong to the last run; redo the lightest passing one (deterministic).
+                    std::printf("Rerunning the lightest passing volume fraction %.4f for the output files\n", bestV);
+                    OptSettings ek = base;
+                    ek.volfrac = bestV;
+                    std::unique_ptr<FieldInitialDensity> ini;
+                    CoarseStage cs;
+                    if (ek.coarseToFine && !flag("--no-coarse-to-fine") && prepareCoarseStage(gs, gm, ek, cs, 8, kCoarseToFineMinVoxels)) {
+                        std::vector<float> xc;
+                        runOptimization(cs.model.problem, cs.settings, "", "", 2.0, sm, nullptr, nullptr, nullptr, &xc);
+                        ini = std::make_unique<FieldInitialDensity>(cs.model.problem.grid, std::move(xc));
+                    }
+                    RunReport rep;
+                    runOptimization(gm.problem, ek, option("--out", ""), option("--export", ""), S, sm, nullptr, fn, ini.get(), nullptr, &rep);
+                }
+                std::printf("Lightest part with safety factor >= %.3g: volume fraction %.4f\n", S, bestV);
+                return 0;
+            }
             // Starting design (docs/SPEEDUP_OPTIONS.md): --warm-start <design.bin> from an earlier run, or
             // --coarse-to-fine: the penalty ramp and the first projection steps on coarser voxels.
             std::unique_ptr<FieldInitialDensity> init;
@@ -580,8 +767,30 @@ int main(int argc, char** argv) {
                     std::printf("Coarse-to-fine: stage 2 on %.4g mm voxels from beta = %.3g\n", effectiveVoxelSize(gs), cs.betaSwitch);
                 }
             }
-            return runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), std::stod(option("--min-sf", "2")), sm, nullptr, fn,
-                                   init.get());
+            // Required safety factor (lightest part that is strong enough): the optimizer's stress is
+            // measured at voxel centres, the final part's at its smooth surface. If the final part
+            // misses the target, run again with the limit scaled by the measured ratio, from the
+            // design just found (at most two corrections).
+            const double sfTarget = es.safetyFactor > 0 && es.stressConstraint ? es.safetyFactor : 0.0;
+            const double minSF = sfTarget > 0 ? sfTarget : std::stod(option("--min-sf", "2"));
+            RunReport rep;
+            int rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, init.get(), nullptr, &rep);
+            for (int pass = 1; sfTarget > 0 && rc == 0 && pass <= 2 && rep.finalSF > 0 && rep.finalSF < 0.98 * sfTarget; ++pass) {
+                const double scale = rep.finalSF / sfTarget;
+                std::printf("\nSafety factor %.3g of the final part misses the required %.3g: run %d with the stress limit %.4g -> %.4g MPa, from this design\n",
+                            rep.finalSF, sfTarget, pass + 1, es.stressLimit, es.stressLimit * scale);
+                es.stressLimit *= scale;
+                es.penalStart = es.penalEnd;
+                es.betaStart = 8;
+                es.volStart = 0;
+                FieldInitialDensity prev(gm.problem.grid, rep.design);
+                RunReport next;
+                rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, &prev, nullptr, &next);
+                rep = std::move(next);
+            }
+            if (sfTarget > 0 && rep.finalSF > 0)
+                std::printf("Required safety factor %.3g: final part %.3g (%s)\n", sfTarget, rep.finalSF, rep.finalSF >= 0.98 * sfTarget ? "met" : "NOT met");
+            return rc;
         }
         if (args[0] == "isosurface" && args.size() >= 2) {
             // topopt_cli isosurface <density.bin> [--iso 0.5] [--smooth n] [--out file.stl]

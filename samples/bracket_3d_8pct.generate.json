@@ -1,0 +1,33 @@
+{
+  "format": "topopt-generate-1",
+  "voxel_size_mm": 1.0,
+  "margin_mm": [0, 6, 6, 6, 6, 6],
+  "material": {"name": "PLA", "E_MPa": 3500, "nu": 0.36, "yield_MPa": 50, "density_g_cm3": 1.24},
+  "export_upsample": 2,
+  "smooth_iters": 10,
+  "features": [
+    {"name": "Wall bolts (4 x M4)", "kind": "bolt_pattern", "pos_mm": [0, 0, 0], "axis": [1, 0, 0],
+     "hole_mm": 4.3, "boss_mm": 9, "height_mm": 5, "spacing_a_mm": 30, "spacing_b_mm": 20},
+    {"name": "Hanger (M6, vertical)", "kind": "hole_mount", "pos_mm": [55, 25, -35], "axis": [0, 0, 1],
+     "hole_mm": 6.4, "boss_mm": 13, "height_mm": 8},
+    {"name": "Skewed mount (M5, axis 1,1,1)", "kind": "hole_mount", "pos_mm": [45, -30, 30], "axis": [1, 1, 1],
+     "hole_mm": 5.3, "boss_mm": 11, "height_mm": 7}
+  ],
+  "keep_outs": [
+    {"name": "Pipe", "kind": "cylinder", "pos_mm": [30, 0, 0], "axis": [0, 1, 0], "size_a_mm": 16, "size_c_mm": 200}
+  ],
+  "load_cases": [
+    {"name": "Hanging load", "weight": 1, "enabled": true, "g_load": [0, 0, -1]},
+    {"name": "Skewed pull and twist", "weight": 1, "enabled": true, "g_load": [0, 0, -1]}
+  ],
+  "loads": [
+    {"kind": "support", "feature": 0, "load_case": 0},
+    {"kind": "support", "feature": 0, "load_case": 1},
+    {"kind": "force", "feature": 1, "load_case": 0, "force_N": [0, 0, -250]},
+    {"kind": "force", "feature": 2, "load_case": 1, "force_N": [86.6, 86.6, 86.6]},
+    {"kind": "torque", "feature": 2, "load_case": 1, "torque_Nmm": [866, 866, 866]}
+  ],
+  "masses": [],
+  "reference_feature": -1,
+  "settings": {"volfrac": 0.08, "rmin_mm": 2.0, "max_iter": 300, "formulation": "min_compliance", "min_thickness_mm": 2.0}
+}

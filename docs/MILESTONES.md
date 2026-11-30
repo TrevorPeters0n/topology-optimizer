@@ -1473,7 +1473,7 @@ sample) and were fixed:
   steps are therefore on only when a minimum thickness is set (the default
   for new setups).
 
-**Safety factor away from supports and loads** (THEORY 12.5,
+**Safety factor away from supports and loads** (THEORY 12.6,
 `test_stress_away`). The peak stress behind every safety factor of the 3D
 bracket studies was on the M4 hole wall, which the support holds rigidly: a
 singularity of the model. The old "outside keep-solid" column was

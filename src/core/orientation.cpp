@@ -67,4 +67,25 @@ std::vector<BuildOrientation> rankBuildOrientations(const TriMesh& m, double ove
     return out;
 }
 
+size_t buildOrientationIndex(const std::vector<BuildOrientation>& list, int overhangDir) {
+    if (overhangDir < 0 || overhangDir > 5) return list.size();
+    double d[3] = {0, 0, 0};
+    d[overhangDir / 2] = overhangDir % 2 == 0 ? 1.0 : -1.0;
+    for (size_t k = 0; k < list.size(); ++k)
+        if (list[k].dir[0] * d[0] + list[k].dir[1] * d[1] + list[k].dir[2] * d[2] > 1 - 1e-9) return k;
+    return list.size();
+}
+
+size_t suggestBuildOrientation(const std::vector<BuildOrientation>& ranked, double requiredSF) {
+    bool known = false;
+    for (const auto& o : ranked) known = known || o.strengthSF > 0;
+    if (!known || ranked.empty()) return 0;
+    for (size_t k = 0; k < ranked.size(); ++k)
+        if (ranked[k].strengthSF >= requiredSF) return k;
+    size_t best = 0;
+    for (size_t k = 1; k < ranked.size(); ++k)
+        if (ranked[k].strengthSF > ranked[best].strengthSF) best = k;
+    return best;
+}
+
 } // namespace topopt

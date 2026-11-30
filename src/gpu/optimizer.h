@@ -40,6 +40,8 @@ public:
     double penal() const { return penal_; }
     double beta() const { return beta_; }
     // Analysis of the current design without updating it (final report).
+    // The minimum-thickness limit in use now (lengthEps scaled by the volume, see problem.h).
+    double lengthEpsilon() const;
     EvalResult evaluateCurrent() { pipe_->solver().params().rtol = set_.solverRtol; return pipe_->evaluate(penal_, beta_, false); }
 
 private:
@@ -71,6 +73,7 @@ private:
     double volLimit_ = 0;               // robust: limit on the dilated volume (adapted)
     double volumeTarget() const;        // volfrac, or the volume-continuation limit of this iteration
     bool lengthActive() const { return beta_ > 0 && beta_ >= set_.lengthBetaStart; }
+    double lastVolume_ = 1;             // volume of the design last analysed (minimum volume)
     std::vector<int> stressCases_;      // load cases that carry a stress constraint
     std::vector<double> stressNorm_;    // adaptive normalization c per constraint (0 = not initialised)
     int itersAtFinal_ = 0;              // iterations done since continuation finished

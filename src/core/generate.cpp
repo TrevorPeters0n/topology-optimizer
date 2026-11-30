@@ -183,10 +183,26 @@ double featureVoidSdf(const Feature& f, const double p[3]) {
     case FeatureKind::BoltPattern: {
         if (!(f.holeDia > 0)) return kFar;
         local(f, fr, p, a, b, c);
-        // The bolt path: through the boss, and through everything along the axis if keepClear.
-        const double hl = f.keepClear ? kFar : 0.5 * f.height + 1e-6;
+        // The bolt path: through the boss, and with keepClear along the whole axis (headSide 0) or
+        // only where the bolt needs room: head and tool on one side, shank on the other.
+        const double hb = 0.5 * f.height;
         double d = kFar;
-        for (const auto& [ca, cb] : holeCentres(f)) d = std::min(d, cylSdf(a - ca, b - cb, c, 0.5 * f.holeDia, hl));
+        if (!f.keepClear || f.headSide == 0) {
+            const double hl = f.keepClear ? kFar : hb + 1e-6;
+            for (const auto& [ca, cb] : holeCentres(f)) d = std::min(d, cylSdf(a - ca, b - cb, c, 0.5 * f.holeDia, hl));
+            return d;
+        }
+        const double sgn = f.headSide > 0 ? 1.0 : -1.0;
+        const double headR = 0.5 * (f.headDia > 0 ? f.headDia : 2.0 * f.holeDia);
+        const double hc = std::max(0.0, f.headClear), sc = std::max(0.0, f.shankClear);
+        // The bore runs from the shank end to the head end (it includes the boss); the head zone
+        // starts at the boss face. c is measured along the axis from the boss centre.
+        const double cs = sgn * c;                          // + towards the head side
+        const double bLo = -hb - sc - 1e-6, bHi = hb + 1e-6;
+        for (const auto& [ca, cb] : holeCentres(f)) {
+            d = std::min(d, cylSdf(a - ca, b - cb, cs - 0.5 * (bLo + bHi), 0.5 * f.holeDia, 0.5 * (bHi - bLo)));
+            if (hc > 0) d = std::min(d, cylSdf(a - ca, b - cb, cs - (hb + 0.5 * hc), headR, 0.5 * hc + 1e-6));
+        }
         return d;
     }
     case FeatureKind::Pad: {
@@ -751,6 +767,16 @@ OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
     // test_connectivity); the length-scale constraint rules such members out.
     if (o.betaMinEvery == 0) o.betaMinEvery = o.minThickness > 0 ? 8 : -1;
     if (o.solverRtolEarly == 0) o.solverRtolEarly = 1e-3;
+    // Required safety factor with minimum volume: a stress limit. (With the stiffness goal the CLI and
+    // app search the volume fraction instead, judged by the final part: docs/progress/improvements.md.)
+    if (o.safetyFactor > 0 && s.material.yield > 0 && o.formulation == Formulation::MinVolume) {
+        o.stressConstraint = true;
+        o.stressLimit = s.material.yield / o.safetyFactor;
+        o.optimizer = OptimizerKind::MMA;
+    }
+    // Minimum volume: stop when the volume fell by < 1 % over 20 iterations (3D bracket: 78 of 387
+    // fine iterations saved for 2.6 % more volume).
+    if (o.formulation == Formulation::MinVolume && o.minVolWindow == 0) { o.minVolWindow = 20; o.minVolTol = 0.01; }
     // Stop on a 0.1 % plateau: the last ~25 iterations at 0.01 % improved compliance by < 0.2 %.
     o.tolObjective = std::max(o.tolObjective, 1e-3);
     o.volStart = 0.12;      // low volume fractions start at 12 % and thin down (THEORY 17.18)
@@ -759,8 +785,15 @@ OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
         o.robust = false;        // the geometric constraint replaces the experimental robust option
         o.optimizer = OptimizerKind::MMA;
         if (!(o.betaMax > 0)) o.betaMax = 32;
+        // Not on by default: scaling eps with the volume (lengthEpsRefVolume = 0.12) cut the thin surface
+        // at 2 % only from 2.1 to 0.9 % (criterion 0.3 %) and lowered the safety factor 8 %
+        // (docs/progress/improvements.md #9).
         // Minimum volume: the thickness constraint only once the design is sharp (problem.h).
         if (o.formulation == Formulation::MinVolume) o.lengthBetaStart = 8;
+        // Support-free printing too: switch the rule on at beta = 8 as well. From beta = 1 MMA traded
+        // the volume limit for the rule on the grey design (wall bracket, 15 %, 3 mm: volume 0.160;
+        // from beta = 8: 0.1503). docs/progress/improvements.md #11.
+        if (o.overhangDir >= 0) o.lengthBetaStart = std::max(o.lengthBetaStart, 8.0);
     }
     if (s.massBudget > 0 && o.formulation == Formulation::MinCompliance) {
         if (!(s.material.density > 0)) throw std::runtime_error("generate: a mass budget in grams needs the material's density.");
@@ -802,10 +835,48 @@ std::vector<float> paddedFilterNorm(const Grid& g, const std::vector<uint8_t>& c
     return norm;
 }
 
+double nextSearchVolume(const std::vector<SearchTrial>& trials, double S, double lo, double hi) {
+    if (trials.empty()) return -1;
+    const SearchTrial& last = trials.back();
+    if (last.sf >= 0.98 * S && last.sf <= 1.08 * S) return -1;
+    double vPass = 1e9, sfPass = 0, vFail = 0, sfFail = 0;
+    for (const SearchTrial& t : trials) {
+        if (t.sf >= 0.98 * S && t.volfrac < vPass) { vPass = t.volfrac; sfPass = t.sf; }
+        if (t.sf < 0.98 * S && t.volfrac > vFail) { vFail = t.volfrac; sfFail = t.sf; }
+    }
+    double next;
+    if (vFail > 0 && vPass < 1e9 && vFail < vPass) {
+        if (vPass / vFail < 1.05) return -1;
+        const double a = std::log(sfPass / std::max(sfFail, 1e-9)) / std::log(vPass / vFail); // local exponent
+        next = a > 0.05 ? vFail * std::pow(S / std::max(sfFail, 1e-9), 1.0 / a) : std::sqrt(vPass * vFail);
+        next = std::clamp(next, vFail * 1.02, vPass / 1.02);
+    } else {
+        next = std::clamp(last.volfrac * std::pow(1.03 * S / std::max(last.sf, 1e-6), 1.0 / 0.6), last.volfrac / 3, last.volfrac * 3);
+    }
+    next = std::clamp(next, lo, hi);
+    for (const SearchTrial& t : trials)
+        if (std::abs(t.volfrac - next) < 1e-6 * next) return -1; // nothing new to try (at a bound)
+    return next;
+}
+
+double featuresShare(const Problem& p) {
+    double solid = 0, part = 0;
+    for (size_t e = 0; e < p.cls.size(); ++e) {
+        if (p.cls[e] == Outside) continue;
+        const double f = p.fillAt(e);
+        part += f;
+        if (p.cls[e] == Solid) solid += f;
+    }
+    return part > 0 ? solid / part : 0.0;
+}
+
 bool prepareCoarseStage(const GenerateSetup& s, const GenerateModel& fineModel, OptSettings& fine, CoarseStage& out, double betaSwitch,
                         size_t minDesignVoxels) {
     size_t nd = 0;
     for (uint8_t c : fineModel.problem.cls) nd += c == Design;
+    // Minimum volume with a stress limit: hand over at beta = 4. On the coarse grid (filter radius
+    // 2 voxels for a 2 mm minimum) the step to beta = 8 doubled the peak stress (3D bracket).
+    if (fine.formulation == Formulation::MinVolume) betaSwitch = std::min(betaSwitch, 4.0);
     if (nd < minDesignVoxels || !(fine.betaMax > betaSwitch)) return false;
     GenerateSetup gc = s;
     const double hf = effectiveVoxelSize(s);
@@ -815,8 +886,23 @@ bool prepareCoarseStage(const GenerateSetup& s, const GenerateModel& fineModel, 
     out.model = buildGenerated(gc);
     out.settings = effectiveSettings(gc, out.model);
     out.settings.volStart = fine.volStart;
+    out.settings.volfrac = fine.volfrac; // the fine stage's (a volume search changes it per run)
+    // Features take a larger share on coarser voxels. When that leaves the coarse stage (almost) no
+    // material to place, run the fine grid alone (improvements.md #13: features 5.4 % on the coarse
+    // grid against volume fraction 0.05 stopped the coarse stage).
+    if (out.settings.formulation == Formulation::MinCompliance && featuresShare(out.model.problem) > 0.9 * out.settings.volfrac) {
+        out = CoarseStage{};
+        return false;
+    }
     out.settings.betaMax = betaSwitch;
     out.settings.tolObjective = 1e-3; // a stage, not the final design
+    // Minimum volume: no thickness constraint on the coarse grid, the fine stage enforces it. With a
+    // 2 mm minimum on 1 mm voxels (filter radius 2 voxels) switching it on at beta = 8 drove the stress
+    // from the 25 MPa limit to 220 MPa (3D bracket); the stiffness goal is not affected.
+    if (out.settings.formulation == Formulation::MinVolume) out.settings.lengthBetaStart = 2 * betaSwitch + 1;
+    // The coarse stage is never the final design: no floating-material removal there (on the 3D
+    // bracket, minimum volume, it cut pieces still joined through grey voxels: stress x4000).
+    out.settings.removeIslands = false;
     fine.penalStart = fine.penalEnd;
     fine.betaStart = betaSwitch;
     fine.volStart = 0;
@@ -898,6 +984,10 @@ TriMesh generatedSurface(const GenerateSetup& s, const Grid& g, const std::vecto
         }
         return d;
     };
+    // Smooth union with the feature bodies (improvements.md #4), see the field below. 0.25 left a
+    // fillet smaller than the sampling step (0.5 mm at detail 2), still jagged; 0.5 is resolved
+    // (test_export_quality: seam roughness 0.60 -> 0.17).
+    constexpr double kBlend = 0.5;
     const size_t nf = fg.numElems();
     parallelFor(nf, parallelThreads(nf), [&](size_t b, size_t e1, int) {
         for (size_t e = b; e < e1; ++e) {
@@ -911,7 +1001,14 @@ TriMesh generatedSurface(const GenerateSetup& s, const Grid& g, const std::vecto
             const double envOut = std::max({lo[0] - p[0], p[0] - hi[0], lo[1] - p[1], p[1] - hi[1], lo[2] - p[2], p[2] - hi[2]});
             const double solidRamp = std::clamp(0.5 - smin / (2 * hf), 0.0, 1.0);
             const double allow = std::clamp(0.5 + std::min(vmin, -envOut) / (2 * hf), 0.0, 1.0);
-            field[e] = float(std::min(std::max(d, solidRamp), allow));
+            // Smooth union with the feature bodies: a hard max creases where a generated member meets a
+            // boss, at an angle to the sampling grid, and the isosurface renders that crease as a
+            // zigzag seam. The polynomial smooth max blends where the two fields differ by less than
+            // kBlend (a small fillet); elsewhere it is the plain max, and at density 0.5 away from
+            // features it changes nothing. Holes, clear zones and keep-outs (allow) stay sharp.
+            const double hb = std::clamp(0.5 + 0.5 * (d - solidRamp) / kBlend, 0.0, 1.0);
+            const double un = solidRamp + (d - solidRamp) * hb + kBlend * hb * (1 - hb);
+            field[e] = float(std::min(std::min(un, 1.0), allow));
             solidD[e] = float(smin);
             voidD[e] = float(std::min(vmin, -envOut));
         }
@@ -929,13 +1026,153 @@ TriMesh generatedSurface(const GenerateSetup& s, const Grid& g, const std::vecto
             fields(s, p, vmin, smin, sid);
             const double envOut = std::max({lo[0] - p[0], p[0] - hi[0], lo[1] - p[1], p[1] - hi[1], lo[2] - p[2], p[2] - hi[2]});
             const double d = density(p);
-            const bool onFeature = std::abs(smin) < 0.5 * hf && d < iso;
+            const bool onFeature = std::abs(smin) < 0.5 * hf && d < iso - kBlend; // the fillet band is smoothed
             const bool onVoid = std::abs(std::min(vmin, -envOut)) < 0.5 * hf && (d >= iso || smin < 0.5 * hf);
             if (onFeature || onVoid) pinned[v] = 1;
         }
         // Passes are counted at voxel scale: on a mesh `up` times finer each pass smooths 1/up of
         // the length, and a diffusion length grows like sqrt(passes), so apply up^2 times as many.
         taubinSmooth(m, smoothIters * up * up, 0.5, -0.53, &pinned);
+        // Terraces (improvements.md #4): a shallow surface of a voxel design is a staircase (a 5 degree
+        // slope steps one voxel every ~11 voxels; the filter leaves a ripple of ~0.2 voxel). Taubin
+        // smoothing keeps such long waves by design (its pass band), so they show as contour lines.
+        // Constrained smoothing removes them (as in constrained surface nets): plain Laplacian passes
+        // where the surface is flat, and no vertex moves more than half a voxel from where these passes
+        // started: the resolution of the voxel design itself (the ripple's peaks reach ~0.4 voxel; 0.3
+        // left the plate's normals at 3.8 degrees). "Flat" needs both:
+        //  - the vertex normal within 5 degrees of its neighbours' (none beyond 10), and
+        //  - the density field's isosurface curvature kappa = div(grad rho / |grad rho|), computed on
+        //    the voxel grid and averaged (signed) over +-2 voxels, below 0.2 per voxel (none above
+        //    0.3). A terrace step's convex edge and concave foot cancel in the average; a member of
+        //    radius r keeps kappa = 1 / r, so members thinner than ~3.3 voxels in radius are left alone.
+        // The normal test alone let a 6 mm rod shrink 8 % (test_generate part 4); the curvature test
+        // alone, or with a tighter limit (0.1 / 0.2), drifted the plate +2.0-2.7 % in volume where
+        // partly weighted vertices border fully smoothed ones. test_export_quality: plate normals
+        // 10.1 -> 1.5 degrees RMS, volume +0.3 % (with the seam fillet).
+        {
+            const size_t nv = m.verts.size();
+            std::vector<std::vector<uint32_t>> nb(nv);
+            for (const auto& t : m.tris)
+                for (int a2 = 0; a2 < 3; ++a2) { nb[t[a2]].push_back(t[(a2 + 1) % 3]); nb[t[a2]].push_back(t[(a2 + 2) % 3]); }
+            for (auto& l : nb) { std::sort(l.begin(), l.end()); l.erase(std::unique(l.begin(), l.end()), l.end()); }
+            // kappa per voxel from central differences on the voxel grid (the trilinear interpolant
+            // has slope kinks at every voxel plane, so differences of it are noise), then interpolated.
+            const size_t ng = g.numElems();
+            std::vector<std::array<float, 3>> un(ng);
+            std::vector<float> gw(ng); // |grad rho|: how much a voxel belongs to a surface
+            parallelFor(ng, parallelThreads(ng), [&](size_t b0, size_t e1, int) {
+                for (size_t q = b0; q < e1; ++q) {
+                    const int i = int(q % g.nx), j = int((q / g.nx) % g.ny), k = int(q / (size_t(g.nx) * g.ny));
+                    const double gr[3] = {rho(i + 1, j, k) - rho(i - 1, j, k), rho(i, j + 1, k) - rho(i, j - 1, k), rho(i, j, k + 1) - rho(i, j, k - 1)};
+                    const double l = std::sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]);
+                    for (int a2 = 0; a2 < 3; ++a2) un[q][a2] = l > 1e-9 ? float(gr[a2] / l) : 0.0f;
+                    gw[q] = float(0.5 * l);
+                }
+            });
+            std::vector<float> kap(ng);
+            auto unAt = [&](int i, int j, int k, int a2) {
+                i = std::clamp(i, ilo[0], ihi[0]); j = std::clamp(j, ilo[1], ihi[1]); k = std::clamp(k, ilo[2], ihi[2]);
+                return double(un[g.elem(i, j, k)][a2]);
+            };
+            parallelFor(ng, parallelThreads(ng), [&](size_t b0, size_t e1, int) {
+                for (size_t q = b0; q < e1; ++q) {
+                    const int i = int(q % g.nx), j = int((q / g.nx) % g.ny), k = int(q / (size_t(g.nx) * g.ny));
+                    const double div = 0.5 * (unAt(i + 1, j, k, 0) - unAt(i - 1, j, k, 0) + unAt(i, j + 1, k, 1) - unAt(i, j - 1, k, 1) +
+                                              unAt(i, j, k + 1, 2) - unAt(i, j, k - 1, 2));
+                    kap[q] = float(div * gw[q]); // signed, per voxel, weighted
+                }
+            });
+            // Average the signed curvature over +-2 voxels (weighted by |grad rho|): a terrace step's
+            // convex edge and concave foot lie about a voxel apart and cancel, a member's curvature
+            // (one sign all round) stays.
+            {
+                std::vector<float> num = kap, den = gw, tmpv(ng);
+                auto box = [&](std::vector<float>& f) {
+                    for (int ax = 0; ax < 3; ++ax) {
+                        const int n = ax == 0 ? g.nx : ax == 1 ? g.ny : g.nz;
+                        parallelFor(ng, parallelThreads(ng), [&](size_t b0, size_t e1, int) {
+                            for (size_t q = b0; q < e1; ++q) {
+                                int c[3] = {int(q % g.nx), int((q / g.nx) % g.ny), int(q / (size_t(g.nx) * g.ny))};
+                                const int c0 = c[ax];
+                                double sum = 0;
+                                for (int d = -2; d <= 2; ++d) {
+                                    c[ax] = c0 + d;
+                                    if (c[ax] < 0 || c[ax] >= n) continue;
+                                    sum += f[g.elem(c[0], c[1], c[2])];
+                                }
+                                tmpv[q] = float(sum);
+                            }
+                        });
+                        f.swap(tmpv);
+                    }
+                };
+                box(num);
+                box(den);
+                for (size_t q = 0; q < ng; ++q) kap[q] = den[q] > 1e-6f ? std::abs(num[q] / den[q]) : 0.0f;
+            }
+            auto kappaAt = [&](const double pp[3]) {
+                const double x = (pp[0] - g.origin[0]) / g.h - 0.5, y = (pp[1] - g.origin[1]) / g.h - 0.5, z = (pp[2] - g.origin[2]) / g.h - 0.5;
+                const int x0 = int(std::floor(x)), y0 = int(std::floor(y)), z0 = int(std::floor(z));
+                const double tx = x - x0, ty = y - y0, tz = z - z0;
+                double d = 0;
+                for (int q = 0; q < 8; ++q) {
+                    const double w = ((q & 1) ? tx : 1 - tx) * (((q >> 1) & 1) ? ty : 1 - ty) * ((q >> 2) ? tz : 1 - tz);
+                    if (w <= 0) continue;
+                    const int i = std::clamp(x0 + (q & 1), ilo[0], ihi[0]), j = std::clamp(y0 + ((q >> 1) & 1), ilo[1], ihi[1]),
+                              k = std::clamp(z0 + (q >> 2), ilo[2], ihi[2]);
+                    d += w * kap[g.elem(i, j, k)];
+                }
+                return d;
+            };
+            std::vector<std::array<double, 3>> vn(nv, {0.0, 0.0, 0.0});
+            for (const auto& t : m.tris) {
+                const auto &A = m.verts[t[0]], &B = m.verts[t[1]], &C = m.verts[t[2]];
+                const double u[3] = {B[0] - A[0], B[1] - A[1], B[2] - A[2]}, w[3] = {C[0] - A[0], C[1] - A[1], C[2] - A[2]};
+                const double f[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
+                for (int k = 0; k < 3; ++k) for (int a2 = 0; a2 < 3; ++a2) vn[t[k]][a2] += f[a2];
+            }
+            for (auto& v : vn) {
+                const double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                if (l > 0) for (double& c : v) c /= l;
+            }
+            const double cosFull = std::cos(5.0 * kPi / 180), cosNone = std::cos(10.0 * kPi / 180);
+            const double kFull = 0.2, kNone = 0.3; // per voxel
+            std::vector<float> wgt(nv, 0.0f);
+            parallelFor(nv, parallelThreads(nv), [&](size_t b0, size_t e1, int) {
+                for (size_t v = b0; v < e1; ++v) {
+                    if (pinned[v] || nb[v].empty()) continue;
+                    double cmin = 1;
+                    for (uint32_t q : nb[v]) cmin = std::min(cmin, vn[v][0] * vn[q][0] + vn[v][1] * vn[q][1] + vn[v][2] * vn[q][2]);
+                    const double wn = std::clamp((cmin - cosNone) / (cosFull - cosNone), 0.0, 1.0);
+                    const double pp[3] = {m.verts[v][0], m.verts[v][1], m.verts[v][2]};
+                    const double wk = std::clamp((kNone - kappaAt(pp)) / (kNone - kFull), 0.0, 1.0);
+                    wgt[v] = float(std::min(wn, wk));
+                }
+            });
+            std::vector<uint32_t> act;
+            for (size_t v = 0; v < nv; ++v) if (wgt[v] > 0) act.push_back(uint32_t(v));
+            std::vector<std::array<double, 3>> v0(act.size()), nxt(act.size());
+            for (size_t q = 0; q < act.size(); ++q) v0[q] = m.verts[act[q]];
+            const double maxMove = 0.5 * g.h;
+            // A wave `up` times more edges long on the finer mesh needs up^2 times the passes.
+            const int passes = 100 * up * up;
+            for (int it = 0; it < passes; ++it) {
+                parallelFor(act.size(), parallelThreads(act.size()), [&](size_t b0, size_t e1, int) {
+                    for (size_t q = b0; q < e1; ++q) {
+                        const uint32_t v = act[q];
+                        double c[3] = {0, 0, 0};
+                        for (uint32_t o : nb[v]) for (int a2 = 0; a2 < 3; ++a2) c[a2] += m.verts[o][a2];
+                        const double k = 0.5 * wgt[v], inv = 1.0 / double(nb[v].size());
+                        double d[3];
+                        for (int a2 = 0; a2 < 3; ++a2) d[a2] = m.verts[v][a2] + k * (c[a2] * inv - m.verts[v][a2]) - v0[q][a2];
+                        const double l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                        const double sc = l > maxMove ? maxMove / l : 1.0;
+                        for (int a2 = 0; a2 < 3; ++a2) nxt[q][a2] = v0[q][a2] + sc * d[a2];
+                    }
+                });
+                for (size_t q = 0; q < act.size(); ++q) m.verts[act[q]] = nxt[q];
+            }
+        }
         // Smoothing moves vertices where a generated member joins a feature into the feature's body
         // (or into a hole). Put every vertex back on the surface it crossed: along the SDF gradient
         // by the signed distance (a few passes, since the union / intersection is not one SDF).
@@ -1073,17 +1310,35 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
                     if (keepOutSdf(s.keepOuts[r], pt) < 0) inKo[r] = 1;
             }
             // (Tested on the feature's material, not its centre: a bolt pattern's centre is empty.)
+            // A plate (pad, block) with a screw or a shaft through it is normal design: a tip, not a
+            // warning. Cutting a boss or a tube is usually a mistake.
+            const bool plate = f.kind == FeatureKind::Pad || f.kind == FeatureKind::Block;
             for (size_t r = 0; r < s.keepOuts.size(); ++r)
-                if (inKo[r])
-                    out.push_back(issue(Issue::Warning, fmt("Keep-out '%s' cuts into '%s'", s.keepOuts[r].name.c_str(), f.name.c_str()),
-                                        "Keep-outs win over features: the part of the feature inside the keep-out is left out.",
-                                        {"Move or shrink the keep-out, or move the feature."}, 2));
+                if (inKo[r]) {
+                    if (plate)
+                        out.push_back(issue(Issue::Tip, fmt("Keep-out '%s' makes an opening in '%s'", s.keepOuts[r].name.c_str(), f.name.c_str()),
+                                            "Keep-outs win over features, so the plate gets an opening there (e.g. for a motor's shaft).",
+                                            {"Nothing to do if that is intended; otherwise move or shrink the keep-out."}, 2));
+                    else
+                        out.push_back(issue(Issue::Warning, fmt("Keep-out '%s' cuts into '%s'", s.keepOuts[r].name.c_str(), f.name.c_str()),
+                                            "Keep-outs win over features: the part of the feature inside the keep-out is left out.",
+                                            {"Move or shrink the keep-out, or move the feature."}, 2));
+                }
             for (size_t r = 0; r < s.features.size(); ++r)
-                if (cut[r])
-                    out.push_back(issue(Issue::Warning, fmt("The clear zone of '%s' cuts through '%s'", s.features[r].name.c_str(), f.name.c_str()),
-                                        "A hole's bolt path (or the space in front of a pad) is kept empty through the whole envelope, so it drills "
-                                        "through this feature.",
-                                        {"Move one of the features so the bolt path misses the other, or untick 'keep clear' on '" + s.features[r].name + "'."}, 1));
+                if (cut[r]) {
+                    if (plate)
+                        out.push_back(issue(Issue::Tip, fmt("'%s' drills through '%s'", s.features[r].name.c_str(), f.name.c_str()),
+                                            "The hole's bolt path (or the space in front of a pad) is kept empty, so the "
+                                            "plate gets a hole there, as for a screw through its mounting plate.",
+                                            {"Nothing to do if that is intended; otherwise move one feature, clear only the bolt's own length "
+                                             "(head side) on '" + s.features[r].name + "', or untick 'keep clear'."}, 1));
+                    else
+                        out.push_back(issue(Issue::Warning, fmt("The clear zone of '%s' cuts through '%s'", s.features[r].name.c_str(), f.name.c_str()),
+                                            "A hole's bolt path (or the space in front of a pad) is kept empty, so it cuts "
+                                            "through this feature.",
+                                            {"Move one of the features so the bolt path misses the other, clear only the bolt's own length (head "
+                                             "side) on '" + s.features[r].name + "', or untick 'keep clear'."}, 1));
+                }
         }
     }
 
@@ -1200,10 +1455,14 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
                                 {free ? "Put the limit on another feature, or choose another reference under 'Free bodies' in step 3."
                                       : "Put the limit on the feature whose movement matters (e.g. where the load acts)."}, 1, dl.loadCase));
     }
-    if (o.formulation == Formulation::MinVolume && !o.stressConstraint && !(o.complianceLimit > 0) && nDefl == 0)
+    if (o.safetyFactor > 0 && !(s.material.yield > 0))
+        out.push_back(issue(Issue::Error, "A required safety factor needs the material's yield strength", "",
+                            {"Pick a material with a yield strength, or enter one in step 5."}, 5));
+    const bool stressLimited = o.stressConstraint || (o.safetyFactor > 0 && s.material.yield > 0);
+    if (o.formulation == Formulation::MinVolume && !stressLimited && !(o.complianceLimit > 0) && nDefl == 0)
         out.push_back(issue(Issue::Error, "'Lightest part within limits' needs a limit", "",
                             {"Tick 'stress constraint' and enter a limit in step 5, and/or give a feature a deflection limit in step 1."}, 5));
-    else if (o.formulation == Formulation::MinVolume && !o.stressConstraint && !(o.complianceLimit > 0)) {
+    else if (o.formulation == Formulation::MinVolume && !stressLimited && !(o.complianceLimit > 0)) {
         // With deflection limits only, nothing stops the optimizer from cutting off a loaded feature
         // whose movement is not limited: the load then pushes on empty space (found in phase 4: a
         // free part with a limit on one motor lost the other arm and diverged).
@@ -1276,16 +1535,54 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
             if (s.rules.fold > 1 && s.rules.foldAxis != ax)
                 out.push_back(issue(Issue::Warning, "Rotational symmetry about an axis other than the build direction conflicts with the overhang rule",
                                     "Rotating the part turns a supported side into an overhang.", {"Rotate about the build direction, or untick one rule."}, 2));
+            if (o.minThickness > 0)
+                out.push_back(issue(Issue::Tip, "Support-free printing and the minimum thickness are met only approximately together",
+                                    "Both rules hold the volume budget, but some members end slightly thinner than the minimum, mostly just above "
+                                    "the build plate (wall bracket test, 3 mm: 3.5 % of the surface under 2.5 mm, against 0.1 % without "
+                                    "the overhang rule). Each iteration also takes about 1.6 times as long as with the overhang rule alone.",
+                                    {"Read the wall-thickness report of the final part; raise the minimum a little if it matters."}, 5));
         }
     }
     if (s.massBudget > 0 && o.formulation == Formulation::MinCompliance && !(s.material.density > 0))
         out.push_back(issue(Issue::Error, "A mass budget needs the material's density", "", {"Pick a material from the list, or give the budget as a volume fraction."}, 5));
-    if (nDefl + (o.stressConstraint ? int(s.caseNames.size()) : 0) + (o.formulation == Formulation::MinCompliance ? 1 : 0) > 16)
+    if (nDefl + (stressLimited ? int(s.caseNames.size()) : 0) + (o.formulation == Formulation::MinCompliance ? 1 : 0) > 16)
         out.push_back(issue(Issue::Error, "Too many limits", "The optimizer handles at most 16 constraints (volume, stress per load case, deflection limits).",
                             {"Remove some deflection limits or load cases."}, 5));
     if (o.stressConstraint && s.material.yield > 0 && o.stressLimit > s.material.yield)
         out.push_back(issue(Issue::Warning, "The stress limit is above the yield strength", "",
                             {fmt("Use a limit below %.3g MPa, e.g. %.3g MPa for a safety factor of 2.", s.material.yield, s.material.yield / 2)}, 5));
+    return out;
+}
+
+// The features' share against the volume budget (stiffness goal). Needs only the voxel model, so the
+// CLI and the app also call it right before a run, whether or not the background check has finished
+// (improvements.md #13: a run started first and the optimizer stopped with "the keep-solid regions
+// alone exceed the volume fraction limit").
+std::vector<Issue> checkFeaturesShare(const GenerateSetup& s, const GenerateModel& m) {
+    std::vector<Issue> out;
+    double partVoxels = 0;
+    for (size_t e = 0; e < m.problem.cls.size(); ++e) if (m.problem.cls[e] != Outside) partVoxels += m.problem.fillAt(e);
+    if (s.settings.formulation == Formulation::MinCompliance && !m.problem.cls.empty()) {
+        const double frac = featuresShare(m.problem); // fill-weighted, as the optimizer counts it (#13)
+        double vf = s.settings.volfrac;
+        try { vf = effectiveSettings(s, m).volfrac; } catch (const std::exception&) {}
+        if (frac >= vf) {
+            if (s.massBudget > 0 && s.material.density > 0)
+                out.push_back(issue(Issue::Error, fmt("The features alone weigh more than the %.4g g budget", s.massBudget),
+                                    fmt("The features (always full) weigh %.4g g of %s.", frac * partVoxels * std::pow(m.problem.grid.h, 3) * s.material.density / 1000.0,
+                                        s.material.name.c_str()),
+                                    {"Raise the mass budget in step 5, or make the features smaller."}, 5));
+            else
+                out.push_back(issue(Issue::Error, fmt("The features already use %.1f %% of the envelope, more than the %.1f %% volume fraction", 100 * frac, 100 * vf),
+                                    "The volume fraction is the material budget for the whole envelope, and features are always full.",
+                                    {fmt("Raise the volume fraction in step 5 to at least %.2f.", std::ceil(100 * frac + 2) / 100), "Or enlarge the envelope margins in step 2."}, 5));
+        } else if (frac > 0.8 * vf) {
+            out.push_back(issue(Issue::Warning, fmt("The features already use %.1f %% of the %.1f %% volume fraction", 100 * frac, 100 * vf),
+                                "Little material is left to connect the features, and on the coarse first stage the features take a larger share, "
+                                "so that stage is skipped (the run takes longer).",
+                                {fmt("Raise the volume fraction in step 5 to %.2f or more.", std::ceil(100 * frac / 0.8) / 100)}, 5));
+        }
+    }
     return out;
 }
 
@@ -1388,22 +1685,7 @@ std::vector<Issue> checkGenerateFull(const GenerateSetup& s) {
     if (design == 0)
         out.push_back(issue(Issue::Error, "There is no room to generate material", "The envelope is filled by features, holes and keep-outs.",
                             {"Increase the margins in step 2, or remove keep-outs."}, 2));
-    if (s.settings.formulation == Formulation::MinCompliance && design + solid > 0) {
-        const double frac = double(solid) / double(design + solid);
-        double vf = s.settings.volfrac;
-        try { vf = effectiveSettings(s, m).volfrac; } catch (const std::exception&) {}
-        if (frac >= vf) {
-            if (s.massBudget > 0 && s.material.density > 0)
-                out.push_back(issue(Issue::Error, fmt("The features alone weigh more than the %.4g g budget", s.massBudget),
-                                    fmt("The features (always full) weigh %.4g g of %s.", double(solid) * std::pow(m.problem.grid.h, 3) * s.material.density / 1000.0,
-                                        s.material.name.c_str()),
-                                    {"Raise the mass budget in step 5, or make the features smaller."}, 5));
-            else
-                out.push_back(issue(Issue::Error, fmt("The features already use %.0f %% of the envelope, more than the %.0f %% volume fraction", 100 * frac, 100 * vf),
-                                    "The volume fraction is the material budget for the whole envelope, and features are always full.",
-                                    {fmt("Raise the volume fraction in step 5 to at least %.2f.", std::ceil(100 * frac + 2) / 100), "Or enlarge the envelope margins in step 2."}, 5));
-        }
-    }
+    for (const Issue& i : checkFeaturesShare(s, m)) out.push_back(i);
     const std::vector<FreeMotion> fm = findFreeMotions(m.problem);
     std::map<int, int> perCase;
     for (const FreeMotion& f : fm) perCase[f.loadCase]++;
@@ -1443,14 +1725,16 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
     j["format"] = "topopt-generate-1";
     j["voxel_size_mm"] = s.voxelSize;
     j["margin_mm"] = {s.margin[0], s.margin[1], s.margin[2], s.margin[3], s.margin[4], s.margin[5]};
-    j["material"] = {{"name", s.material.name}, {"E_MPa", s.material.E}, {"nu", s.material.nu}, {"yield_MPa", s.material.yield}, {"density_g_cm3", s.material.density}};
+    j["material"] = {{"name", s.material.name}, {"E_MPa", s.material.E}, {"nu", s.material.nu}, {"yield_MPa", s.material.yield}, {"density_g_cm3", s.material.density},
+                     {"yield_across_layers_MPa", s.material.yieldZ}, {"interlayer_shear_MPa", s.material.shearZ}};
     j["export_upsample"] = s.exportUpsample;
     j["smooth_iters"] = s.smoothIters;
     for (const Feature& f : s.features)
         j["features"].push_back({{"name", f.name}, {"kind", kindKey(f.kind)}, {"pos_mm", v3(f.pos)}, {"axis", v3(f.axis)}, {"angle_deg", f.angleDeg},
                                  {"hole_mm", f.holeDia}, {"boss_mm", f.bossDia}, {"height_mm", f.height}, {"circular", f.circular}, {"count", f.count},
                                  {"spacing_a_mm", f.spacingA}, {"spacing_b_mm", f.spacingB}, {"circle_mm", f.circleDia}, {"size_a_mm", f.sizeA},
-                                 {"size_b_mm", f.sizeB}, {"end_mm", v3(f.end)}, {"keep_clear", f.keepClear}});
+                                 {"size_b_mm", f.sizeB}, {"end_mm", v3(f.end)}, {"keep_clear", f.keepClear},
+                                 {"head_side", f.headSide}, {"head_dia_mm", f.headDia}, {"head_clear_mm", f.headClear}, {"shank_clear_mm", f.shankClear}});
     for (const KeepOut& k : s.keepOuts)
         j["keep_outs"].push_back({{"name", k.name}, {"kind", k.kind == KeepOutKind::Box ? "box" : k.kind == KeepOutKind::Cylinder ? "cylinder" : "sphere"},
                                   {"pos_mm", v3(k.pos)}, {"axis", v3(k.axis)}, {"angle_deg", k.angleDeg}, {"size_a_mm", k.sizeA}, {"size_b_mm", k.sizeB}, {"size_c_mm", k.sizeC}});
@@ -1475,7 +1759,7 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
         j["masses"].push_back({{"name", m.name}, {"feature", m.feature}, {"mass_g", m.grams}, {"offset_mm", v3(m.offset)}});
     const OptSettings& o = s.settings;
     j["settings"] = {{"volfrac", o.volfrac}, {"rmin_mm", o.rmin}, {"max_iter", o.maxIter}, {"stress_constraint", o.stressConstraint},
-                     {"stress_limit_MPa", o.stressLimit}, {"formulation", o.formulation == Formulation::MinVolume ? "min_volume" : "min_compliance"},
+                     {"stress_limit_MPa", o.stressLimit}, {"safety_factor", o.safetyFactor}, {"formulation", o.formulation == Formulation::MinVolume ? "min_volume" : "min_compliance"},
                      {"compliance_limit_Nmm", o.complianceLimit}, {"overhang_dir", o.overhangDir}, {"robust", o.robust}, {"min_thickness_mm", o.minThickness}, {"coarse_to_fine", o.coarseToFine}};
     std::ofstream f(path);
     if (!f) throw std::runtime_error("cannot write " + path);
@@ -1495,6 +1779,7 @@ GenerateSetup loadGenerate(const std::string& path) {
         s.material.name = m.value("name", "custom");
         s.material.E = m.value("E_MPa", 2000.0); s.material.nu = m.value("nu", 0.3);
         s.material.yield = m.value("yield_MPa", 0.0); s.material.density = m.value("density_g_cm3", 0.0);
+        s.material.yieldZ = m.value("yield_across_layers_MPa", 0.0); s.material.shearZ = m.value("interlayer_shear_MPa", 0.0);
     }
     s.exportUpsample = j.value("export_upsample", s.exportUpsample);
     s.smoothIters = j.value("smooth_iters", s.smoothIters);
@@ -1511,6 +1796,10 @@ GenerateSetup loadGenerate(const std::string& path) {
             f.spacingA = jf.value("spacing_a_mm", f.spacingA); f.spacingB = jf.value("spacing_b_mm", f.spacingB); f.circleDia = jf.value("circle_mm", f.circleDia);
             f.sizeA = jf.value("size_a_mm", f.sizeA); f.sizeB = jf.value("size_b_mm", f.sizeB);
             f.keepClear = jf.value("keep_clear", true);
+            f.headSide = std::clamp(jf.value("head_side", 0), -1, 1);
+            f.headDia = jf.value("head_dia_mm", 0.0);
+            f.headClear = jf.value("head_clear_mm", 15.0);
+            f.shankClear = jf.value("shank_clear_mm", 10.0);
             s.features.push_back(f);
         }
     if (j.contains("keep_outs"))
@@ -1586,6 +1875,7 @@ GenerateSetup loadGenerate(const std::string& path) {
         s.settings.maxIter = o.value("max_iter", s.settings.maxIter);
         s.settings.stressConstraint = o.value("stress_constraint", false);
         s.settings.stressLimit = o.value("stress_limit_MPa", 0.0);
+        s.settings.safetyFactor = o.value("safety_factor", 0.0);
         s.settings.formulation = o.value("formulation", std::string("min_compliance")) == "min_volume" ? Formulation::MinVolume : Formulation::MinCompliance;
         s.settings.complianceLimit = o.value("compliance_limit_Nmm", 0.0);
         s.settings.overhangDir = o.value("overhang_dir", -1);

@@ -15,6 +15,8 @@
 //  5. Support-free printing end to end (example bracket, build +Z and -Z): with the filter at
 //     most 1 % of the solid design voxels of the printed design (density >= 0.5) lack support
 //     (none of the five voxels below is solid); without it the share is reported.
+//     ADDED (improvements.md #12, fixed before running): with the filter, the post-run analysis of
+//     the printable field gives the optimizer's compliance within 1 %.
 //  6. Minimum member size end to end (example bracket, h = 1 mm, minimum 3 mm): local thickness
 //     of the nominal design's members (inscribed-sphere diameter, measured on voxel centres,
 //     away from features, holes and the envelope by more than 2 voxels): 1st percentile >=
@@ -321,6 +323,13 @@ int main(int argc, char** argv) {
                 char msg[96];
                 std::snprintf(msg, sizeof msg, "build %s: unsupported share with the filter", dir == 4 ? "+Z" : "-Z");
                 tt::checkBelow(sh, 0.01, msg);
+                // ADDED (improvements.md #12): the post-run analysis of the final physical density must
+                // reproduce the optimizer's compliance (it used to apply the overhang filter again).
+                const gpu::Analysis an = gpu::analyzeDensity(m.problem, s.settings, std::vector<float>(phys.begin(), phys.end()), opt.penal());
+                const double cw = an.objective;
+                std::printf("    analysis of the field: weighted compliance %.4g N mm (optimizer %.4g)\n", cw, ev.objective);
+                std::snprintf(msg, sizeof msg, "build %s: analysis of the printable field = optimizer compliance", dir == 4 ? "+Z" : "-Z");
+                tt::checkRel(cw, ev.objective, 0.01, msg);
             }
         }
     }

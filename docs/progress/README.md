@@ -11,6 +11,8 @@ One page per phase, with a short recap and screenshots of the app.
 - [No floating material, 2 mm minimum thickness](../THICKNESS_PLAN.md) (plan, decisions and status; numbers in MILESTONES)
 - [Full 3D test: bracket with holes in three directions, with analysis and next steps](bracket-3d-test.md)
 - [The 3D bracket at 2 / 4 / 6 / 8 % volume: STL files, all views, strength, FDM and infill](bracket-3d-volume-study.md)
+- [About 4x faster runs, corrected safety factors, lightest part with a required safety factor](speed-and-strength.md)
+- [Tutorial for people: design a NEMA 17 motor mount step by step](../TUTORIAL.md), the [manual for AI agents](../LLM_MANUAL.md), and [how it works (interview explainer)](../HOW_IT_WORKS.md)
 
 **Overnight summary (phases 3-7)**: all seven phases of the plan are in.
 Everything is validated against independent references with tolerances

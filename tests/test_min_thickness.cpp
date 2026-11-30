@@ -5,6 +5,8 @@
 //  2. Full chain (CPU double reference): dg/dx vs FD (step-size study) best within 1e-5, error
 //     falls >= 30x from 1e-2 to 1e-3 or is < 1e-6 there; GPU vs CPU: g within 1e-3 (float
 //     fields), gradient rel. L2 1e-3.
+//     ADDED (improvements.md #11, same tolerances, fixed before running): the same with the overhang
+//     filter (build +Z), where the rule applies to the printed density filtered again (THEORY 17.22).
 //  3. End to end, example bracket, 2 mm minimum, voxels 2/3 mm (a third of the minimum),
 //     export at 1/3 mm: the constraint is met at the end (g <= 1.05 eps); the export is one
 //     piece; at most 0.1 % of the generated surface is thinner than 2 mm minus one export step
@@ -30,6 +32,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <string>
 
 using namespace topopt;
 
@@ -69,7 +72,8 @@ int main() {
     }
 
     std::printf("2. Full chain\n");
-    {
+    for (int oh : {-1, 4}) {
+        const std::string tag = oh < 0 ? "" : " (overhang filter)";
         Problem p;
         p.grid.nx = 10; p.grid.ny = 6; p.grid.nz = 6; p.grid.h = 0.5;
         p.material = Material{"test", 2000.0, 0.3, 0.0};
@@ -83,7 +87,7 @@ int main() {
         for (int k = 0; k <= g.nz; ++k) for (int j = 0; j <= g.ny; ++j) a.fixed[g.node(0, j, k)] = FixAll;
         for (int j = 0; j <= g.ny; ++j) a.load.emplace_back(uint32_t(3 * g.node(g.nx, j, 0) + 2), -1.0);
         p.cases = {a};
-        OptSettings s; s.rmin = 1.0; s.minThickness = 1.0; s.solverRtol = 1e-7;
+        OptSettings s; s.rmin = 1.0; s.minThickness = 1.0; s.solverRtol = 1e-7; s.overhangDir = oh;
         p.filterNormR = s.rmin / g.h;
         p.filterNorm = paddedFilterNorm(g, p.cls, p.filterNormR, -1, 0, 0);
         std::mt19937 rng(5);
@@ -109,16 +113,16 @@ int main() {
             }
             err[k] = worst; best = std::min(best, worst);
         }
-        std::printf("  g = %.6e; FD errors by step: %.1e %.1e %.1e %.1e %.1e\n", ref.lengthG, err[0], err[1], err[2], err[3], err[4]);
-        tt::checkBelow(best, 1e-5, "CPU: dg/dx vs FD");
-        tt::checkTrue(err[0] / err[1] >= 30.0 || err[1] < 1e-6, "CPU: FD error falls >= 30x from 1e-2 to 1e-3, or is < 1e-6 there");
+        std::printf("  %s g = %.6e; FD errors by step: %.1e %.1e %.1e %.1e %.1e\n", oh < 0 ? "no overhang filter:" : "overhang filter:", ref.lengthG, err[0], err[1], err[2], err[3], err[4]);
+        tt::checkBelow(best, 1e-5, (std::string("CPU: dg/dx vs FD") + tag).c_str());
+        tt::checkTrue(err[0] / err[1] >= 30.0 || err[1] < 1e-6, (std::string("CPU: FD error falls >= 30x from 1e-2 to 1e-3, or is < 1e-6 there") + tag).c_str());
         gpu::Pipeline pipe(p, s);
         pipe.setDesign(std::vector<gpu::real>(x.begin(), x.end()));
         const gpu::EvalResult r = pipe.evaluate(penal, beta, true);
         double num = 0, den = 0;
         for (size_t e : design) { num += (r.dLength[e] - ref.dLength[e]) * (r.dLength[e] - ref.dLength[e]); den += ref.dLength[e] * ref.dLength[e]; }
-        tt::checkRel(r.lengthG, ref.lengthG, 1e-3, "GPU g vs CPU");
-        tt::checkBelow(std::sqrt(num / den), 1e-3, "GPU dg/dx vs CPU, rel. L2");
+        tt::checkRel(r.lengthG, ref.lengthG, 1e-3, (std::string("GPU g vs CPU") + tag).c_str());
+        tt::checkBelow(std::sqrt(num / den), 1e-3, (std::string("GPU dg/dx vs CPU, rel. L2") + tag).c_str());
     }
 
     std::printf("3. End to end: example bracket, 2 mm minimum\n");

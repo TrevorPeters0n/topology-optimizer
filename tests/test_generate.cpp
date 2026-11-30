@@ -47,6 +47,13 @@
 //     threshold is now a REGRESSION GUARD set from that measurement (ratio
 //     <= 0.85), and the measured gain is what docs/MILESTONES.md reports.
 //  5. Project file round trip: features, keep-outs, loads, settings equal.
+//     ADDED (improvements.md #5, fixed before running): the per-hole clear zone. A hole mount
+//     (hole 5, boss 12, height 8, axis Z) with head on +Z, head room 15, shank 10, head diameter 0
+//     (= 10): void on the axis through the boss, 14 mm above the boss face and 9 mm below the
+//     other face; not void 16 mm above or 11 mm below; at radius 4.5 void 1 mm above the head-side
+//     face, not 1 mm below the other face; with head on -Z mirrored; whole axis: void 50 mm away
+//     both ways. The fields survive saving and loading. On the example bracket, clearing only the
+//     bolt's room leaves more design voxels than the whole axis.
 //  6. Checks: the example bracket passes (quick and full); without supports,
 //     with only Z fixed, and without a load it fails with the matching message;
 //     a bolt path through another feature's boss gives a warning.
@@ -247,6 +254,37 @@ int main() {
         std::printf("  2x resolution + 10 Taubin passes: radius %.3f +- %.3f mm, normals off by %.1f deg (true radius 3)\n", m2, sd2, a2);
         tt::checkBelow(a2 / a1, 0.85, "normal deviation ratio (smoothed / plain), regression guard");
         tt::checkRel(m2, R, 0.03, "smoothed mean radius vs 3 mm");
+    }
+
+    std::printf("5a. Bolt-path clear zone per hole\n");
+    {
+        Feature f;
+        f.kind = FeatureKind::HoleMount; f.holeDia = 5; f.bossDia = 12; f.height = 8; f.keepClear = true;
+        f.headSide = 1; f.headDia = 0; f.headClear = 15; f.shankClear = 10;
+        auto voidAt = [&](const Feature& ff, double r, double z) { const double p[3] = {r, 0, z}; return featureVoidSdf(ff, p) < 0; };
+        bool ok = voidAt(f, 0, 0) && voidAt(f, 0, 4 + 14) && voidAt(f, 0, -4 - 9) && !voidAt(f, 0, 4 + 16) && !voidAt(f, 0, -4 - 11) &&
+                  voidAt(f, 4.5, 4 + 1) && !voidAt(f, 4.5, -4 - 1);
+        tt::checkTrue(ok, "head on +Z: bore, head room and shank cleared, nothing beyond");
+        Feature m = f; m.headSide = -1;
+        ok = voidAt(m, 0, -4 - 14) && voidAt(m, 0, 4 + 9) && !voidAt(m, 0, -4 - 16) && !voidAt(m, 0, 4 + 11) && voidAt(m, 4.5, -4 - 1) && !voidAt(m, 4.5, 4 + 1);
+        tt::checkTrue(ok, "head on -Z: mirrored");
+        Feature w = f; w.headSide = 0;
+        tt::checkTrue(voidAt(w, 0, 50) && voidAt(w, 0, -50) && !voidAt(w, 4.5, 5), "whole axis: cleared both ways, hole diameter only");
+        GenerateSetup gs = exampleBracket();
+        for (Feature& q : gs.features) if (q.kind == FeatureKind::HoleMount || q.kind == FeatureKind::BoltPattern) { q.headSide = 1; q.headDia = 9; q.headClear = 12; q.shankClear = 6; }
+        saveGenerate("test_generate_clear.json", gs);
+        const GenerateSetup rl = loadGenerate("test_generate_clear.json");
+        std::remove("test_generate_clear.json");
+        bool same = true;
+        for (size_t q = 0; q < gs.features.size(); ++q)
+            same = same && rl.features[q].headSide == gs.features[q].headSide && rl.features[q].headDia == gs.features[q].headDia &&
+                   rl.features[q].headClear == gs.features[q].headClear && rl.features[q].shankClear == gs.features[q].shankClear;
+        tt::checkTrue(same, "clear-zone fields survive saving and loading");
+        auto designVoxels = [](const GenerateSetup& g) { size_t n = 0; for (uint8_t c : buildGenerated(g).problem.cls) n += c == Design; return n; };
+        GenerateSetup whole = exampleBracket();
+        const size_t nWhole = designVoxels(whole), nBolt = designVoxels(gs);
+        std::printf("  example bracket: %zu design voxels with the whole axis cleared, %zu with the bolt's room only\n", nWhole, nBolt);
+        tt::checkTrue(nBolt > nWhole, "bolt's room only leaves more design voxels");
     }
 
     std::printf("5. Project file round trip\n");

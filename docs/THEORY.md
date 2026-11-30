@@ -912,7 +912,7 @@ safety factor from it, and the same peak with keep-solid voxels left out.
   shapes the design; the final-part analysis judges it.
 - Everything in section 8.3 about the material model still applies.
 
-### 12.5 The safety factor is taken away from supports and loads
+### 12.6 The safety factor is taken away from supports and loads
 
 A support in this program holds its nodes rigidly, and a load is spread over
 a feature's interface nodes. A wall bolt, for example, holds its whole hole
@@ -948,6 +948,84 @@ Validation (`tests/test_stress_away.cpp`), on a cantilever 60 x 6 x 6 mm
 
 A clamped edge turned out to be only a weak singularity at this resolution
 (+1.6 %), unlike the bolt-hole hold of the bracket (+22 % in the 12 % part).
+
+### 12.7 Strength that depends on the print orientation (`layerStrength` in `src/gpu/analysis.cpp`)
+
+An FDM print is weaker across its layers than along them: the bond between
+layers fails first when it is pulled apart or sheared. So the same part can
+pass printed one way and fail printed another (improvements.md #10).
+
+**Material.** Stiffness stays isotropic (the solve is unchanged). Strength
+has three values:
+
+| value | meaning | layer-aware PLA in the library |
+|---|---|---|
+| `yield` | along the layers (von Mises) | 50 MPa |
+| `yieldZ` | tensile, pulling layers apart | 25 MPa |
+| `shearZ` | shear of the bond between layers | 0, i.e. `yieldZ`/sqrt 3 = 14.4 MPa |
+
+With `yieldZ` = 0 the material is isotropic and nothing below runs.
+
+**Criterion.** The final-part analysis keeps the full stress tensor σ of every
+voxel (centroid strain, as the von Mises kernel). For layers normal to the
+build direction n:
+
+- normal stress across the layers: σn = n·σ·n;
+- shear on the layer plane: τ = |σ·n − σn n|;
+- failure index f = max( σvM / yield, sqrt( (max(σn, 0)/yieldZ)² + (τ/shearZ)² ) ).
+
+Pressure across the layers does not open them, hence max(σn, 0). The index is
+linear in the load, so the safety factor is 1/f. This is the quadratic
+(Tsai-Hill type) interaction commonly used for the interlayer bond. In-layer
+strength is taken as isotropic in the layer plane: a ±45° raster is not
+modelled.
+
+**Surface value.** The equivalent stress yield · f is extrapolated to the
+surface like the von Mises stress (12.3), away from supports and loads
+(12.6). The closest-point queries are shared by all directions
+(`surfacePeakStressMulti`).
+
+**Directions.** The 26 build directions of the orientation scoring (17.19)
+give 13 different layer orientations, since opposite directions share the
+layers. All 13 are checked; each scored orientation gets the factor of its
+layers.
+
+**Suggestion.** In support order, the suggestion is the first orientation
+whose safety factor reaches the required one (the setup's required safety
+factor, else the warning limit, default 2). If none does, it is the strongest.
+A design made printable without supports for one direction (`overhang_dir`)
+is printed that way, and its factor is reported.
+
+**Which number is acted on.** With a layer-aware material, the final part's
+safety factor (warning, JSON `final_part.min_safety_factor`, and the volume
+search of 13.1) is the one in the suggested orientation. The table's von
+Mises value is still shown, as "along the layers only".
+
+**Validation** (`tests/test_layer_strength.cpp`, tolerances set before
+running). A 60 x 10 x 10 mm bar on rollers, with an exactly uniform 10 MPa
+traction:
+
+- All nine analytic equivalent stresses (pull and push, layers normal to X,
+  Z, X+Z, X+Y+Z, Y+Z) are within 3e-5, the limit being 5e-3. Examples: pull
+  across the layers 20 MPa; bond shear under 45° compression 17.32 MPa.
+  The governing mode is right in each.
+- The tensor reproduces the GPU's von Mises within 1.5e-7.
+- With the layer strengths set very high, every direction gives the
+  isotropic peak (3e-8), also in bending.
+
+**Wall bracket** (15 %, 3 mm minimum), re-checked with
+`topopt_cli check ... --material "PLA (FDM, layer-aware)"`:
+
+| orientation | support needed | safety factor | limited by |
+|---|---:|---:|---|
+| +X (lying on its wall plate), suggested | 1.8 % | 3.63 | layers pulled apart |
+| −Y (on its side), strongest | 33 % | 7.04 | — |
+| along the layers only | | 7.77 | |
+
+The old "PLA (FDM, across layers)" entry (25 MPa in every direction) gives
+3.89. It is not on the safe side for every orientation: the interlayer
+criterion also counts tension that von Mises ignores (e.g. near-hydrostatic
+tension).
 
 ---
 
@@ -988,6 +1066,54 @@ damped adaptive normalization of 11.3 is used unchanged. The objective-plateau
 stopping test watches the volume instead of the compliance.
 
 ---
+
+### 13.1 A required safety factor for generated parts
+
+Setting: `safety_factor` S (app: "required safety factor"). The final part's
+safety factor is the yield strength over the peak stress away from supports
+and loads (section 12.6). Two ways to reach S:
+
+**Stiffness goal: search the volume fraction (recommended).** Each run is an
+ordinary stiffness run at a trial volume fraction, with the fast defaults,
+judged by its final part. The next trial comes from `nextSearchVolume`
+(`generate.cpp`):
+
+1. Until the target is bracketed, the safety factor is extrapolated as
+   volume^0.6 (the 3D bracket's trend from 4 to 12 %), aiming 3 % above S.
+2. After that, log-log interpolation between the heaviest failing and the
+   lightest passing trial.
+3. The search stops when a trial passes (>= 0.98 S) within 8 % above S, or
+   when the bracket is narrower than 5 %. The lightest passing trial is the
+   result.
+
+Tests and results:
+
+- `tests/test_volume_search.cpp` on synthetic curves: a power law and a line
+  each take 3 runs, ending 9 % and 13 % above the exact volume; an
+  unreachable target stops after 5 runs.
+- 3D bracket, S = 2: 12 % -> SF 6.76, 4 % -> 3.60, 1.58 % -> 1.49,
+  2.16 % -> 2.39, 1.92 % -> 2.00. Five runs, 11.4 g. Below 2 % the safety
+  factor falls faster than the power law, as members approach the 2 mm
+  minimum.
+
+**Minimum volume with a stress limit yield / S.** If the final part misses S
+by more than 2 %, the run is repeated with the limit scaled by the measured
+ratio, starting from the design found (at most twice).
+
+- On the 3D bracket it reached SF 1.98 with 11.9 g, but in about 45 minutes
+  of compute, against ~40 for the five search runs.
+- It ended in a worse local optimum than the stiffness design: the 2 %
+  stiffness part weighs the same and has SF 2.36.
+
+Three fixes were needed to make minimum volume work with the 2 mm rule and
+coarse-to-fine:
+
+- the thickness constraint only from beta = 8 (on a grey design it agrees
+  with minimum volume to delete material and overrides the stress limit);
+- the hand-over to the fine grid at beta = 4, not 8;
+- no floating-material removal in the coarse stage.
+
+The volume-creep stop: < 1 % over 20 iterations.
 
 ## 14. Partial-volume voxels in the optimizer (`Problem::fill`, kernels, `chain_ref.cpp`)
 
@@ -1502,3 +1628,139 @@ fields are reproduced to 5e-8 on a finer, shifted grid
   moves most and small sensitivity errors matter least. The later iterations
   and every analysis after the run use 1e-5. Whether the result is unchanged
   is measured on the speed benchmark (docs/SPEEDUP_OPTIONS.md), not assumed.
+
+### 17.22 Minimum thickness together with support-free printing
+
+With the overhang filter (17.11) the part that is built is the printed
+density xi = AM(H(rho~)), not the blueprint H(rho~). The length-scale
+constraint (17.17) was evaluated on the blueprint's filtered density rho~.
+Where the overhang filter caps a voxel (printed = smooth-min(blueprint,
+support below)), blueprint material changes neither the printed volume nor
+the stiffness, so the constraint could be met by thickening the blueprint
+there for free. Once the material below grew, that material became supported
+and was printed. On the printable wall bracket (15 %, 3 mm minimum) the volume
+ended at 0.233 against the 0.15 limit (docs/progress/improvements.md #11).
+
+The rule is now applied to what is printed. The printed density is filtered
+again with the same filter, rho^ = F(xi), and the constraint is evaluated on
+rho^:
+
+    g = g_Zhou(rho^),   dg/dx = F^T P'(rho~) AM^T F^T dg/drho^
+
+This is the same chain as for the compliance, with one more filter
+transpose. Without the overhang filter nothing changes.
+
+The calibration still holds. A printed slab exactly one minimum thickness
+thick, filtered by the conic filter of radius R = minimum, has the ridge value
+13/16 = 0.81 at its centre, so it passes eta_e = 0.75. It fails at about 0.9x
+the minimum. The gradient is checked against finite differences
+(test_min_thickness part 2).
+
+The constraint is switched on at beta >= 8 when both rules are on, as for
+minimum volume. From beta = 1, MMA traded the volume limit for the rule while
+the design was still grey (volume 0.160).
+
+Measured on the wall bracket (15 %, 3 mm minimum, 1 mm voxels):
+
+| variant | volume | g (limit 1e-6) | surface under 2.5 mm |
+|---|---|---|---|
+| overhang rule only | 0.1501 | - | - |
+| thickness rule only | 0.1500 | 1.0e-6 | 0.14 % |
+| both, rule on the blueprint (before) | 0.233 | 1.5e-6 | 0.42 % |
+| both, rule on the printed density, beta >= 8 (now) | 0.1503 | 2.3e-6 | 3.5 % |
+
+Rejected variants:
+
+- the rule on the blueprint with beta >= 8: volume 0.166;
+- charging the volume on the blueprint: volume 0.273, g 2.9e-4;
+- no stop while g > 1.05 eps: g stayed at 2.3e-6 for 170 more iterations.
+
+**What is left.** The rest of g sits mostly in the layers just above the
+build plate:
+
+- At the plate face, the filtered density of a member's foot is about 0.5,
+  because the padded normalisation (17.16) counts empty space beyond the face.
+- The overhang filter's smooth maximum lets the printed density recover by
+  only ~4 % per layer (5^(1/Q) for five equal values).
+- So a grey foot greys out the next ~6 layers of every member standing on
+  the plate.
+
+The setup check says so as a tip.
+
+### 17.23 Export surface: terraces and seams
+
+Two artefacts of the export (docs/progress/improvements.md #4), measured by
+test_export_quality on a shallow (~5 degree) plate through a boss:
+
+**Terraces.**
+
+- A shallow surface of a voxel design is a staircase: a 5 degree slope steps
+  one voxel every ~11 voxels, and the filter leaves a ripple of ~0.2 voxel.
+- Taubin smoothing keeps such long waves by design: its pass band
+  (k_pb = 1/lambda + 1/mu ~ 0.11) holds every wavelength longer than ~19
+  mesh edges.
+- Constrained smoothing removes them, as in constrained surface nets:
+  - plain Laplacian passes (100 x detail^2);
+  - no vertex moves more than half a voxel, the resolution of the voxel
+    design itself;
+  - only where the surface is flat, by two tests together:
+    - its vertex normal is within 5 degrees of its neighbours' (none
+      beyond 10);
+    - the density field's isosurface curvature kappa = div(grad rho / |grad
+      rho|), computed on the voxel grid and averaged (signed, weighted by
+      |grad rho|) over +-2 voxels, is below 0.2 per voxel (none above 0.3).
+- The curvature average tells terraces from members. A terrace step's
+  convex edge and concave foot cancel; a member of radius r keeps 1/r. So
+  members under ~3.3 voxels in radius are left alone.
+- Each test alone failed:
+  - the normal test let a 6 mm rod shrink 8 % (test_generate part 4);
+  - the curvature test alone, or a tighter curvature limit, let the plate
+    drift +2.0-2.7 % in volume where partly weighted vertices border fully
+    smoothed ones.
+
+**Seams.**
+
+- Where a generated member meets a boss, the field was max(density,
+  feature ramp). That max creases at an angle to the sampling grid, and the
+  isosurface rendered the crease as a zigzag.
+- A polynomial smooth max (blend width 0.5 in density) makes a small fillet
+  instead. At 0.25 the fillet is smaller than the sampling step and stays
+  jagged.
+- The fillet band is no longer pinned during smoothing.
+- Away from features the smooth max leaves the 0.5 level unchanged. Holes,
+  clear zones and keep-outs stay sharp.
+
+**Result** (baseline -> now):
+
+| measure | baseline | now |
+|---|---|---|
+| plate normals, RMS | 10.1 deg | 1.5 deg |
+| plate height, RMS | 0.22 mm | 0.04 mm |
+| seam roughness (95th percentile of the umbrella Laplacian / edge) | 0.60 | 0.17 |
+| volume | | +0.3 % |
+| 3 mm rod volume | | +0.8 % |
+
+On the wall bracket with a 3 mm minimum:
+
+| measure | before | now |
+|---|---|---|
+| export volume vs field | +1.70 % | +1.26 % |
+| safety factor | 7.17 | 7.77 |
+| surface under 2.5 mm | 0.14 % | 0.32 % |
+
+### 17.24 Bolt-path clear zone per hole
+
+`keep_clear` on a hole used to clear a hole-diameter cylinder along the whole
+axis, both ways. A skewed hole through a shell then cut a long slot where no
+bolt goes.
+
+Per hole, `head_side` (+1 / -1) now clears only the bolt's own room:
+
+- the bore through the boss;
+- on the head side, a cylinder of `head_dia_mm` (default twice the hole)
+  reaching `head_clear_mm` beyond the boss face (head plus tool);
+- on the other side, the shank at hole diameter reaching `shank_clear_mm`
+  (the thread into the mating part, or a nut).
+
+`head_side` 0 keeps the old behaviour, which is also the default, so existing
+setups are unchanged.

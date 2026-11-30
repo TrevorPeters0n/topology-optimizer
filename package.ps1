@@ -53,6 +53,8 @@ Copy-Item (Join-Path $root 'samples\*') $samples -Force
 $docs = Join-Path $dest 'docs'
 New-Item -ItemType Directory -Force $docs | Out-Null
 Copy-Item (Join-Path $root 'docs\*.md') $docs -Force
+# The tutorial's screenshots (docs/TUTORIAL.md links to tutorial/img/...).
+if (Test-Path (Join-Path $root 'docs\tutorial')) { Copy-Item (Join-Path $root 'docs\tutorial') $docs -Recurse -Force }
 Copy-Item (Join-Path $root 'src\app\app.ico') $dest -Force
 
 # Shortcuts. The working folder is the samples folder, so file dialogs start next to the sample part.

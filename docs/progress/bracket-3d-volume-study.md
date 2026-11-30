@@ -103,7 +103,7 @@ squares are the bolt bosses.
 > wrong.** They, and the "away from the bosses" column, were set by the
 > stress on the M4 hole wall of the upper wall bolt, at 2.2 mm from its axis.
 > The model holds that wall rigidly, which makes the stress there a
-> singularity of the model, not a material stress (THEORY 12.5). The
+> singularity of the model, not a material stress (THEORY 12.6). The
 > "outside keep-solid" filter did not catch it, because the hole voxels that
 > the exact hole surface partly fills are not feature voxels.
 >

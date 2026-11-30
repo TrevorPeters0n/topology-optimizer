@@ -8,6 +8,7 @@
 //              [--result-view density|stress|disp|sf] [--export <out.stl>]
 //              [--save-project <file.topopt.json>] [--size <w> <h>]
 //              [--screenshot <out.ppm>] [--shot-iter <n>]
+//              [--select-feature n] [--select-keepout n] [--active-case n] [--focus-step n] [--hide-ui]
 // --screenshot renders, writes the image and exits; with --run it waits until
 // <n> iterations are done (or the run has finished). --click / --ctrl-click
 // feed framebuffer pixel positions through the same picking code as the mouse.
@@ -65,6 +66,10 @@ namespace {
 
 // ---------------------------------------------------------------- look
 ImFont* gBold = nullptr;   // semibold UI font (titles); nullptr = default font
+// Scripting (--focus-step N, documentation screenshots): only the step panel whose title starts
+// with "N." is open (0 = the "Ready to run?" checklist); -1 = normal behaviour.
+int gFocusStep = -1;
+bool gScrollToExport = false; // scripting: scroll the Optimize panel to the export section
 float gScale = 1.0f;       // monitor content scale (DPI)
 
 namespace col {
@@ -84,7 +89,7 @@ struct IterRow { int iter; double objective, volume, change, penal, beta, second
 // code does not depend on the GPU headers).
 struct CaseRow { std::string name; bool enabled = false; double compliance = 0, maxVM = 0, p999 = 0, maxDisp = 0, sf = 0; bool converged = true;
                  std::vector<double> defl; std::vector<std::string> deflName; std::vector<double> deflLimit; };
-// surface: peak away from supports and loads (THEORY 12.5), sf based on it; atSupports: the peak
+// surface: peak away from supports and loads (THEORY 12.6), sf based on it; atSupports: the peak
 // including the voxels next to supports and loads (a singularity of the model).
 struct VerifyRow { std::string name; double compliancePct = 0, stressPct = 0, p999Pct = 0, surface = 0, sf = 0, atSupports = 0; std::vector<double> defl; };
 
@@ -104,6 +109,7 @@ struct Runner {
     Problem prob;
     OptSettings set;
     std::shared_ptr<CoarseStage> coarse;    // coarse-to-fine: run this stage first (THEORY 17.20)
+    std::shared_ptr<GenerateSetup> searchSetup; // set: search the volume fraction for set.safetyFactor
     double penal = 3.0, beta = 0.0;
     std::vector<float> rhoPhys, rhoFilt;    // final fields
     TriMesh partMesh;                       // original geometry (empty if unknown)
@@ -117,7 +123,10 @@ struct Runner {
     std::string exportedPath;
     size_t exportTriangles = 0, exportOpenEdges = 0;
     double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
+    double exportMinSFAlong = 0;  // layer-aware material: the safety factor along the layers only (exportMinSF is per orientation)
     std::vector<BuildOrientation> orientations; // print orientations, best first (THEORY 17.19)
+    size_t orientSuggested = 0;   // index into orientations
+    bool orientFixed = false;     // the design was made printable for that direction
     std::vector<VerifyRow> verifyRows;
     std::vector<std::vector<float>> finalVonMises, finalDispMag; // fields of the final-part model, for the views
 #ifdef TOPOPT_APP_GPU
@@ -160,12 +169,12 @@ struct Runner {
         });
     }
 
-    void startOptimize(Problem p, OptSettings o, int every, std::shared_ptr<CoarseStage> c = nullptr) {
+    void startOptimize(Problem p, OptSettings o, int every, std::shared_ptr<CoarseStage> c = nullptr, std::shared_ptr<GenerateSetup> search = nullptr) {
         {
             std::lock_guard<std::mutex> lk(mu);
             hist.clear(); rho.clear(); rhoDirty = false; finished = false; error.clear(); stopReason.clear(); note.clear();
             previewEvery = std::max(1, every);
-            prob = std::move(p); set = o; coarse = std::move(c);
+            prob = std::move(p); set = o; coarse = std::move(c); searchSetup = std::move(search);
             phase = coarse ? "Optimizing (coarse voxels)" : "Optimizing";
         }
         launch([this] { optimize(); });
@@ -197,8 +206,56 @@ struct Runner {
 
 #ifdef TOPOPT_APP_GPU
     void optimize() {
-        Problem p; OptSettings o; std::shared_ptr<CoarseStage> cs;
-        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; cs = coarse; }
+        Problem p; OptSettings o; std::shared_ptr<CoarseStage> cs; std::shared_ptr<GenerateSetup> gsu;
+        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; cs = coarse; gsu = searchSetup; }
+        if (gsu && o.safetyFactor > 0 && o.formulation == Formulation::MinCompliance) search(p, o, *gsu);
+        else optimizeOnce(p, o, cs);
+        std::lock_guard<std::mutex> lk(mu);
+        finished = true;
+    }
+
+    // Lightest part with a required safety factor, stiffness goal: the volume fraction is searched,
+    // each run judged by its final part's safety factor (same method as topopt_cli generate).
+    void search(const Problem& p, const OptSettings& base, const GenerateSetup& gs) {
+        const double S = base.safetyFactor;
+        const double minFrac = featuresShare(p); // fill-weighted, as the optimizer counts it
+        GenerateModel fineModel;
+        fineModel.problem = p;
+        std::vector<SearchTrial> trials;
+        double v = std::clamp(base.volfrac, minFrac * 1.5 + 0.005, 0.6), bestV = -1;
+        auto runAt = [&](double vol) {
+            OptSettings o = base;
+            o.volfrac = vol;
+            std::shared_ptr<CoarseStage> cs;
+            if (o.coarseToFine) {
+                cs = std::make_shared<CoarseStage>();
+                if (!prepareCoarseStage(gs, fineModel, o, *cs, 8, kCoarseToFineMinVoxels)) cs.reset();
+            }
+            { std::lock_guard<std::mutex> lk(mu); hist.clear(); set = o; }
+            optimizeOnce(p, o, cs);
+            std::lock_guard<std::mutex> lk(mu);
+            return exportMinSF;
+        };
+        for (int k = 0; k < 7 && !stop; ++k) {
+            { std::lock_guard<std::mutex> lk(mu); char b[160]; std::snprintf(b, sizeof(b), "Search run %d: volume fraction %.4f\n", k + 1, v); note += b; }
+            const double sf = runAt(v);
+            trials.push_back({v, sf});
+            { std::lock_guard<std::mutex> lk(mu); char b[160]; std::snprintf(b, sizeof(b), "  -> final-part safety factor %.3g (required %.3g)\n", sf, S); note += b; }
+            if (sf >= 0.98 * S && (bestV < 0 || v < bestV)) bestV = v;
+            const double next = nextSearchVolume(trials, S, minFrac * 1.2 + 0.002, 0.6);
+            if (next < 0) break;
+            v = next;
+        }
+        if (stop) return;
+        if (bestV < 0) { std::lock_guard<std::mutex> lk(mu); note += "No run reached the required safety factor.\n"; return; }
+        if (std::abs(trials.back().volfrac - bestV) > 1e-12) runAt(bestV); // show the lightest passing part
+        std::lock_guard<std::mutex> lk(mu);
+        char b[160];
+        std::snprintf(b, sizeof(b), "Lightest part with safety factor >= %.3g: volume fraction %.4f.\n", S, bestV);
+        note += b;
+    }
+
+    void optimizeOnce(Problem p, OptSettings o, std::shared_ptr<CoarseStage> cs) {
         std::vector<float> phys, filt;
         double pen = 3, bet = 0;
         std::string reason;
@@ -247,41 +304,65 @@ struct Runner {
             std::lock_guard<std::mutex> lk(mu);
             phase = "Optimizing";
         }
-        {
-            gpu::Optimizer opt(p, o, init.get()); // scoped: its GPU buffers are released before the analysis allocates
-            { std::lock_guard<std::mutex> lk(mu); gpuMB = gpu::deviceBytesAllocated() / 1048576.0; }
-            gpu::IterInfo info;
-            bool more = true;
-            while (more && !stop) {
-                while (pause && !stop) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                if (stop) break;
-                more = opt.step(info);
-                const bool preview = !more || info.iter % previewEvery == 0;
-                std::vector<gpu::real> d;
-                if (preview) d = opt.pipeline().physicalDensity();
-                std::lock_guard<std::mutex> lk(mu);
-                { double mc = 0; for (double c : info.compliance) mc = std::max(mc, c); hist.push_back(IterRow{iterOffset + info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters, info.stressMax, mc}); }
-                if (preview) { rho.assign(d.begin(), d.end()); rhoDirty = true; }
+        // Required safety factor: if the final part misses it, run again with the stress limit
+        // scaled by the measured ratio, from the design just found (at most two corrections).
+        for (int pass = 0;; ++pass) {
+            std::vector<float> design;
+            int iterEnd = iterOffset;
+            {
+                gpu::Optimizer opt(p, o, init.get()); // scoped: its GPU buffers are released before the analysis allocates
+                { std::lock_guard<std::mutex> lk(mu); gpuMB = gpu::deviceBytesAllocated() / 1048576.0; }
+                gpu::IterInfo info;
+                bool more = true;
+                while (more && !stop) {
+                    while (pause && !stop) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    if (stop) break;
+                    more = opt.step(info);
+                    const bool preview = !more || info.iter % previewEvery == 0;
+                    std::vector<gpu::real> d;
+                    if (preview) d = opt.pipeline().physicalDensity();
+                    std::lock_guard<std::mutex> lk(mu);
+                    { double mc = 0; for (double c : info.compliance) mc = std::max(mc, c); hist.push_back(IterRow{iterOffset + info.iter, info.objective, info.volume, info.change, info.penal, info.beta, info.seconds, info.pcgIters, info.stressMax, mc}); }
+                    if (preview) { rho.assign(d.begin(), d.end()); rhoDirty = true; }
+                }
+                opt.evaluateCurrent(); // refresh filtered / physical density of the final design
+                const std::vector<gpu::real> d = opt.pipeline().physicalDensity(), f = opt.pipeline().exportField(), xd = opt.pipeline().design();
+                phys.assign(d.begin(), d.end());
+                filt.assign(f.begin(), f.end());
+                design.resize(xd.size());
+                for (size_t e = 0; e < xd.size(); ++e) design[e] = p.cls[e] == Outside ? -1.f : float(xd[e]);
+                pen = opt.penal(); bet = opt.beta();
+                reason = more ? "stopped by user" : info.stopReason;
+                iterEnd = iterOffset + info.iter;
             }
-            opt.evaluateCurrent(); // refresh filtered / physical density of the final design
-            const std::vector<gpu::real> d = opt.pipeline().physicalDensity(), f = opt.pipeline().exportField();
-            phys.assign(d.begin(), d.end());
-            filt.assign(f.begin(), f.end());
-            pen = opt.penal(); bet = opt.beta();
-            reason = more ? "stopped by user" : info.stopReason;
-        }
-        {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                rho = phys; rhoDirty = true;
+                rhoPhys = phys; rhoFilt = filt; penal = pen; beta = bet;
+                set = o;
+                stopReason = reason;
+                phase = "Analysing stresses";
+            }
+            analyze();
+            { std::lock_guard<std::mutex> lk(mu); phase = "Analysing the final part"; }
+            exportAndVerify("", 10);
+            double sf = 0;
+            { std::lock_guard<std::mutex> lk(mu); sf = exportMinSF; }
+            if (stop || pass >= 2 || !(o.safetyFactor > 0 && o.stressConstraint && sf > 0 && sf < 0.98 * o.safetyFactor)) break;
+            const double oldLimit = o.stressLimit;
+            o.stressLimit *= sf / o.safetyFactor;
+            o.penalStart = o.penalEnd;
+            o.betaStart = 8;
+            o.volStart = 0;
+            init = std::make_unique<FieldInitialDensity>(p.grid, std::move(design));
+            iterOffset = iterEnd;
             std::lock_guard<std::mutex> lk(mu);
-            rho = phys; rhoDirty = true;
-            rhoPhys = phys; rhoFilt = filt; penal = pen; beta = bet;
-            stopReason = reason;
-            phase = "Analysing stresses";
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "The final part's safety factor %.2f missed the required %.2f: running again with the stress limit %.3g -> %.3g MPa.\n",
+                          sf, o.safetyFactor, oldLimit, o.stressLimit);
+            note += buf;
+            phase = "Optimizing (safety-factor correction)";
         }
-        analyze();
-        { std::lock_guard<std::mutex> lk(mu); phase = "Analysing the final part"; }
-        exportAndVerify("", 10);
-        std::lock_guard<std::mutex> lk(mu);
-        finished = true;
     }
 
     void analyze() {
@@ -311,15 +392,34 @@ struct Runner {
         if (ramp.size() != p.grid.numElems()) ramp.clear();
         if (!sf && ramp.empty() && !pm.tris.empty()) ramp = insideRamp(pm, p.grid);
         const TriMesh mesh = sf ? sf(filt, smooth) : exportSurface(p, filt, 0.5f, smooth, ramp.empty() ? nullptr : &ramp);
-        if (!path.empty()) saveSTLBinary(path, mesh);
+        if (!path.empty()) {
+            // Exports go to their folder (e.g. Exports/), created on demand.
+            const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+            if (!parent.empty()) std::filesystem::create_directories(parent);
+            saveSTLBinary(path, mesh);
+        }
         const gpu::VerifyReport v = gpu::verifyExport(p, o, mesh, a);
-        const std::vector<BuildOrientation> orient = rankBuildOrientations(mesh);
+        std::vector<BuildOrientation> orient = rankBuildOrientations(mesh);
+        // Layer-aware material (THEORY 12.7): safety factor per build direction, and the suggestion
+        // weighs it (the first with the least support reaching the required safety factor, else the
+        // strongest); a design made printable for one direction is printed that way.
+        for (auto& b : orient)
+            if (const gpu::LayerStrength* l = gpu::layerStrengthFor(v.layer, b.dir)) {
+                b.strengthSF = l->minSafetyFactor;
+                if (l->governingCase >= 0) b.strengthMode = l->mode[l->governingCase];
+            }
+        size_t sug = suggestBuildOrientation(orient, o.safetyFactor > 0 ? o.safetyFactor : 2.0);
+        const size_t fixedIdx = buildOrientationIndex(orient, o.overhangDir);
+        if (fixedIdx < orient.size()) sug = fixedIdx;
         std::lock_guard<std::mutex> lk(mu);
         partRamp = ramp;
         if (!path.empty()) exportedPath = path;
         exportTriangles = v.triangles; exportOpenEdges = v.openEdges; exportVolume = v.meshVolume; exportMassPct = v.massChangePct;
-        exportMinSF = v.surfaceMinSafetyFactorAway;
+        exportMinSFAlong = v.surfaceMinSafetyFactorAway;
+        exportMinSF = v.layer.empty() || orient.empty() ? v.surfaceMinSafetyFactorAway : orient[sug].strengthSF;
         orientations = orient;
+        orientSuggested = orient.empty() ? 0 : sug;
+        orientFixed = fixedIdx < orient.size();
         verifyRows.clear();
         for (size_t i = 0; i < p.cases.size(); ++i)
             if (a.cases[i].enabled)
@@ -412,7 +512,10 @@ struct App {
     std::string exportedPath;
     size_t exportTriangles = 0, exportOpenEdges = 0;
     double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
+    double exportMinSFAlong = 0;  // layer-aware material: the safety factor along the layers only (exportMinSF is per orientation)
     std::vector<BuildOrientation> orientations; // print orientations, best first (THEORY 17.19)
+    size_t orientSuggested = 0;   // index into orientations
+    bool orientFixed = false;     // the design was made printable for that direction
     std::vector<VerifyRow> verifyRows;
     // view
     gfx::Camera cam;
@@ -697,6 +800,8 @@ std::string genSignature(const App& app, bool geometryOnly) {
     for (const Feature& f : app.gen.features) {
         std::snprintf(b, sizeof b, "F%d,%g,%g,%g,%g,%d,%d,%g,%g,%g,%g,%g,%d;", int(f.kind), f.angleDeg, f.holeDia, f.bossDia, f.height, int(f.circular), f.count,
                       f.spacingA, f.spacingB, f.circleDia, f.sizeA, f.sizeB, int(f.keepClear));
+        sg += b;
+        std::snprintf(b, sizeof b, "C%d,%g,%g,%g;", f.headSide, f.headDia, f.headClear, f.shankClear);
         sg += b; add3(f.pos); add3(f.axis); add3(f.end);
     }
     for (const KeepOut& k : app.gen.keepOuts) {
@@ -809,7 +914,7 @@ void enterGenerate(App& app, const GenerateSetup& g, const std::string& status) 
     app.genGeomSig.clear(); app.genColourSig.clear(); app.genFitted = false;
     app.haveLoadIssue = false;
     app.status = status;
-    std::snprintf(app.exportPath, sizeof(app.exportPath), "%s", "generated_part.stl");
+    std::snprintf(app.exportPath, sizeof(app.exportPath), "%s", "Exports/generated_part.stl");
     syncGenPreview(app);
 }
 
@@ -1057,7 +1162,7 @@ void loadFile(App& app, const std::string& path, bool keepItems = false) {
             app.keepDepth = 3.0 * app.voxelSize;
         }
         std::snprintf(app.projectPath, sizeof(app.projectPath), "%s.topopt.json", path.c_str());
-        std::snprintf(app.exportPath, sizeof(app.exportPath), "%s.optimized.stl", path.c_str());
+        std::snprintf(app.exportPath, sizeof(app.exportPath), "Exports/%s.optimized.stl", std::filesystem::path(path).stem().string().c_str());
         app.haveAnalysis = false; app.haveVerify = false;
         buildMeshBuffers(app);
         app.cam.fit(app.lo, app.hi);
@@ -1081,6 +1186,11 @@ void loadProject(App& app, const std::string& file) {
             if (head.find("topopt-generate-1") != std::string::npos) {
                 enterGenerate(app, loadGenerate(file), "Loaded " + file);
                 std::snprintf(app.genPath, sizeof(app.genPath), "%s", file.c_str());
+                // Exports/<setup name>.stl (".generate.json" removed)
+                std::string stem = std::filesystem::path(file).filename().string();
+                const std::string suffix = ".generate.json";
+                if (stem.size() > suffix.size() && stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0) stem.resize(stem.size() - suffix.size());
+                std::snprintf(app.exportPath, sizeof(app.exportPath), "Exports/%s.stl", stem.c_str());
                 return;
             }
         }
@@ -1187,6 +1297,9 @@ void startRun(App& app) {
             app.runError = e.what();
             return;
         }
+        // The background check may not have finished (or seen this setup) yet.
+        for (const Issue& i : checkFeaturesShare(g, gm))
+            if (i.level == Issue::Error) { app.runError = i.title + ". " + (i.fixes.empty() ? std::string() : i.fixes[0]); return; }
         app.genRun = g;
         app.resultGrid = gm.problem.grid;
         app.resultCls = gm.problem.cls;
@@ -1200,14 +1313,16 @@ void startRun(App& app) {
         app.runner->setSurface([g, grid](const std::vector<float>& f, int smooth) { return generatedSurface(g, grid, f, 0.5f, g.exportUpsample, smooth); });
         OptSettings es;
         std::shared_ptr<CoarseStage> cs;
+        std::shared_ptr<GenerateSetup> search;
         try {
             es = effectiveSettings(g, gm);
-            if (es.coarseToFine) {
+            if (es.safetyFactor > 0 && es.formulation == Formulation::MinCompliance && g.material.yield > 0) search = std::make_shared<GenerateSetup>(g);
+            else if (es.coarseToFine) {
                 cs = std::make_shared<CoarseStage>();
                 if (!prepareCoarseStage(g, gm, es, *cs, 8, kCoarseToFineMinVoxels)) cs.reset();
             }
         } catch (const std::exception& e) { app.runError = e.what(); return; }
-        app.runner->startOptimize(std::move(gm.problem), es, app.previewEvery, std::move(cs));
+        app.runner->startOptimize(std::move(gm.problem), es, app.previewEvery, std::move(cs), std::move(search));
         return;
     }
     app.runner->setSurface(nullptr);
@@ -1284,6 +1399,7 @@ void pollRunner(App& app) {
             app.exportTriangles = r.exportTriangles; app.exportOpenEdges = r.exportOpenEdges;
             app.exportVolume = r.exportVolume; app.exportMassPct = r.exportMassPct; app.exportMinSF = r.exportMinSF;
             app.orientations = r.orientations;
+            app.orientSuggested = r.orientSuggested; app.orientFixed = r.orientFixed; app.exportMinSFAlong = r.exportMinSFAlong;
             app.verifyRows = r.verifyRows;
             app.haveVerify = true;
             if (app.partRamp.size() != r.partRamp.size()) app.partRamp = r.partRamp; // surface now follows the CAD geometry
@@ -1335,9 +1451,9 @@ const char* kindName(ItemKind k) {
 std::string setupSignature(const App& app) {
     std::string sg;
     char b[256];
-    std::snprintf(b, sizeof b, "%s|%zu|%u|%g|%g|%d|%g|%d|%g|%g|%d|%g|%g;", app.path.c_str(), app.mesh.tris.size(), app.mesh.numFaces, app.voxelSize,
+    std::snprintf(b, sizeof b, "%s|%zu|%u|%g|%g|%d|%g|%d|%g|%g|%d|%g|%g|%g|%g;", app.path.c_str(), app.mesh.tris.size(), app.mesh.numFaces, app.voxelSize,
                   app.opt.volfrac, int(app.opt.formulation), app.opt.complianceLimit, int(app.opt.stressConstraint), app.opt.stressLimit,
-                  app.material.yield, int(app.opt.partialVolume), app.faceAngle, app.opt.rmin);
+                  app.material.yield, int(app.opt.partialVolume), app.faceAngle, app.opt.rmin, app.material.yieldZ, app.material.shearZ);
     sg += b;
     for (const auto& c : app.cases) { sg += c.name; sg += c.enabled ? "+" : "-"; }
     for (const SetupItem& it : app.items) {
@@ -1443,6 +1559,10 @@ void drawMark(ImDrawList* dl, ImVec2 c, float r, int status) {
 
 // A step header with its status mark on the right.
 bool stepHeader(const char* label, int status, bool defaultOpen = true) {
+    if (gFocusStep >= 0) {
+        const int num = (label[0] >= '0' && label[0] <= '9') ? label[0] - '0' : 0;
+        ImGui::SetNextItemOpen(num == gFocusStep, ImGuiCond_Always);
+    }
     const bool open = ImGui::CollapsingHeader(label, defaultOpen ? ImGuiTreeNodeFlags_DefaultOpen : 0);
     const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
     const float r = (mx.y - mn.y) * 0.32f;
@@ -1737,7 +1857,22 @@ void drawFeatureEditor(App& app, Feature& f, int q) {
             }
         }
         ImGui::Checkbox("keep the bolt path clear", &f.keepClear);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("No material along the hole's axis anywhere in the envelope,\nso the bolt or screw can go through.");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("No material where the bolt or screw and its head go.");
+        if (f.keepClear) {
+            const char* sides[] = {"whole axis (both ways)", "head on the +axis side", "head on the -axis side"};
+            int side = f.headSide == 0 ? 0 : f.headSide > 0 ? 1 : 2;
+            ImGui::SetNextItemWidth(S(200));
+            if (ImGui::Combo("clear zone", &side, sides, 3)) f.headSide = side == 0 ? 0 : side == 1 ? 1 : -1;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Whole axis: nothing along the hole's axis anywhere in the envelope.\n"
+                                  "Head side: only the bolt's own room: the head and the tool on one side,\n"
+                                  "the shank (thread into the mating part, or a nut) on the other.");
+            if (f.headSide != 0) {
+                inputMm("head diameter [mm] (0: 2 x hole)", &f.headDia, 0.0);
+                inputMm("head + tool room [mm]", &f.headClear, 0.0);
+                inputMm("shank beyond the boss [mm]", &f.shankClear, 0.0);
+            }
+        }
     } else if (f.kind == FeatureKind::Pad || f.kind == FeatureKind::Block) {
         inputMm("size A [mm]", &f.sizeA, 0.1);
         inputMm("size B [mm]", &f.sizeB, 0.1);
@@ -2236,7 +2371,17 @@ void drawSetupWindow(App& app, float height) {
         ImGui::SetNextItemWidth(S(70)); ImGui::InputDouble("g/cm^3", &app.material.density, 0, 0, "%.2f");
         app.material.E = std::max(app.material.E, 1e-6);
         app.material.nu = std::clamp(app.material.nu, 0.0, 0.49);
-        ImGui::TextDisabled("Isotropic, 100 %% infill assumed. Values are editable.");
+        ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("across layers [MPa]", &app.material.yieldZ, 0, 0, "%.0f"); ImGui::SameLine();
+        ImGui::SetNextItemWidth(S(70)); ImGui::InputDouble("shear [MPa]", &app.material.shearZ, 0, 0, "%.1f");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Printed parts (FDM) are weaker across their layers. 'across layers': tensile strength\n"
+                              "pulling the layers apart; 'shear': strength of the bond between layers (0: across / sqrt 3).\n"
+                              "With 'across layers' 0 the yield strength holds in every direction. Otherwise 'yield' is\n"
+                              "the strength along the layers and the final part is checked for every print orientation.");
+        app.material.yieldZ = std::max(app.material.yieldZ, 0.0);
+        app.material.shearZ = std::max(app.material.shearZ, 0.0);
+        ImGui::TextDisabled(app.material.layerAware() ? "Stiffness isotropic, strength layer-aware, 100 %% infill. Values are editable."
+                                                      : "Isotropic, 100 %% infill assumed. Values are editable.");
     }
 
     if (stepHeader("3. Load cases", stepStatus(app, 3))) {
@@ -2464,6 +2609,34 @@ void drawRunWindow(App& app, float width, float height) {
                 app.opt.stressConstraint = true;
         }
         const bool minVol = app.opt.formulation == Formulation::MinVolume;
+        if (app.genMode) {
+            // Lightest part that is strong enough. Stiffness goal: the volume fraction is searched
+            // (the volume field becomes the first guess). Lightest-part goal: a stress limit.
+            bool useSF = app.opt.safetyFactor > 0;
+            if (ImGui::Checkbox("required safety factor", &useSF)) {
+                app.opt.safetyFactor = useSF ? 2.0 : 0.0;
+                if (useSF && minVol) app.opt.stressConstraint = true;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The lightest part whose final-part safety factor (yield / peak stress away from\n"
+                                  "supports and loads) reaches this. If the first run misses it, the program runs\n"
+                                  "again with a corrected stress limit (at most twice).");
+            if (useSF) {
+                ImGui::SameLine(); ImGui::SetNextItemWidth(S(70));
+                ImGui::InputDouble("##sf", &app.opt.safetyFactor, 0, 0, "%.2f");
+                app.opt.safetyFactor = std::clamp(app.opt.safetyFactor, 1.0, 20.0);
+                if (app.material.yield > 0 && minVol) {
+                    app.opt.stressConstraint = true;
+                    app.opt.stressLimit = app.material.yield / app.opt.safetyFactor;
+                    ImGui::TextDisabled("= stress limit %.3g MPa (yield %.3g MPa)", app.opt.stressLimit, app.material.yield);
+                } else if (app.material.yield > 0) {
+                    ImGui::TextDisabled("The volume fraction below is the first guess; runs are repeated\n"
+                                        "until the lightest part meeting the safety factor is found.");
+                } else {
+                    ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "The material has no yield strength (step 2).");
+                }
+            }
+        }
         if (!minVol) {
             ImGui::SetNextItemWidth(S(120));
             ImGui::InputDouble("volume fraction [-]", &app.opt.volfrac, 0.05, 0.1, "%.2f");
@@ -2593,10 +2766,11 @@ void drawRunWindow(App& app, float width, float height) {
         if (!app.runError.empty()) { ImGui::Spacing(); if (drawIssueCard(app, explainError(app.runError), 9200)) buildMeshBuffers(app); }
         if (!app.runNote.empty()) {
             Issue n;
-            n.level = Issue::Warning;
-            n.title = "The stress limit cannot be met";
+            const bool unattainable = app.runNote.find("cannot be met") != std::string::npos;
+            n.level = unattainable ? Issue::Warning : Issue::Tip;
+            n.title = unattainable ? "The stress limit cannot be met" : "Run notes";
             n.detail = app.runNote;
-            n.fixes = {"Raise the stress limit, reduce the load, or accept that the run gets as close as it can."};
+            if (unattainable) n.fixes = {"Raise the stress limit, reduce the load, or accept that the run gets as close as it can."};
             drawIssueCard(app, n, 9201);
         }
 
@@ -2674,21 +2848,47 @@ void drawRunWindow(App& app, float width, float height) {
         if (app.massGrams > 0) ImGui::Text("Material: %.4g mm^3, %.3g g", app.materialVolume, app.massGrams);
         else ImGui::Text("Material: %.4g mm^3", app.materialVolume);
         if (app.haveVerify && !app.orientations.empty()) {
-            const BuildOrientation& b = app.orientations.front();
+            const size_t si = std::min(app.orientSuggested, app.orientations.size() - 1);
+            const BuildOrientation& b = app.orientations[si];
+            const bool layered = b.strengthSF > 0;
             double worst = 0;
             for (const BuildOrientation& o : app.orientations) worst = std::max(worst, o.overhangShare);
-            ImGui::Text("Print with %s up: %.1f %% of the surface needs support", b.name.c_str(), 100 * b.overhangShare);
+            static const char* modes[] = {"in the layers", "layers pulled apart", "layer bond sheared"};
+            if (layered)
+                ImGui::Text("Print with %s up: %.1f %% of the surface needs support,\nsafety factor %.2f printed so (%s)", b.name.c_str(), 100 * b.overhangShare,
+                            b.strengthSF, b.strengthMode >= 0 && b.strengthMode <= 2 ? modes[b.strengthMode] : "");
+            else
+                ImGui::Text("Print with %s up: %.1f %% of the surface needs support", b.name.c_str(), 100 * b.overhangShare);
             if (ImGui::IsItemHovered()) {
-                std::string tip = "Surface facing down more than 45 degrees from the build direction (not on the plate),\nfor 26 directions. Best first:\n";
-                for (size_t k = 0; k < std::min<size_t>(5, app.orientations.size()); ++k) {
-                    char line[160];
-                    std::snprintf(line, sizeof(line), "  %-8s %5.1f %%, %5.0f mm^2 on the plate, %5.1f mm tall\n", app.orientations[k].name.c_str(),
-                                  100 * app.orientations[k].overhangShare, app.orientations[k].plateArea, app.orientations[k].height);
+                std::string tip = "Surface facing down more than 45 degrees from the build direction (not on the plate),\nfor 26 directions. Least support first:\n";
+                if (layered)
+                    tip = "Surface facing down more than 45 degrees from the build direction (not on the plate), and the\n"
+                          "final part's safety factor printed that way (layer-aware material: weaker across the layers).\n"
+                          "Suggested: the first with the least support that reaches the required safety factor,\n"
+                          "else the strongest. Least support first:\n";
+                if (app.orientFixed) tip += "(The design was made printable without supports for the suggested direction.)\n";
+                size_t strongest = 0;
+                for (size_t k = 0; k < app.orientations.size(); ++k)
+                    if (app.orientations[k].strengthSF > app.orientations[strongest].strengthSF) strongest = k;
+                for (size_t k = 0; k < app.orientations.size(); ++k) {
+                    if (k >= 5 && k != si && !(layered && k == strongest)) continue;
+                    const BuildOrientation& o = app.orientations[k];
+                    char line[200];
+                    if (layered)
+                        std::snprintf(line, sizeof(line), "  %-8s %5.1f %%, %5.0f mm^2 on the plate, %5.1f mm tall, SF %.2f%s\n", o.name.c_str(), 100 * o.overhangShare,
+                                      o.plateArea, o.height, o.strengthSF, k == si ? "  <- suggested" : k == strongest ? "  (strongest)" : "");
+                    else
+                        std::snprintf(line, sizeof(line), "  %-8s %5.1f %%, %5.0f mm^2 on the plate, %5.1f mm tall\n", o.name.c_str(), 100 * o.overhangShare,
+                                      o.plateArea, o.height);
                     tip += line;
                 }
-                char last[80];
+                char last[120];
                 std::snprintf(last, sizeof(last), "Worst direction: %.1f %%.", 100 * worst);
                 tip += last;
+                if (layered) {
+                    std::snprintf(last, sizeof(last), "\nAlong the layers only (the table): safety factor %.2f.", app.exportMinSFAlong);
+                    tip += last;
+                }
                 ImGui::SetTooltip("%s", tip.c_str());
             }
         }
@@ -2752,7 +2952,7 @@ void drawRunWindow(App& app, float width, float height) {
             }
             ImGui::TextColored(app.exportOpenEdges == 0 ? ImVec4(0.75f, 0.75f, 0.75f, 1) : ImVec4(1, 0.35f, 0.35f, 1), "%zu triangles, %s, %.4g mm^3", app.exportTriangles,
                                app.exportOpenEdges == 0 ? "watertight" : "NOT watertight", app.exportVolume);
-            ImGui::TextDisabled("Boundary voxels weighted by how much of them is\ninside the part; peak extrapolated to the surface.\nReads about 11 / 7 / 3 %% low on a hole 12 / 16 / 24\nvoxels across. Last column: peak with keep-solid\nregions left out; if it is much lower, the peak is\nat a support or load (a modelling singularity).\nThe colour views show this model.");
+            ImGui::TextDisabled("Boundary voxels weighted by how much of them is\ninside the part; peak extrapolated to the surface.\nReads about 11 / 7 / 3 %% low on a hole 12 / 16 / 24\nvoxels across. The safety factor uses the peak away\nfrom supports and loads (see * above).\nThe colour views show this model.");
         } else {
             ImGui::TextDisabled("Analysing the final part...");
         }
@@ -2799,6 +2999,7 @@ void drawRunWindow(App& app, float width, float height) {
         if (ImGui::Button("Export STL") && app.exportPath[0]) { app.haveVerify = false; app.runner->startExport(app.exportPath, app.smoothIters); }
         ImGui::EndDisabled();
         if (!app.exportedPath.empty()) ImGui::TextWrapped("Wrote %s", app.exportedPath.c_str());
+        if (gScrollToExport) ImGui::SetScrollHereY(1.0f);
     }
 
     if (ImGui::CollapsingHeader("View", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -3056,6 +3257,12 @@ int main(int argc, char** argv) {
     std::vector<Click> clicks;
     int shotIter = 0;
     int selectFeature = -2; // -1: none selected
+    int selectKeepOut = -2, activeCase = -1;
+    // --extra-shots <prefix>: after the main screenshot, more of the same session (results panel with
+    // each result view, the run panel, the checklist), so documentation needs only one run.
+    std::string extraPrefix;
+    struct Extra { std::string suffix; int focus, view; };
+    std::vector<Extra> extras;
     bool hideUi = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -3064,6 +3271,8 @@ int main(int argc, char** argv) {
         else if (a == "--project" && i + 1 < argc) projectArg = argv[++i];
         else if (a == "--generate-example") projectArg = "::example::";
         else if (a == "--quad-template") projectArg = "::quad::";
+        else if (a == "--new-generate") projectArg = "::new::"; // as the "Generate a part" button
+        else if (a == "--extra-shots" && i + 1 < argc) extraPrefix = argv[++i];
         else if (a == "--screenshot" && i + 1 < argc) shotPath = argv[++i];
         else if (a == "--voxel" && i + 1 < argc) voxelArg = std::atof(argv[++i]);
         else if (a == "--result-view" && i + 1 < argc) resultView = argv[++i];
@@ -3074,6 +3283,9 @@ int main(int argc, char** argv) {
         else if (a == "--cam" && i + 2 < argc) { camYaw = float(std::atof(argv[++i]) * 3.14159265 / 180); camPitch = float(std::atof(argv[++i]) * 3.14159265 / 180); haveCam = true; }
         else if (a == "--select-feature" && i + 1 < argc) selectFeature = std::atoi(argv[++i]);
         else if (a == "--hide-ui") hideUi = true;
+        else if (a == "--focus-step" && i + 1 < argc) gFocusStep = std::atoi(argv[++i]);
+        else if (a == "--select-keepout" && i + 1 < argc) selectKeepOut = std::atoi(argv[++i]);
+        else if (a == "--active-case" && i + 1 < argc) activeCase = std::atoi(argv[++i]);
         else if (a == "--shot-iter" && i + 1 < argc) shotIter = std::atoi(argv[++i]);
         else if ((a == "--click" || a == "--ctrl-click") && i + 2 < argc) { const float x = float(std::atof(argv[++i])), y = float(std::atof(argv[++i])); clicks.push_back(Click{x, y, a == "--ctrl-click"}); }
         else if (a == "--select-near" && i + 3 < argc) { for (int k = 0; k < 3; ++k) selectNear[k] = std::atof(argv[++i]); haveSelect = true; }
@@ -3126,6 +3338,11 @@ int main(int argc, char** argv) {
         if (projectArg == "::example::") {
             enterGenerate(app, withAppDefaults(exampleBracket()), "Example: two wall bolts and a hanging 200 N load.");
             syncGenPreview(app);
+        } else if (projectArg == "::new::") {
+            GenerateSetup g;
+            g.material = materialLibrary()[0];
+            enterGenerate(app, withAppDefaults(g), "");
+            syncGenPreview(app);
         } else if (projectArg == "::quad::") {
             enterGenerate(app, withAppDefaults(quadFrameTemplate(app.quadT)), "Template: 4-motor frame, 250 mm wheelbase.");
             syncGenPreview(app);
@@ -3138,6 +3355,8 @@ int main(int argc, char** argv) {
             loadFile(app, openPath);
         }
         if (app.genMode && selectFeature >= -1 && selectFeature < int(app.gen.features.size())) app.selFeature = selectFeature;
+        if (app.genMode && selectKeepOut >= -1 && selectKeepOut < int(app.gen.keepOuts.size())) { app.selKeepOut = selectKeepOut; if (selectKeepOut >= 0) app.selFeature = -1; }
+        if (activeCase >= 0 && activeCase < int(app.cases.size())) app.activeCase = activeCase;
         if (app.haveMesh) {
             if (voxelArg > 0) { app.voxelSize = voxelArg; if (projectArg.empty()) { doVoxelize(app); app.showMesh = false; app.showVoxels = true; } }
             if (haveSelect) { app.selection = {faceNearPoint(app.mesh, selectNear)}; buildMeshBuffers(app); }
@@ -3256,7 +3475,22 @@ int main(int argc, char** argv) {
                     if (++armed > 3) {
                         rc = writePPM(shotPath, w, h) && app.haveMesh && app.runError.empty() ? 0 : 2;
                         if (!app.runError.empty()) std::fprintf(stderr, "%s\n", app.runError.c_str());
-                        break;
+                        if (!extraPrefix.empty() && app.haveAnalysis) {
+                            extras = {{"_results", 7, 0}, {"_stress", 7, 1}, {"_disp", 7, 2}, {"_sf", 7, 3}, {"_thick", 7, 4}, {"_export", 7, 0}, {"_run", 5, 0}, {"_ready", 0, 0}};
+                            extraPrefix.swap(shotPath); // shotPath now holds the prefix
+                            extraPrefix.clear();
+                        }
+                        if (extras.empty()) break;
+                        const Extra x = extras.front();
+                        extras.erase(extras.begin());
+                        static std::string base;
+                        if (base.empty()) base = shotPath;
+                        shotPath = base + x.suffix + ".ppm";
+                        gFocusStep = x.focus;
+                        gScrollToExport = x.suffix == "_export";
+                        app.viewMode = x.view;
+                        colourResult(app);
+                        armed = 0;
                     }
                 }
             }

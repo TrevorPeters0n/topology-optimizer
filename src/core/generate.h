@@ -35,9 +35,18 @@ struct Feature {
     // Pad, Block: size along the feature's u and v directions; thickness = height.
     double sizeA = 20.0, sizeB = 20.0;
     double end[3] = {0, 0, 30};   // Tube: end point [mm]
-    // Holes: keep the bolt path clear through the whole envelope (no material may cover the hole).
+    // Holes: keep the bolt path clear (no material may cover the hole).
     // Pads: keep the space in front of the face (+axis side) clear, so a mating part fits.
     bool keepClear = true;
+    // HoleMount, BoltPattern with keepClear: where the bolt path is cleared (improvements.md #5).
+    //  headSide 0: along the whole axis, both directions, through the whole envelope.
+    //  headSide +1 / -1: the bolt's head rests on the boss face on the +axis / -axis side. Cleared: the
+    //   bore through the boss; on the head side a cylinder of headDia (0: twice the hole) reaching
+    //   headClear beyond the boss face (head height plus room for the tool); on the other side the
+    //   shank, at hole diameter, reaching shankClear beyond the boss face (the thread into the mating
+    //   part, or a nut). Each hole of a pattern gets the same.
+    int headSide = 0;
+    double headDia = 0, headClear = 15.0, shankClear = 10.0;
 };
 
 enum class KeepOutKind { Box, Cylinder, Sphere };
@@ -203,7 +212,24 @@ struct CoarseStage {
 };
 // Builds the coarse stage of setup s and adjusts `fine` (the fine stage's settings) to continue from
 // it: p = penalEnd, beta from betaSwitch, no volume continuation. Returns false and changes nothing
-// when the fine grid has fewer than minDesignVoxels design voxels (not worth it).
+// when the fine grid has fewer than minDesignVoxels design voxels (not worth it), or when the
+// features take more than 90 % of the volume fraction on the coarse grid (stiffness goal).
+// Volume search for the lightest part with a required safety factor S (stiffness goal; CLI and
+// app): trials are (volume fraction, final-part safety factor). Returns the next volume fraction to
+// try, or a negative value when the search is done (a passing trial within 8 % above S, or the
+// bracket between the heaviest failing and the lightest passing trial narrower than 5 %). Before the
+// target is bracketed the safety factor is extrapolated as volume^0.6 (3D bracket volume study),
+// aiming 3 % above S; afterwards log-log interpolation between the bracket ends.
+// "Passing" means sf >= 0.98 S. lo/hi: allowed volume fractions.
+struct SearchTrial { double volfrac = 0, sf = 0; };
+double nextSearchVolume(const std::vector<SearchTrial>& trials, double S, double lo, double hi);
+
+// Share of the part's volume that features (keep-solid voxels) take, weighted by the voxels' fill
+// fractions exactly as the optimizer counts it (its "keep-solid regions alone exceed the volume
+// fraction" test). A count of whole voxels reads lower where design voxels are partly filled
+// (improvements.md #13). 0 for an empty part.
+double featuresShare(const Problem& p);
+
 inline constexpr size_t kCoarseToFineMinVoxels = 300000; // below this the fine run is short anyway
 bool prepareCoarseStage(const GenerateSetup& s, const GenerateModel& fineModel, OptSettings& fine, CoarseStage& out, double betaSwitch = 8,
                         size_t minDesignVoxels = 0);
@@ -247,6 +273,9 @@ int nearestFeature(const GenerateSetup& s, const double p[3]);
 std::vector<Issue> checkGenerate(const GenerateSetup& s);
 // Checks that need the voxel model (feature too small, free motions, keep-solid share).
 std::vector<Issue> checkGenerateFull(const GenerateSetup& s);
+// The features' share against the volume budget alone (part of checkGenerateFull), for a model
+// already built: called right before a run.
+std::vector<Issue> checkFeaturesShare(const GenerateSetup& s, const GenerateModel& m);
 
 // Project file (format "topopt-generate-1").
 void saveGenerate(const std::string& path, const GenerateSetup& s);

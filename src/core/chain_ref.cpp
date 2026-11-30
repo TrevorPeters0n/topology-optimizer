@@ -265,8 +265,22 @@ RefEval evaluateRef(const Problem& prob, const OptSettings& set, const std::vect
         LengthScaleParams lp;
         lp.R = R; lp.etaE = set.lengthEtaE; lp.beta = beta; lp.eta = set.eta; lp.flatAxis = prob.flatAxis;
         std::vector<double> dl;
-        res.lengthG = lengthScaleConstraint(g, prob.cls, xt, lp, wantGrad ? &dl : nullptr);
-        if (wantGrad) res.dLength = filt.transpose(dl);
+        if (am) {
+            // With the overhang filter the rule applies to what is printed: the printed density,
+            // filtered again with the same filter (THEORY 17.22). On the blueprint, material the
+            // filter caps was free to thicken (improvements.md #11).
+            const std::vector<double> xh = filt.forward(xp);
+            res.lengthG = lengthScaleConstraint(g, prob.cls, xh, lp, wantGrad ? &dl : nullptr);
+            if (wantGrad) {
+                std::vector<double> dxi = filt.transpose(dl), dblue;
+                am->adjoint(dxi, dblue);
+                for (size_t e = 0; e < ne; ++e) dblue[e] *= dproj[e];
+                res.dLength = filt.transpose(dblue);
+            }
+        } else {
+            res.lengthG = lengthScaleConstraint(g, prob.cls, xt, lp, wantGrad ? &dl : nullptr);
+            if (wantGrad) res.dLength = filt.transpose(dl);
+        }
     }
     // d/d(printed) -> d/d(blueprint) through the overhang filter.
     auto toBlue = [&](std::vector<double>& v) {

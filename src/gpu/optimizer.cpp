@@ -125,6 +125,12 @@ double Optimizer::volumeTarget() const {
     return set_.volStart * std::pow(set_.volfrac / set_.volStart, t);
 }
 
+double Optimizer::lengthEpsilon() const {
+    if (!(set_.lengthEpsRefVolume > 0)) return set_.lengthEps;
+    const double v = set_.formulation == Formulation::MinVolume ? lastVolume_ : volumeTarget();
+    return set_.lengthEps * std::clamp(v / set_.lengthEpsRefVolume, 0.01, 1.0);
+}
+
 bool Optimizer::continuationDone() const {
     return penal_ >= set_.penalEnd - 1e-12 && (set_.betaMax <= 0 || beta_ >= set_.betaMax - 1e-12);
 }
@@ -228,7 +234,7 @@ std::vector<double> Optimizer::constraintValues(const EvalResult& r, std::vector
         } else if (k.kind == Con::Length) {
             // Active once the projection has started (before, the design is grey and the
             // skeleton indicator means little).
-            g[c] = lengthActive() ? r.lengthG / set_.lengthEps - 1.0 : -1.0;
+            g[c] = lengthActive() ? r.lengthG / lengthEpsilon() - 1.0 : -1.0;
             div[c] = 0;
         } else {
             const double PN = r.stressPN[k.lc], smax = r.stressMax[k.lc];
@@ -288,7 +294,7 @@ void Optimizer::updateMMA(const EvalResult& r) {
             const double sc = 1.0 / p.problem().cases[k.lc].dispLimits[k.k].limit;
             for (int j = 0; j < n; ++j) dg[c][j] = sc * double(dd[designIdx_[j]]);
         } else if (k.kind == Con::Length) {
-            const double sc = lengthActive() ? 1.0 / set_.lengthEps : 0.0;
+            const double sc = lengthActive() ? 1.0 / lengthEpsilon() : 0.0;
             if (r.dLength.size() == ne)
                 for (int j = 0; j < n; ++j) dg[c][j] = sc * double(r.dLength[designIdx_[j]]);
         } else {
@@ -335,7 +341,7 @@ void Optimizer::updateMMAGpu(const EvalResult& r) {
             for (size_t j = 0; j < n; ++j) h[j] = sc * double(dd[designIdx_[j]]);
             deviceUpload(row, h.data(), n * sizeof(double));
         } else if (k.kind == Con::Length) {
-            const double sc = lengthActive() ? 1.0 / set_.lengthEps : 0.0;
+            const double sc = lengthActive() ? 1.0 / lengthEpsilon() : 0.0;
             std::vector<double> h(n, 0.0);
             if (r.dLength.size() == ne)
                 for (size_t j = 0; j < n; ++j) h[j] = sc * double(r.dLength[designIdx_[j]]);
@@ -363,6 +369,7 @@ bool Optimizer::step(IterInfo& info) {
     const bool early = set_.solverRtolEarly > set_.solverRtol && (penal_ < set_.penalEnd - 1e-12 || beta_ < 8);
     pipe_->solver().params().rtol = early ? set_.solverRtolEarly : set_.solverRtol;
     const EvalResult r = pipe_->evaluate(penal_, beta_, true);
+    lastVolume_ = r.volume;
     info = IterInfo{};
     info.iter = iter_;
     info.objective = r.objective;
@@ -417,6 +424,12 @@ bool Optimizer::step(IterInfo& info) {
             sameParams = sameParams && history_[k].penal == penal_ && history_[k].beta == beta_;
         }
         if (sameParams && (hi - lo) <= set_.tolObjective * std::abs(hi) && iter_ - lastRemovalIter_ >= 5) info.stopReason = "objective plateau";
+    }
+    if (contDone && info.stopReason.empty() && set_.formulation == Formulation::MinVolume && set_.minVolWindow > 0 &&
+        history_.size() >= size_t(set_.minVolWindow) && iter_ - lastRemovalIter_ >= 5) {
+        const IterInfo& h0 = history_[history_.size() - size_t(set_.minVolWindow)];
+        if (h0.penal == penal_ && h0.beta == beta_ && h0.volume - r.volume <= set_.minVolTol * h0.volume)
+            info.stopReason = "volume no longer falling";
     }
     if (info.stopReason.empty() && iter_ >= set_.maxIter) info.stopReason = "maximum iteration count";
 

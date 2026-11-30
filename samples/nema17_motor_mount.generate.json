@@ -1,0 +1,391 @@
+{
+  "format": "topopt-generate-1",
+  "voxel_size_mm": 1.0,
+  "margin_mm": [
+    6,
+    6,
+    6,
+    6,
+    0,
+    6
+  ],
+  "material": {
+    "name": "PETG",
+    "E_MPa": 2100,
+    "nu": 0.38,
+    "yield_MPa": 22,
+    "density_g_cm3": 1.27
+  },
+  "export_upsample": 2,
+  "smooth_iters": 10,
+  "features": [
+    {
+      "name": "Extrusion face",
+      "kind": "pad",
+      "pos_mm": [
+        0,
+        0,
+        12
+      ],
+      "axis": [
+        0,
+        0,
+        -1
+      ],
+      "angle_deg": 0,
+      "size_a_mm": 18,
+      "size_b_mm": 70,
+      "height_mm": 4,
+      "keep_clear": true
+    },
+    {
+      "name": "T-nut screw left",
+      "kind": "hole_mount",
+      "pos_mm": [
+        -28,
+        0,
+        14
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "hole_mm": 5.5,
+      "boss_mm": 10,
+      "height_mm": 8,
+      "keep_clear": true
+    },
+    {
+      "name": "T-nut screw right",
+      "kind": "hole_mount",
+      "pos_mm": [
+        28,
+        0,
+        14
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "hole_mm": 5.5,
+      "boss_mm": 10,
+      "height_mm": 8,
+      "keep_clear": true
+    },
+    {
+      "name": "Motor face",
+      "kind": "pad",
+      "pos_mm": [
+        0,
+        10,
+        48
+      ],
+      "axis": [
+        0,
+        0.866,
+        0.5
+      ],
+      "angle_deg": 0,
+      "size_a_mm": 42,
+      "size_b_mm": 42,
+      "height_mm": 5,
+      "keep_clear": true
+    },
+    {
+      "name": "Motor screws (NEMA 17)",
+      "kind": "bolt_pattern",
+      "pos_mm": [
+        0,
+        8.268,
+        47.0
+      ],
+      "axis": [
+        0,
+        0.866,
+        0.5
+      ],
+      "angle_deg": 0,
+      "hole_mm": 3.4,
+      "boss_mm": 7.5,
+      "height_mm": 9,
+      "circular": false,
+      "spacing_a_mm": 31,
+      "spacing_b_mm": 31,
+      "keep_clear": true
+    },
+    {
+      "name": "Cable-tie anchor",
+      "kind": "tube",
+      "pos_mm": [
+        -4,
+        -18,
+        22
+      ],
+      "end_mm": [
+        4,
+        -18,
+        22
+      ],
+      "axis": [
+        1,
+        0,
+        0
+      ],
+      "boss_mm": 9,
+      "hole_mm": 4.5,
+      "keep_clear": true
+    }
+  ],
+  "keep_outs": [
+    {
+      "name": "Extrusion 2020",
+      "kind": "box",
+      "pos_mm": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        1,
+        0,
+        0
+      ],
+      "angle_deg": 0,
+      "size_a_mm": 20,
+      "size_b_mm": 20,
+      "size_c_mm": 160
+    },
+    {
+      "name": "Motor pilot and shaft",
+      "kind": "cylinder",
+      "pos_mm": [
+        0,
+        4.804,
+        45.0
+      ],
+      "axis": [
+        0,
+        0.866,
+        0.5
+      ],
+      "angle_deg": 0,
+      "size_a_mm": 23,
+      "size_b_mm": 23,
+      "size_c_mm": 22
+    },
+    {
+      "name": "Pulley and belt",
+      "kind": "sphere",
+      "pos_mm": [
+        0,
+        -3.856,
+        40.0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "angle_deg": 0,
+      "size_a_mm": 26,
+      "size_b_mm": 26,
+      "size_c_mm": 26
+    },
+    {
+      "name": "Belt path",
+      "kind": "box",
+      "pos_mm": [
+        0,
+        -3.856,
+        40.0
+      ],
+      "axis": [
+        1,
+        0,
+        0
+      ],
+      "angle_deg": 30,
+      "size_a_mm": 10,
+      "size_b_mm": 24,
+      "size_c_mm": 200
+    }
+  ],
+  "load_cases": [
+    {
+      "name": "Belt tension",
+      "weight": 1,
+      "enabled": true,
+      "g_load": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "name": "Fast move",
+      "weight": 0.7,
+      "enabled": true,
+      "g_load": [
+        1.5,
+        0,
+        -1
+      ]
+    }
+  ],
+  "loads": [
+    {
+      "kind": "support",
+      "feature": 1,
+      "load_case": 0,
+      "fix": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "kind": "support",
+      "feature": 2,
+      "load_case": 0,
+      "fix": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "kind": "support",
+      "feature": 0,
+      "load_case": 0,
+      "fix": [
+        false,
+        false,
+        true
+      ]
+    },
+    {
+      "kind": "support",
+      "feature": 1,
+      "load_case": 1,
+      "fix": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "kind": "support",
+      "feature": 2,
+      "load_case": 1,
+      "fix": [
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "kind": "support",
+      "feature": 0,
+      "load_case": 1,
+      "fix": [
+        false,
+        false,
+        true
+      ]
+    },
+    {
+      "kind": "force",
+      "feature": 4,
+      "load_case": 0,
+      "force_N": [
+        80,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "torque",
+      "feature": 4,
+      "load_case": 0,
+      "torque_Nmm": [
+        0,
+        389.7,
+        225.0
+      ]
+    },
+    {
+      "kind": "force",
+      "feature": 5,
+      "load_case": 0,
+      "force_N": [
+        0,
+        -5,
+        -5
+      ]
+    },
+    {
+      "kind": "torque",
+      "feature": 4,
+      "load_case": 1,
+      "torque_Nmm": [
+        0,
+        389.7,
+        225.0
+      ]
+    }
+  ],
+  "masses": [
+    {
+      "name": "Stepper motor",
+      "feature": 4,
+      "mass_g": 350,
+      "offset_mm": [
+        0,
+        17.32,
+        10.0
+      ]
+    }
+  ],
+  "deflection_limits": [
+    {
+      "feature": 4,
+      "load_case": 0,
+      "limit_mm": 0.05,
+      "any_direction": false,
+      "direction": [
+        1,
+        0,
+        0
+      ]
+    }
+  ],
+  "reference_feature": -1,
+  "mass_budget_g": 25,
+  "shape_rules": {
+    "mirror": [
+      true,
+      false,
+      false
+    ],
+    "fold": 1,
+    "fold_axis": 2,
+    "flat": false,
+    "flat_axis": 2,
+    "auto_centre": true,
+    "centre_mm": [
+      0,
+      0,
+      0
+    ]
+  },
+  "settings": {
+    "volfrac": 0.3,
+    "rmin_mm": 2.0,
+    "max_iter": 300,
+    "formulation": "min_compliance",
+    "min_thickness_mm": 2.0,
+    "coarse_to_fine": true
+  }
+}

@@ -69,7 +69,7 @@ Von Mises stress, hanging load:
 
 > **Correction (2026-11-28):** the safety factor 1.92 below, and "21.2 MPa
 > (SF 2.36) away from the bosses", were set by the stress on the rigidly held
-> M4 hole wall, a singularity of the support model (THEORY 12.5). Away from
+> M4 hole wall, a singularity of the support model (THEORY 12.6). Away from
 > supports and loads the peak is 7.5 MPa, a safety factor of 6.7 in solid
 > PLA. The part was far stronger than reported, and its weakness is
 > its weight, not its strength. See bracket-3d-volume-study.md section 3.

@@ -1,4 +1,4 @@
-// Peak stress away from supports and loads (THEORY 12.5, gpu::supportLoadMask). Cantilever 60 x 6 x 6
+// Peak stress away from supports and loads (THEORY 12.6, gpu::supportLoadMask). Cantilever 60 x 6 x 6
 // mm (0.5 mm voxels), clamped face at x = 0, line load of 13 N along -z at the bottom edge of the
 // tip. Beam theory: sigma(x) = 6 M(x) / (b h^2).
 // Criteria fixed before the first run:

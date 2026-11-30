@@ -18,7 +18,20 @@ struct BuildOrientation {
     double plateArea = 0;        // flat surface on the plate (facing straight down, within plateTol) [mm^2]
     double supportVolume = 0;    // upper bound: overhang area projected on the plate x its height [mm^3]
     double height = 0;           // print height along dir [mm]
+    // Layer-aware safety factor of the final part printed this way (THEORY 12.7); 0 = not known
+    // (isotropic material). Filled in by the caller from gpu::layerStrength.
+    double strengthSF = 0;
+    int strengthMode = -1;       // what governs it: 0 in the layers, 1 layers pulled apart, 2 layer bond sheared
 };
+
+// Index in `list` of the build direction a design was made printable for (OptSettings::overhangDir,
+// 0..5 = +X -X +Y -Y +Z -Z); list.size() if overhangDir < 0 or not found.
+size_t buildOrientationIndex(const std::vector<BuildOrientation>& list, int overhangDir);
+
+// The orientation to suggest from a list ranked by rankBuildOrientations. Without strength values
+// (all strengthSF 0): the first. With them: the first (least support) whose strengthSF reaches
+// requiredSF; if none does, the strongest (ties: the earlier one). Returns an index into `ranked`.
+size_t suggestBuildOrientation(const std::vector<BuildOrientation>& ranked, double requiredSF);
 
 // Scores the 26 directions of a cube's faces, edges and corners (6 axes, 12 edge diagonals,
 // 8 corner diagonals) and returns them sorted best first: least overhang area, ties (within 1 %

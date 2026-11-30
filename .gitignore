@@ -11,3 +11,6 @@ build-double/
 # test artifacts written to the working folder
 *.stl
 !samples/*.stl
+
+# app exports
+Exports/

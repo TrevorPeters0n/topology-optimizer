@@ -15,11 +15,16 @@ const std::vector<Material>& materialLibrary() {
     static const std::vector<Material> lib = {
         {"PLA", 3500.0, 0.36, 50.0, 1.24},
         // FDM prints are weaker across their layers than along the extruded lines (commonly about half,
-        // strongly dependent on temperature, layer height and cooling). With the print direction not
-        // part of the model, this entry uses that weaker value for every direction, so the safety
-        // factor holds however the part is printed. Stiffness and density as solid (printed with
-        // enough walls to be solid; docs/progress/bracket-3d-volume-study.md section 5).
+        // strongly dependent on temperature, layer height and cooling). This entry uses that weaker
+        // value for every direction (von Mises). That is close to, but not always on the safe side
+        // of, the layer-aware check below (wall bracket: 3.89 vs 3.63 in the suggested orientation;
+        // THEORY 12.7). Stiffness and density as solid (printed with enough walls to be solid;
+        // docs/progress/bracket-3d-volume-study.md section 5).
         {"PLA (FDM, across layers)", 3500.0, 0.36, 25.0, 1.24},
+        // The same print with the direction taken into account (THEORY 12.7): 50 MPa along the
+        // layers, 25 MPa pulling them apart, 25 / sqrt(3) = 14.4 MPa shearing the bond. The final
+        // part is checked per build direction and the suggested orientation includes its strength.
+        {"PLA (FDM, layer-aware)", 3500.0, 0.36, 50.0, 1.24, 25.0, 0.0},
         {"PETG", 2100.0, 0.38, 45.0, 1.27},
         {"ABS", 2200.0, 0.35, 40.0, 1.04},
         {"Standard resin", 2800.0, 0.35, 55.0, 1.18},
@@ -75,6 +80,8 @@ Problem loadProject(const std::string& path, OptSettings& s) {
     if (jm.contains("nu")) p.material.nu = jm["nu"];
     if (jm.contains("yield")) p.material.yield = jm["yield"];
     if (jm.contains("density")) p.material.density = jm["density"];
+    if (jm.contains("yield_across_layers")) p.material.yieldZ = jm["yield_across_layers"];
+    if (jm.contains("interlayer_shear")) p.material.shearZ = jm["interlayer_shear"];
 
     p.cls.assign(g.numElems(), Design);
     for (const json& r : j.value("regions", json::array())) {
