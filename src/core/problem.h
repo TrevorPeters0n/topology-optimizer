@@ -31,6 +31,11 @@ struct Material {
     double shearZ = 0.0;  // [MPa]
     bool layerAware() const { return yieldZ > 0 && yield > 0; }
     double interlayerShear() const { return shearZ > 0 ? shearZ : yieldZ / 1.7320508075688772; }
+    // How the part is printed, used only for the printed-mass estimate (THEORY 17.25): solid walls
+    // of printWall plus printInfill inside. The analysis itself assumes solid material. Defaults
+    // are typical slicer settings (two 0.4 mm perimeters, 15 % infill).
+    double printWall = 0.8;     // [mm]
+    double printInfill = 0.15;  // 0..1
 };
 
 struct LoadCase {

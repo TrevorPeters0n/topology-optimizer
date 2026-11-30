@@ -175,6 +175,32 @@ Start menu. Run it again after rebuilding to update the installed copy (close
 the app first). The CUDA runtime is linked statically; the NVIDIA driver is the
 only other requirement. The icon is drawn by `tools/make_icon.py`.
 
+### A zip to share (GitHub release)
+
+```powershell
+.\package.ps1 -Zip
+```
+
+Builds in `build-release\` with GPU code for compute capability 7.5, 8.6 and
+12.0 (`TOPOPT_CUDA_ARCH=75-real;86-real;120`, passed through the environment
+because cmd splits a `;` argument). That covers RTX 20, 30, 40 (8.6 code runs
+on 8.9) and 50, plus PTX for later GPUs. It then writes
+`dist\TopologyOptimizer-<commit>-win64.zip` (about 33 MB: programs, DLLs,
+runtime, samples, docs, `READ ME FIRST.txt`). It installs nothing. The
+everyday build stays at 8.6 only: three architectures triple the kernel
+compile time.
+
+To publish it: on GitHub, **Releases** > **Draft a new release**, a tag such
+as `v0.1`, then drag the zip into the assets box.
+
+At start-up the app and the CLI run a test kernel (`gpu::gpuProblem`). With
+no NVIDIA driver or GPU, a driver older than CUDA 13, or a GPU this build has
+no code for, they say so instead of failing at the first solve. The app shows
+it as the first card under "Ready to run?" and blocks the run. The CLI exits
+with code 2. Check: `test_gpu_check` (a kernel built only for 7.5, which an
+8.x GPU cannot run), and `CUDA_VISIBLE_DEVICES=-1 build\topopt_cli.exe info`
+for the no-GPU message.
+
 ## Generating a part
 
 In the app: "Generate a part" (or "Example: wall bracket") on the welcome

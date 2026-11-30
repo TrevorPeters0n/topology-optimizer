@@ -29,6 +29,7 @@
 #ifdef TOPOPT_APP_GPU
 #include "gpu/analysis.h"
 #include "gpu/optimizer.h"
+#include "gpu/device.h"
 #endif
 
 #define GLFW_INCLUDE_NONE
@@ -123,6 +124,7 @@ struct Runner {
     std::string exportedPath;
     size_t exportTriangles = 0, exportOpenEdges = 0;
     double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
+    PrintedVolume exportPrinted;
     double exportMinSFAlong = 0;  // layer-aware material: the safety factor along the layers only (exportMinSF is per orientation)
     std::vector<BuildOrientation> orientations; // print orientations, best first (THEORY 17.19)
     size_t orientSuggested = 0;   // index into orientations
@@ -415,6 +417,7 @@ struct Runner {
         partRamp = ramp;
         if (!path.empty()) exportedPath = path;
         exportTriangles = v.triangles; exportOpenEdges = v.openEdges; exportVolume = v.meshVolume; exportMassPct = v.massChangePct;
+        exportPrinted = v.printed;
         exportMinSFAlong = v.surfaceMinSafetyFactorAway;
         exportMinSF = v.layer.empty() || orient.empty() ? v.surfaceMinSafetyFactorAway : orient[sug].strengthSF;
         orientations = orient;
@@ -481,6 +484,8 @@ struct App {
     std::vector<uint8_t> resultCls;
     bool haveResult = false, runFinished = false;
     std::string runMessage, runError;
+    std::string gpuIssue; // start-up GPU check (gpu::gpuProblem); non-empty blocks runs
+    Issue gpuCard;        // the same, as the first card of "Ready to run?"
     std::vector<std::string> warnings;
     double runGpuMB = 0;
     char projectPath[1024] = "";
@@ -512,6 +517,7 @@ struct App {
     std::string exportedPath;
     size_t exportTriangles = 0, exportOpenEdges = 0;
     double exportVolume = 0, exportMassPct = 0, exportMinSF = 0;
+    PrintedVolume exportPrinted;
     double exportMinSFAlong = 0;  // layer-aware material: the safety factor along the layers only (exportMinSF is per orientation)
     std::vector<BuildOrientation> orientations; // print orientations, best first (THEORY 17.19)
     size_t orientSuggested = 0;   // index into orientations
@@ -1286,6 +1292,7 @@ bool prepareProblem(App& app, Problem& p) {
 }
 
 void startRun(App& app) {
+    if (!app.gpuIssue.empty()) { app.runError = app.gpuIssue; return; }
     if (app.genMode) {
         app.runError.clear();
         app.warnings.clear();
@@ -1398,6 +1405,7 @@ void pollRunner(App& app) {
             app.exportedPath = r.exportedPath;
             app.exportTriangles = r.exportTriangles; app.exportOpenEdges = r.exportOpenEdges;
             app.exportVolume = r.exportVolume; app.exportMassPct = r.exportMassPct; app.exportMinSF = r.exportMinSF;
+            app.exportPrinted = r.exportPrinted;
             app.orientations = r.orientations;
             app.orientSuggested = r.orientSuggested; app.orientFixed = r.orientFixed; app.exportMinSFAlong = r.exportMinSFAlong;
             app.verifyRows = r.verifyRows;
@@ -1509,6 +1517,7 @@ bool checksCurrent(const App& app) { return app.fullSig == app.sig; }
 // All issues that apply to the setup as it is now.
 std::vector<const Issue*> currentIssues(const App& app) {
     std::vector<const Issue*> v;
+    if (!app.gpuIssue.empty()) v.push_back(&app.gpuCard);
     const bool full = checksCurrent(app) && !hasErrors(app.quickIssues);
     for (const Issue& i : app.quickIssues) {
         // The full check's "flies free" card (with the accelerations) replaces the quick one.
@@ -2371,6 +2380,17 @@ void drawSetupWindow(App& app, float height) {
         ImGui::SetNextItemWidth(S(70)); ImGui::InputDouble("g/cm^3", &app.material.density, 0, 0, "%.2f");
         app.material.E = std::max(app.material.E, 1e-6);
         app.material.nu = std::clamp(app.material.nu, 0.0, 0.49);
+        ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("walls [mm]", &app.material.printWall, 0, 0, "%.2f"); ImGui::SameLine();
+        {
+            double pct = 100 * app.material.printInfill;
+            ImGui::SetNextItemWidth(S(70));
+            if (ImGui::InputDouble("infill [%]", &pct, 0, 0, "%.0f")) app.material.printInfill = std::clamp(pct, 0.0, 100.0) / 100;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Slicer settings, used only for the printed-mass estimate of the final part.\n"
+                              "'walls': solid shell thickness, perimeters x line width (2 x 0.4 mm = 0.8).\n"
+                              "The strength results assume solid material.");
+        app.material.printWall = std::max(app.material.printWall, 0.0);
         ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("across layers [MPa]", &app.material.yieldZ, 0, 0, "%.0f"); ImGui::SameLine();
         ImGui::SetNextItemWidth(S(70)); ImGui::InputDouble("shear [MPa]", &app.material.shearZ, 0, 0, "%.1f");
         if (ImGui::IsItemHovered())
@@ -2952,6 +2972,21 @@ void drawRunWindow(App& app, float width, float height) {
             }
             ImGui::TextColored(app.exportOpenEdges == 0 ? ImVec4(0.75f, 0.75f, 0.75f, 1) : ImVec4(1, 0.35f, 0.35f, 1), "%zu triangles, %s, %.4g mm^3", app.exportTriangles,
                                app.exportOpenEdges == 0 ? "watertight" : "NOT watertight", app.exportVolume);
+            if (app.exportPrinted.solid > 0) {
+                const PrintedVolume& pv = app.exportPrinted;
+                const Material& m = app.material;
+                if (m.density > 0)
+                    ImGui::Text("Printed (%.2g mm walls, %.0f %% infill): about %.3g g", m.printWall, 100 * m.printInfill, pv.printed * m.density / 1000.0);
+                else
+                    ImGui::Text("Printed (%.2g mm walls, %.0f %% infill): about %.4g mm^3", m.printWall, 100 * m.printInfill, pv.printed);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Estimate of what a slicer prints: solid within the wall thickness of the surface,\n"
+                                      "infill deeper inside. %.0f %% of this part's volume is deeper than the walls;\n"
+                                      "solid it would weigh %.3g g. Set walls and infill in the material step (as\n"
+                                      "'walls' = perimeters x line width). The strength results assume solid material:\n"
+                                      "where the part is thick, print it with more walls or infill.",
+                                      100 * pv.core / pv.solid, m.density > 0 ? pv.solid * m.density / 1000.0 : 0.0);
+            }
             ImGui::TextDisabled("Boundary voxels weighted by how much of them is\ninside the part; peak extrapolated to the surface.\nReads about 11 / 7 / 3 %% low on a hole 12 / 16 / 24\nvoxels across. The safety factor uses the peak away\nfrom supports and loads (see * above).\nThe colour views show this model.");
         } else {
             ImGui::TextDisabled("Analysing the final part...");
@@ -3320,6 +3355,11 @@ int main(int argc, char** argv) {
     int rc = 0;
     {
         App app;
+        app.gpuIssue = gpu::gpuProblem();
+        app.gpuCard = Issue{Issue::Error, "The graphics card cannot be used", app.gpuIssue,
+                            {"Install or update the NVIDIA driver (NVIDIA app, or nvidia.com/drivers), then start the program again.",
+                             "Meanwhile, setting up a part and opening or saving files still work."}};
+        if (!app.gpuIssue.empty()) std::fprintf(stderr, "GPU check: %s\n", app.gpuIssue.c_str());
         gfx::Shader shader;
         try {
             shader.build();

@@ -1,12 +1,10 @@
 # Working through the improvement list
 
-> **Reminders (2026-11-28):**
-> 1. **Run the full test suite** (`test.bat`, about an hour; best on the
->    140 W charger) on the uncommitted work: the safety-factor search,
->    exports to `Exports\`, the manuals, the app scripting flags. Then
->    **commit and push**. Nothing has been pushed yet.
-> 2. **Item #10:** strength per print orientation done (2026-11-29); the
->    printed-mass estimate (infill, walls) is still open.
+> **Status (2026-11-30):** pushed to
+> https://github.com/TrevorPeters0n/topology-optimizer (main). Items #8 and
+> #10 are complete (printed-mass estimate, #14 below). #14 makes the program
+> shareable. Still open: #3 teardrop holes, #7, #9, the rest of #11 (NEMA 17
+> rerun with support-free printing and minimum thickness).
 
 The list is from the full 3D test ([bracket-3d-test.md](bracket-3d-test.md),
 section 5), extended by the volume study
@@ -22,12 +20,13 @@ what was done for each item, what was measured, and what is still open.
 | 5 | Bolt-path clearance only where a bolt needs it | **done** (2026-11-29): per hole, `head_side` +-1 clears the bore, the head and tool room on one side and the shank on the other (`head_dia_mm`, `head_clear_mm`, `shank_clear_mm`); 0 keeps the whole axis (default). App: "clear zone" under the hole. THEORY 17.24, test_generate part 5a |
 | 6 | Coarse-to-fine speed-up | **done**, with adaptive steps, early tolerance and a 0.1 % plateau: x3.8-4.1 (docs/SPEEDUP_OPTIONS.md) |
 | 7 | Re-check the quad perimeter rail | open |
-| 8 | FDM material (strength across layers), infill-aware mass | material "PLA (FDM, across layers)" added (yield 25 MPa); infill-aware mass open |
+| 8 | FDM material (strength across layers), infill-aware mass | material "PLA (FDM, across layers)" added (yield 25 MPa); infill-aware mass **done** (2026-11-30, see #10) |
 | 9 | Thin surface at low volume fractions | **open**: scaling the tolerance with the volume was tried and rejected (below) |
-| 10 | Strength that accounts for print orientation and layer lines (stress across layers, interlayer shear, orientation chosen for strength too), and a printed-mass estimate | strength **done** (2026-11-29): material "PLA (FDM, layer-aware)" (50 along / 25 across / 14.4 MPa bond shear; `yield_across_layers_MPa`, `interlayer_shear_MPa`); the final part is checked for all 13 layer orientations; the suggested orientation is the least-support one that reaches the required safety factor (else the strongest), and its factor is the one acted on (warning, JSON, volume search). `topopt_cli check --material` re-checks a part. THEORY 12.7, test_layer_strength. Wall bracket: +X (suggested) 3.63, -Y 7.04, along the layers only 7.77. Printed-mass estimate still open |
+| 10 | Strength that accounts for print orientation and layer lines (stress across layers, interlayer shear, orientation chosen for strength too), and a printed-mass estimate | strength **done** (2026-11-29): material "PLA (FDM, layer-aware)" (50 along / 25 across / 14.4 MPa bond shear; `yield_across_layers_MPa`, `interlayer_shear_MPa`); the final part is checked for all 13 layer orientations; the suggested orientation is the least-support one that reaches the required safety factor (else the strongest), and its factor is the one acted on (warning, JSON, volume search). `topopt_cli check --material` re-checks a part. THEORY 12.7, test_layer_strength. Wall bracket: +X (suggested) 3.63, -Y 7.04, along the layers only 7.77. Printed-mass estimate **done** (2026-11-30): solid within `print_wall_mm` (0.8) of the surface, `print_infill` (15 %) deeper; distance transform plus exact mesh distance near the boundary (THEORY 17.25, test_printed_mass: cube exact, cylinder 0.14 %). Final-part report, `check`, summary.json and the app. Wall bracket (4 mm minimum): 20.9 g solid, about 10.3 g printed; 60 % of its volume is deeper than the walls, so the report notes that the safety factors assume solid material |
 | 11 | "Printable without supports" together with the minimum thickness | **fixed, partly** (2026-11-29): the thickness rule now applies to the printed density (filtered again) and switches on at beta = 8 (THEORY 17.22). Wall bracket, 15 %, 3 mm: volume 0.1503 (was 0.233); the rule ends at g = 2.3e-6 against 1e-6 (3.5 % of the surface under 2.5 mm, mostly just above the build plate), shown as a tip in the setup check. Each iteration ~1.6 x the overhang rule alone (both filters run on the CPU). The NEMA 17 mount (8 %) is not rerun yet: 9 s per fine iteration, for the 140 W charger |
 | 12 | Voxel-model report with "printable without supports" | **fixed** (2026-11-29): the post-run analysis applied the overhang filter a second time to the printed density. It now analyses the field as given; test_manufacturing part 5 checks the analysis against the optimizer (rel. error 1e-8, limit 1 %) |
 | 13 | Volume fraction just above the features' share | **fixed** (2026-11-29): the share check (fill-weighted, as the optimizer counts it) ran only in the app's background check, never in the CLI, and the app could start a run before it finished. It now also runs right before every run (CLI and app), warns above 80 % of the volume fraction, and the coarse stage is skipped when its features take more than 90 % (test_volume_search part D). On the NEMA 17 sample the coarse grid's share is in fact lower (5.30 % vs 5.40 %) |
+| 14 | Share the program: runs on other people's PCs | **done** (2026-11-30): `package.ps1 -Zip` builds for RTX 20/30/40/50 (compute 7.5, 8.6, 12.0 + PTX) and writes a portable zip for a GitHub release; app and CLI check the GPU at start-up (no driver / no GPU / driver too old / no code for this GPU) and say what to do instead of failing at the first solve (test_gpu_check; no-GPU case checked with CUDA_VISIBLE_DEVICES=-1). README with the example part's stress and deflection |
 
 ## 1. Lightest part that is strong enough
 

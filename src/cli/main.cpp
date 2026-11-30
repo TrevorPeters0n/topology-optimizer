@@ -57,6 +57,23 @@ void printMemory() {
                 (totalB - freeB) / 1048576.0);
 }
 
+// Printed-mass estimate of the final part (THEORY 17.25).
+void printPrinted(const Material& m, const PrintedVolume& p) {
+    if (p.solid <= 0) return;
+    const double core = 100 * p.core / p.solid;
+    if (m.density > 0)
+        std::printf("  printed with %.2g mm walls and %.0f %% infill: about %.3g g (solid %.3g g; %.0f %% of the volume is deeper than the walls)\n",
+                    m.printWall, 100 * m.printInfill, p.printed * m.density / 1000.0, p.solid * m.density / 1000.0, core);
+    else
+        std::printf("  printed with %.2g mm walls and %.0f %% infill: about %.4g mm^3 of material (%.0f %% of the volume is deeper than the walls)\n",
+                    m.printWall, 100 * m.printInfill, p.printed, core);
+    // The analysis assumes solid material; with much of the part on infill it overstates the strength.
+    if (core > 10 && m.printInfill < 0.999)
+        std::printf("  note: stiffness and safety factors assume solid material; for those, print with 100 %% infill (or walls of %.2g mm or more)\n",
+                    p.maxDepth);
+    std::printf("  (printed-mass estimate: sample %.3g mm, %.1f s)\n", p.sample, p.seconds);
+}
+
 void printAnalysis(const Problem& prob, const gpu::Analysis& a, double minSF) {
     std::printf("Optimized field, all-or-nothing voxel model (von Mises at voxel centres, density >= 0.5; peaks at curved or stepped surfaces are unreliable here):\n");
     std::printf("  %-20s %14s %12s %12s %10s %12s\n", "load case", "compl. [N mm]", "max vM [MPa]", "p99.9 [MPa]", "safety f.", "max |u| [mm]");
@@ -258,7 +275,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
 
     double finalSF = 0;
     nlohmann::json finalCases;
-    nlohmann::json orientJs;
+    nlohmann::json orientJs, printJs;
     // Final part: the smooth surface that would be exported (clipped by the true CAD surface when
     // the geometry is known), analysed with partial-volume voxels, peak stress extrapolated to the
     // surface. These are the numbers to act on (docs/THEORY.md section 12).
@@ -279,6 +296,13 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
                     v.meshVolume, v.massChangePct);
         if (prob.material.density > 0) std::printf(", mass %.4g g", v.meshVolume * prob.material.density / 1000.0);
         std::printf("\n");
+        printPrinted(prob.material, v.printed);
+        printJs = {{"solid_volume_mm3", v.printed.solid}, {"printed_volume_mm3", v.printed.printed}, {"print_wall_mm", prob.material.printWall},
+                   {"print_infill", prob.material.printInfill}, {"core_volume_mm3", v.printed.core}};
+        if (prob.material.density > 0) {
+            printJs["solid_mass_g"] = v.printed.solid * prob.material.density / 1000.0;
+            printJs["printed_mass_g"] = v.printed.printed * prob.material.density / 1000.0;
+        }
         if (!exportPath.empty()) std::printf("  written to %s\n", exportPath.c_str());
         // Build orientation for FDM printing (THEORY 17.19) and, with a layer-aware material, the
         // safety factor per build direction (THEORY 12.7).
@@ -355,6 +379,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         if (!finalCases.is_null()) {
             js["final_part"] = {{"min_safety_factor", finalSF}, {"load_cases", finalCases}};
             if (!orientJs.is_null()) for (auto it = orientJs.begin(); it != orientJs.end(); ++it) js["final_part"][it.key()] = it.value();
+            if (!printJs.is_null()) for (auto it = printJs.begin(); it != printJs.end(); ++it) js["final_part"][it.key()] = it.value();
         }
         js["compliance_Nmm"] = fin.compliance;
         js["seconds"] = total;
@@ -467,7 +492,14 @@ int main(int argc, char** argv) {
                 "  topopt_cli solve <nx> <ny> <nz> [--rtol r]   one finite-element solve (timing)\n");
             return args.empty() ? 1 : 0;
         }
-        if (args[0] == "info") {
+        // Commands that use the GPU first check that it can run this build's kernels.
+        const bool cpuOnly = args[0] == "thickness" || args[0] == "voxelize" || args[0] == "isosurface" ||
+                             (args[0] == "generate" && (flag("--example") || flag("--quad")));
+        if (!cpuOnly) {
+            const std::string gp = gpu::gpuProblem();
+            if (!gp.empty()) { std::fprintf(stderr, "error: %s\n", gp.c_str()); return 2; }
+        }
+        if (args[0] == "info" || args[0] == "materials") {
             std::printf("Device: %s\n", gpu::deviceName());
             printMemory();
             std::printf("Material library (E [MPa], nu, yield [MPa]; layer-aware prints also: across the layers, interlayer shear [MPa]):\n");
@@ -542,6 +574,7 @@ int main(int argc, char** argv) {
             std::printf("%s: %zu triangles, %s, %.5g mm^3", args[2].c_str(), v.triangles, v.openEdges == 0 ? "watertight" : "NOT watertight", v.meshVolume);
             if (gs.material.density > 0) std::printf(", %.4g g of %s", v.meshVolume * gs.material.density / 1000.0, gs.material.name.c_str());
             std::printf(" (%.1f s)\n", now() - t0);
+            printPrinted(gs.material, v.printed);
             std::printf("  %-24s %14s %13s %9s   %-26s %13s   %s\n", "load case", "compl. [N mm]", "peak vM [MPa]", "safety f.", "at x, y, z [mm]", "incl. supp.",
                         "at x, y, z [mm]");
             for (size_t i = 0; i < gm.problem.cases.size(); ++i) {

@@ -250,8 +250,11 @@ feature must have a limit (checker error otherwise).
 ### 3.6 Material and shape rules
 
 - `material`: `{name, E_MPa, nu, yield_MPa, density_g_cm3,
-  yield_across_layers_MPa, interlayer_shear_MPa}`. The last two are 0 by
-  default, which means isotropic. With `yield_across_layers_MPa` > 0,
+  yield_across_layers_MPa, interlayer_shear_MPa, print_wall_mm,
+  print_infill}`. `print_wall_mm` (default 0.8) and `print_infill` (0..1,
+  default 0.15) are the slicer settings for the printed-mass estimate only
+  (THEORY 17.25); the analysis assumes solid material. The two layer keys
+  are 0 by default, which means isotropic. With `yield_across_layers_MPa` > 0,
   `yield_MPa` is the strength along the layers, and the final part is checked
   for every print orientation (THEORY 12.7). `interlayer_shear_MPa` 0 means
   across / sqrt 3. Library (`topopt_cli info`):
@@ -366,7 +369,11 @@ topopt_cli generate <setup.generate.json> [--export <part.stl>] [--out <dir>] [o
 **Exit codes:**
 
 - 0 = done;
-- 2 = setup errors (printed as `ERROR: ...`; nothing was run);
+- 2 = setup errors (printed as `ERROR: ...`; nothing was run), or the GPU
+  cannot be used (`error: No NVIDIA graphics card found ...`, `... driver is
+  too old ...`, `... has no GPU code for ...`). Commands that need no GPU
+  (`thickness`, `voxelize`, `isosurface`, `generate --example/--quad`) still
+  run;
 - 1 = a safety-factor search found no passing volume, or another failure.
 
 **Run time** (RTX 3050 laptop, 2 mm minimum, so 0.667 mm voxels):
@@ -414,6 +421,13 @@ Lines in order. Parse these:
       and loads (a singularity of the rigid support, not a material stress)
       and its location.
     - The deflection-limit table, if any.
+    - `printed with W mm walls and I % infill: about M g (solid S g; C % of
+      the volume is deeper than the walls)`: printed-mass estimate. With
+      C > 10 a `note:` follows. It says the safety factors assume solid
+      material and gives the wall thickness that prints the part solid.
+      `summary.json` `final_part`: `printed_mass_g`, `solid_mass_g`,
+      `printed_volume_mm3`, `core_volume_mm3`, `print_wall_mm`,
+      `print_infill`.
     - `Lowest safety factor of the final part S` or `WARNING: lowest safety
       factor ... below ...`.
       - With a layer-aware material it reads `... printed +X, layer-aware

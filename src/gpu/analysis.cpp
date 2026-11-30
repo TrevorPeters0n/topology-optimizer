@@ -345,6 +345,7 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
         }
     }
     if (problem.material.layerAware()) r.layer = layerStrength(problem, mesh, r.meshAnalysis, bcMask);
+    r.printed = printedVolume(mesh, {problem.material.printWall, problem.material.printInfill});
     return r;
 }
 

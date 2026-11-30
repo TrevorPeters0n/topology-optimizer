@@ -501,6 +501,7 @@ double* dotScratch() {
     return p;
 }
 
+__global__ void kProbe(int* out) { if (out) *out = 1; }
 } // namespace
 
 // ---------------------------------------------------------------- wrappers
@@ -668,5 +669,12 @@ void fill(size_t n, real v, real* x) {
     checkLaunch("fill");
 }
 void sync() { check(cudaDeviceSynchronize(), "cudaDeviceSynchronize"); }
+
+int probeKernelLaunch() {
+    kProbe<<<1, 1>>>(nullptr);
+    cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+    return static_cast<int>(e);
+}
 
 } // namespace topopt::gpu

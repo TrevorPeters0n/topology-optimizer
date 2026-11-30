@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace topopt::gpu {
@@ -10,6 +11,16 @@ size_t deviceBytesAllocated();   // bytes currently held by DeviceBuffers
 size_t deviceBytesPeak();
 void deviceMemInfo(size_t& freeBytes, size_t& totalBytes); // cudaMemGetInfo
 const char* deviceName();
+
+// Empty when an NVIDIA GPU is present and can run this build's kernels. Otherwise a message for
+// the user: what is wrong (no NVIDIA driver or GPU, driver too old, GPU generation this build has
+// no kernels for) and what to do. Checked once, then cached; call it before any other GPU use.
+std::string gpuProblem();
+// The same check with a given test-kernel launch (returns a cudaError_t); tests pass a kernel
+// built for another architecture.
+std::string gpuProblemWith(int (*probeLaunch)());
+// Compute capabilities this build has kernels for, e.g. "7.5, 8.6, 12.0".
+std::string builtArchitectures();
 
 void* deviceAlloc(size_t bytes);
 void deviceFree(void* p, size_t bytes);

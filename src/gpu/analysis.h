@@ -2,6 +2,7 @@
 // verification step. See docs/THEORY.md sections 8 and 9.
 #pragma once
 #include "../core/mesh.h"
+#include "../core/printed_mass.h"
 #include "../core/problem.h"
 #include "solver.h"
 #include <array>
@@ -108,6 +109,8 @@ struct VerifyReport {
     // With a layer-aware material: the same check per build direction (layers), away from
     // supports and loads. Empty otherwise.
     std::vector<LayerStrength> layer;
+    // Printed-mass estimate with the material's wall and infill settings (THEORY 17.25).
+    PrintedVolume printed;
     Analysis meshAnalysis;
 };
 

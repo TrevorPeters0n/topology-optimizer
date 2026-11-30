@@ -18,6 +18,10 @@ if(CMAKE_CUDA_COMPILER)
   # PTX, which fails ("PTX was compiled with an unsupported toolchain") whenever the installed
   # driver is older than the toolkit (here: toolkit 13.5, driver supporting CUDA 13.3).
   set(TOPOPT_CUDA_ARCH "86" CACHE STRING "CUDA architecture(s) to compile for, e.g. 86 or 75;86")
+  # The environment variable wins (package.ps1 -Zip sets it: cmd splits a ';' list on the command line).
+  if(DEFINED ENV{TOPOPT_CUDA_ARCH})
+    set(TOPOPT_CUDA_ARCH "$ENV{TOPOPT_CUDA_ARCH}" CACHE STRING "CUDA architecture(s) to compile for" FORCE)
+  endif()
   set(CMAKE_CUDA_ARCHITECTURES "${TOPOPT_CUDA_ARCH}")
   enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 17)
@@ -75,7 +79,7 @@ if(OpenCASCADE_FOUND)
 endif()
 
 enable_testing()
-set(CPU_TESTS test_mma test_voxelize test_step test_isosurface test_fill test_supports test_fingerprint test_pressure test_diagnose test_templates test_wall_thickness test_orientation test_warm_start test_volume_search test_export_quality)
+set(CPU_TESTS test_mma test_printed_mass test_voxelize test_step test_isosurface test_fill test_supports test_fingerprint test_pressure test_diagnose test_templates test_wall_thickness test_orientation test_warm_start test_volume_search test_export_quality)
 
 if(TOPOPT_HAVE_CUDA)
   # ---- gpu (CUDA kernels + C++ drivers) ----
@@ -83,6 +87,10 @@ if(TOPOPT_HAVE_CUDA)
   add_library(topopt_gpu STATIC ${GPU_SRC})
   target_include_directories(topopt_gpu PUBLIC src)
   target_link_libraries(topopt_gpu PUBLIC topopt_core CUDA::cudart)
+  # For the start-up check's message ("built for compute capability 7.5, 8.6, ...").
+  # ',' instead of ';': a ';' would split the definition into several CMake list items.
+  string(REPLACE ";" "," TOPOPT_CUDA_ARCH_COMMAS "${TOPOPT_CUDA_ARCH}")
+  target_compile_definitions(topopt_gpu PRIVATE TOPOPT_CUDA_ARCH_LIST="${TOPOPT_CUDA_ARCH_COMMAS}")
   if(TOPOPT_DOUBLE)
     target_compile_definitions(topopt_gpu PUBLIC TOPOPT_DOUBLE)
   endif()
@@ -135,6 +143,11 @@ foreach(src ${TEST_SRC})
   elseif(TOPOPT_HAVE_CUDA)
     add_executable(${name} ${src})
     target_link_libraries(${name} PRIVATE topopt_gpu)
+    if(name STREQUAL "test_gpu_check")
+      # A test kernel built only for compute capability 7.5, which an 8.x or 12.x GPU cannot run.
+      target_sources(${name} PRIVATE tests/gpu_check_probe75.cu)
+      set_property(TARGET ${name} PROPERTY CUDA_ARCHITECTURES 75-real)
+    endif()
   else()
     continue()
   endif()

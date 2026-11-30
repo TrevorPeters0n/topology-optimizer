@@ -143,4 +143,8 @@ void fill(size_t n, real value, real* x);
 
 void sync();
 
+// Launches an empty kernel and waits for it; returns the cudaError_t (e.g. no kernel image for
+// this GPU's architecture). Used by gpuProblem() in device.h.
+int probeKernelLaunch();
+
 } // namespace topopt::gpu

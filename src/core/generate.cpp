@@ -1726,7 +1726,8 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
     j["voxel_size_mm"] = s.voxelSize;
     j["margin_mm"] = {s.margin[0], s.margin[1], s.margin[2], s.margin[3], s.margin[4], s.margin[5]};
     j["material"] = {{"name", s.material.name}, {"E_MPa", s.material.E}, {"nu", s.material.nu}, {"yield_MPa", s.material.yield}, {"density_g_cm3", s.material.density},
-                     {"yield_across_layers_MPa", s.material.yieldZ}, {"interlayer_shear_MPa", s.material.shearZ}};
+                     {"yield_across_layers_MPa", s.material.yieldZ}, {"interlayer_shear_MPa", s.material.shearZ},
+                     {"print_wall_mm", s.material.printWall}, {"print_infill", s.material.printInfill}};
     j["export_upsample"] = s.exportUpsample;
     j["smooth_iters"] = s.smoothIters;
     for (const Feature& f : s.features)
@@ -1780,6 +1781,7 @@ GenerateSetup loadGenerate(const std::string& path) {
         s.material.E = m.value("E_MPa", 2000.0); s.material.nu = m.value("nu", 0.3);
         s.material.yield = m.value("yield_MPa", 0.0); s.material.density = m.value("density_g_cm3", 0.0);
         s.material.yieldZ = m.value("yield_across_layers_MPa", 0.0); s.material.shearZ = m.value("interlayer_shear_MPa", 0.0);
+        s.material.printWall = m.value("print_wall_mm", Material{}.printWall); s.material.printInfill = m.value("print_infill", Material{}.printInfill);
     }
     s.exportUpsample = j.value("export_upsample", s.exportUpsample);
     s.smoothIters = j.value("smooth_iters", s.smoothIters);

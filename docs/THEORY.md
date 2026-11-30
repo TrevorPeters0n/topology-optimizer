@@ -1764,3 +1764,42 @@ Per hole, `head_side` (+1 / -1) now clears only the bolt's own room:
 
 `head_side` 0 keeps the old behaviour, which is also the default, so existing
 setups are unchanged.
+
+### 17.25 Printed-mass estimate (walls and infill)
+
+The mass reported so far is the solid volume times the density. A slicer
+prints solid walls (perimeters, top and bottom layers) and fills the inside
+sparsely, so the printed part is lighter. The estimate takes everything
+within `print_wall_mm` (default 0.8 mm: two 0.4 mm perimeters) of the
+surface as solid and the rest at `print_infill` (default 15 %):
+
+    V_printed = V_shell + infill * V_core
+
+Method (core/printed_mass.cpp):
+
+1. Sample the exported mesh's inside on a grid of spacing s = wall / 3,
+   coarser if that would exceed 30 M samples.
+2. Exact Euclidean distance transform (Felzenszwalb and Huttenlocher):
+   for every inside sample, the distance D s to the nearest outside sample.
+3. The surface lies between that outside sample and the inside one, so the
+   depth is at most D s. If D s < wall, the sample is shell. If D s >= wall
+   + sqrt(3) s (a sample diagonal of margin), it is core. In between, the
+   exact distance to the mesh decides.
+4. Split the mesh's exact volume in the sampled shell / core ratio, so the
+   staircase of the sampled total cancels.
+
+Taking the depth as (D - 1/2) s instead, which is right for an
+axis-aligned wall, put 5 % too much shell into a cylinder. Near a curved
+or oblique wall the nearest outside sample is closer than half a sample
+beyond the surface.
+
+Validation (test_printed_mass; criteria fixed first): cube, 4 mm plate,
+cylinder (256-gon) within 2 % of the exact offsets (results: exact, 0.04 %,
+0.14 %); a 1.2 mm plate, thinner than two walls, prints solid. A
+317 k-triangle bracket takes 1.9 s (four samples per wall: 4.7 s, same
+result).
+
+The analysis itself assumes solid material. Where much of the volume is
+deeper than the walls, the printed part is less stiff and less strong
+than reported. The report then says so and gives the wall thickness that
+would print the part solid (the deepest point, within a sample).
