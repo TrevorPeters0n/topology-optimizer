@@ -24,6 +24,7 @@
 #include "core/project_io.h"
 #include "core/setup.h"
 #include "core/generate.h"
+#include "core/print_export.h"
 #include <functional>
 #include "core/supports.h"
 #include "core/voxelize.h"
@@ -33,6 +34,7 @@
 #include "core/warm_start.h"
 #include "core/orientation.h"
 #include "gpu/analysis.h"
+#include "gpu/buckling.h"
 #include "gpu/optimizer.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -55,6 +57,23 @@ void printMemory() {
     std::printf("GPU memory: %.1f MB in solver buffers (peak %.1f MB); device total %.0f MB, in use by all processes %.0f MB\n",
                 gpu::deviceBytesAllocated() / 1048576.0, gpu::deviceBytesPeak() / 1048576.0, totalB / 1048576.0,
                 (totalB - freeB) / 1048576.0);
+}
+
+bool gNoBuckling = false; // --no-buckling
+
+// Buckling check of a generated part (THEORY 17.28): the load factor at which it buckles, next
+// to the strength safety factor `strengthSF`; `requiredSF` is what the part should reach.
+gpu::PartBuckling printBuckling(const GenerateSetup& gs, const TriMesh& mesh, const Problem& prob) {
+    const gpu::PartBuckling pb = gpu::bucklingOfGeneratedPart(gs, mesh);
+    std::printf("  Buckling (linear, voxels of %.3g and %.3g mm, extrapolated; %.1f s):\n", pb.voxel, 2 * pb.voxel, pb.seconds);
+    for (size_t i = 0; i < pb.factor.size(); ++i) {
+        if (i >= prob.cases.size() || !pb.fine.cases[i].enabled) continue;
+        const gpu::BucklingCase& c = pb.fine.cases[i];
+        if (pb.factor[i] <= 0) { std::printf("    %-24s does not buckle (nothing is compressed enough)\n", prob.cases[i].name.c_str()); continue; }
+        std::printf("    %-24s buckles at about %.3g x the loads (%.3g at %.3g mm), folding most at (%.1f, %.1f, %.1f)%s\n", prob.cases[i].name.c_str(),
+                    pb.factor[i], pb.fineFactor[i], pb.voxel, c.at[0], c.at[1], c.at[2], c.converged ? "" : "  [eigen solver did not converge]");
+    }
+    return pb;
 }
 
 // Printed-mass estimate of the final part (THEORY 17.25).
@@ -103,49 +122,79 @@ const char* layerModeName(int m) { return m == 0 ? "in the layers" : m == 1 ? "l
 // safety factor per build direction (THEORY 12.7). Returns the safety factor to act on: with a
 // layer-aware material the one in the suggested orientation (or the build direction the design was
 // made printable for), else the isotropic one. `js` (optional) gets the table.
+// One any-angle print orientation (THEORY 17.27) as JSON.
+nlohmann::json orientationJson(const Problem& prob, const BuildOrientation& o, bool layer) {
+    nlohmann::json r = {{"name", o.name}, {"up", {o.dir[0], o.dir[1], o.dir[2]}}, {"plate_side", {-o.dir[0], -o.dir[1], -o.dir[2]}},
+                        {"support_share", o.overhangShare}, {"plate_area_mm2", o.plateArea}, {"height_mm", o.height}};
+    if (o.strengthSF > 0) r["safety_factor"] = o.strengthSF;
+    if (layer && o.strengthMode >= 0) r["governed_by"] = layerModeName(o.strengthMode);
+    if (o.strengthCase >= 0 && o.strengthCase < int(prob.cases.size())) r["governing_case"] = prob.cases[o.strengthCase].name;
+    return r;
+}
+
+void printAnyAngle(const Problem& prob, const char* what, const BuildOrientation& o, bool layer) {
+    std::printf("    %-17s up = %s (the side facing (%.2f, %.2f, %.2f) goes on the plate): %.1f %% needs support, %.0f mm^2 flat on the plate, %.1f mm tall",
+                what, o.name.c_str(), -o.dir[0] + 0.0, -o.dir[1] + 0.0, -o.dir[2] + 0.0, 100 * o.overhangShare, o.plateArea, o.height);
+    if (o.strengthSF > 0) {
+        std::printf(", SF %.2f", o.strengthSF);
+        if (layer && o.strengthMode >= 0 && o.strengthCase >= 0)
+            std::printf(" (%s, '%s'): predicted to break at about %.2f x the loads", layerModeName(o.strengthMode), prob.cases[o.strengthCase].name.c_str(), o.strengthSF);
+    }
+    std::printf("\n");
+}
+
 double reportOrientation(const Problem& prob, const OptSettings& set, const TriMesh& mesh, const gpu::VerifyReport& v, double minSF,
-                         nlohmann::json* js = nullptr) {
+                         nlohmann::json* js = nullptr, BuildOrientation* chosen = nullptr, bool* madePrintable = nullptr) {
     std::vector<BuildOrientation> bo = rankBuildOrientations(mesh);
     if (bo.empty()) return v.surfaceMinSafetyFactorAway;
     const bool layer = !v.layer.empty();
     for (auto& o : bo)
-        if (const gpu::LayerStrength* l = gpu::layerStrengthFor(v.layer, o.dir)) o.strengthSF = l->minSafetyFactor;
-    size_t sug = suggestBuildOrientation(bo, minSF);
+        if (const gpu::LayerStrength* l = gpu::layerStrengthFor(v.layer, o.dir)) {
+            o.strengthSF = l->minSafetyFactor;
+            o.strengthCase = l->governingCase;
+            o.strengthMode = l->governingCase >= 0 ? l->mode[l->governingCase] : -1;
+            if (l->governingCase >= 0) for (int a = 0; a < 3; ++a) o.strengthAt[a] = l->at[size_t(l->governingCase)][a];
+        }
     // A design made printable without supports for one direction is printed that way.
     const size_t fixedIdx = buildOrientationIndex(bo, set.overhangDir);
     const bool fixedDir = fixedIdx < bo.size();
-    if (fixedDir) sug = fixedIdx;
     std::printf("  Print orientation (surface facing down > 45 deg needs support; up = build direction)%s:\n",
                 layer ? ", with the safety factor of the part printed that way" : "");
     std::vector<size_t> rows;
     for (size_t k = 0; k < std::min<size_t>(3, bo.size()); ++k) rows.push_back(k);
-    size_t strongest = 0, weakest = 0;
-    for (size_t k = 1; k < bo.size(); ++k) {
-        if (bo[k].strengthSF > bo[strongest].strengthSF) strongest = k;
-        if (bo[k].strengthSF < bo[weakest].strengthSF) weakest = k;
-    }
-    for (size_t extra : {sug, strongest})
-        if (std::find(rows.begin(), rows.end(), extra) == rows.end() && (layer || extra == sug)) rows.push_back(extra);
+    size_t weakest = 0;
+    for (size_t k = 1; k < bo.size(); ++k) if (bo[k].strengthSF < bo[weakest].strengthSF) weakest = k;
+    if (fixedDir && std::find(rows.begin(), rows.end(), fixedIdx) == rows.end()) rows.push_back(fixedIdx);
     for (size_t k : rows) {
         const BuildOrientation& o = bo[k];
         std::printf("    %-8s %5.1f %% of the surface needs support (%6.0f mm^2), %5.0f mm^2 flat on the plate, %5.1f mm tall", o.name.c_str(),
                     100 * o.overhangShare, o.overhangArea, o.plateArea, o.height);
-        if (layer) {
-            const gpu::LayerStrength* l = gpu::layerStrengthFor(v.layer, o.dir);
-            if (l && l->governingCase >= 0)
-                std::printf(", SF %5.2f (%s, '%s')", o.strengthSF, layerModeName(l->mode[l->governingCase]), prob.cases[l->governingCase].name.c_str());
-        }
-        std::printf("%s\n", k == sug ? (fixedDir ? "   <- made printable for this one" : "   <- suggested") : k == strongest && layer ? "   (strongest)" : "");
+        if (layer && o.strengthCase >= 0)
+            std::printf(", SF %5.2f (%s, '%s')", o.strengthSF, layerModeName(o.strengthMode), prob.cases[o.strengthCase].name.c_str());
+        std::printf("%s\n", fixedDir && k == fixedIdx ? "   <- made printable for this one" : "");
     }
     const BuildOrientation& w = *std::max_element(bo.begin(), bo.end(), [](const BuildOrientation& a, const BuildOrientation& b) { return a.overhangArea < b.overhangArea; });
     std::printf("    most support: %s, %.1f %%", w.name.c_str(), 100 * w.overhangShare);
-    if (layer) std::printf("; weakest: %s, SF %.2f", bo[weakest].name.c_str(), bo[weakest].strengthSF);
+    if (layer) std::printf("; weakest of these: %s, SF %.2f", bo[weakest].name.c_str(), bo[weakest].strengthSF);
     std::printf("\n");
-    if (layer && !fixedDir && bo[sug].strengthSF < minSF)
-        std::printf("    No orientation reaches the safety factor %.2f; the strongest is suggested, whatever support it needs.\n", minSF);
-    else if (layer && !fixedDir && sug != 0)
-        std::printf("    %s needs the least support but reaches only SF %.2f; %s is the first with at least %.2f.\n", bo[0].name.c_str(), bo[0].strengthSF,
-                    bo[sug].name.c_str(), minSF);
+    // Any angle (THEORY 17.27): the two orientations offered.
+    const gpu::PrintChoice& pc = v.print;
+    BuildOrientation easiest = pc.easiest;
+    if (fixedDir) {
+        easiest = bo[fixedIdx];
+        if (!layer) { // isotropic: the strength and where it breaks do not depend on the orientation
+            easiest.strengthSF = pc.easiest.strengthSF;
+            easiest.strengthCase = pc.easiest.strengthCase;
+            for (int a = 0; a < 3; ++a) easiest.strengthAt[a] = pc.easiest.strengthAt[a];
+        }
+    }
+    if (chosen) *chosen = easiest;
+    if (madePrintable) *madePrintable = fixedDir;
+    std::printf("  Any angle (%zu directions, %zu checked exactly, %.1f s):\n", pc.candidates, pc.exact, pc.seconds);
+    printAnyAngle(prob, fixedDir ? "made printable:" : "easiest to print:", easiest, layer);
+    if (layer) printAnyAngle(prob, "strongest:", pc.strongest, layer);
+    if (layer && !fixedDir && easiest.strengthSF < minSF)
+        std::printf("    No orientation reaches the safety factor %.2f; the strongest is the one to print.\n", minSF);
     if (js) {
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& o : bo) {
@@ -154,9 +203,11 @@ double reportOrientation(const Problem& prob, const OptSettings& set, const TriM
             arr.push_back(r);
         }
         (*js)["orientations"] = arr;
-        (*js)["suggested_orientation"] = bo[sug].name;
+        (*js)["suggested_orientation"] = easiest.name;
+        (*js)["print_easiest"] = orientationJson(prob, easiest, layer);
+        if (layer) (*js)["print_strongest"] = orientationJson(prob, pc.strongest, layer);
     }
-    return layer ? bo[sug].strengthSF : v.surfaceMinSafetyFactorAway;
+    return layer ? easiest.strengthSF : v.surfaceMinSafetyFactorAway;
 }
 
 using SurfaceFn = std::function<TriMesh(const std::vector<float>& filtered)>;
@@ -166,11 +217,12 @@ struct RunReport {
     double finalSF = 0;          // lowest final-part safety factor away from supports and loads (0 = none)
     std::vector<float> design;   // design variables, outside voxels -1
     double materialVolume = 0;   // [mm^3] of the optimized field
+    bool buckles = false;        // the limit is buckling, not strength (THEORY 17.28)
 };
 
 int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10,
                     const TriMesh* partMesh = nullptr, const SurfaceFn& surfaceFn = nullptr, InitialDensitySource* init = nullptr,
-                    std::vector<float>* stageDesign = nullptr, RunReport* report = nullptr) {
+                    std::vector<float>* stageDesign = nullptr, RunReport* report = nullptr, const GenerateSetup* buckleSetup = nullptr) {
     const Grid& g = prob.grid;
     std::printf("Grid %d x %d x %d voxels of %.4g mm (%zu elements, %zu dofs)\n", g.nx, g.ny, g.nz, g.h, g.numElems(), g.numDofs());
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
@@ -275,7 +327,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
 
     double finalSF = 0;
     nlohmann::json finalCases;
-    nlohmann::json orientJs, printJs;
+    nlohmann::json orientJs, printJs, bucklingJs;
     // Final part: the smooth surface that would be exported (clipped by the true CAD surface when
     // the geometry is known), analysed with partial-volume voxels, peak stress extrapolated to the
     // surface. These are the numbers to act on (docs/THEORY.md section 12).
@@ -289,7 +341,14 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
             if (!parent.empty()) std::filesystem::create_directories(parent);
             saveSTLBinary(exportPath, mesh);
         }
-        const gpu::VerifyReport v = gpu::verifyExport(prob, set, mesh, analysis);
+        gpu::VerifyReport v = gpu::verifyExport(prob, set, mesh, analysis, minSF);
+        // Buckling (THEORY 17.28) before the print orientation: it caps what every orientation holds.
+        gpu::PartBuckling pb;
+        const bool haveBuckling = buckleSetup && !gNoBuckling;
+        if (haveBuckling) {
+            pb = printBuckling(*buckleSetup, mesh, prob);
+            gpu::applyBucklingToPrint(v, prob, mesh, minSF, pb.minFactor);
+        }
         std::printf("Final part (%s; partial-volume voxels at %.4g mm; %.1f s):\n",
                     surfaceFn ? "generated part, exact feature surfaces" : partMesh ? "smooth surface clipped by the CAD geometry" : "smooth surface", g.h, now() - te);
         std::printf("  surface: %zu triangles, %s, enclosed volume %.5g mm^3 (%+.2f %% vs the optimized field)", v.triangles, v.openEdges == 0 ? "watertight" : "NOT watertight",
@@ -306,7 +365,20 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         if (!exportPath.empty()) std::printf("  written to %s\n", exportPath.c_str());
         // Build orientation for FDM printing (THEORY 17.19) and, with a layer-aware material, the
         // safety factor per build direction (THEORY 12.7).
-        const double layerSF = reportOrientation(prob, set, mesh, v, minSF, &orientJs);
+        BuildOrientation printDir;
+        bool madePrintable = false;
+        const double layerSF = reportOrientation(prob, set, mesh, v, minSF, &orientJs, &printDir, &madePrintable);
+        if (!exportPath.empty()) {
+            // Print-ready copies, rotated onto the build plate (THEORY 17.27).
+            std::vector<std::string> names;
+            for (const LoadCase& lc : prob.cases) names.push_back(lc.name);
+            const FailurePrediction fe = gpu::predictFailure(prob, printDir, haveBuckling ? &pb : nullptr, buckleSetup);
+            const FailurePrediction fs = gpu::predictFailure(prob, v.print.strongest, haveBuckling ? &pb : nullptr, buckleSetup);
+            const PrintExport pe = writePrintFiles(exportPath, mesh, printDir, v.layer.empty() ? nullptr : &v.print.strongest, names, minSF, madePrintable, &fe, &fs);
+            std::printf("  print-ready copies (plate side at z = 0, build direction +Z) and slicer notes:");
+            for (const std::string& f : pe.files) std::printf(" %s", f.c_str());
+            std::printf("\n");
+        }
         // Peak surface stress away from supports and loads (THEORY 12.6) is what the safety factor uses;
         // the peak including them (a singularity of the rigid support / concentrated load) is shown too.
         std::printf("  %-20s %14s %10s %13s %9s   %-26s %13s   %-26s\n", "load case", "compl. [N mm]", "(vs field)", "peak vM [MPa]", "safety f.", "at x, y, z [mm]",
@@ -350,6 +422,22 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
             else
                 std::printf("  Lowest safety factor of the final part%s %.2f (limit %.2f).\n", how, finalSF, minSF);
         }
+        // The part's limit: the lower of breaking (printed as suggested) and buckling (THEORY 17.30).
+        if (haveBuckling) {
+            bucklingJs = {{"factor", pb.minFactor}, {"voxel_mm", pb.voxel}, {"governing_case", pb.governingCase >= 0 ? prob.cases[size_t(pb.governingCase)].name : ""},
+                          {"strength_safety_factor", finalSF}};
+            if (pb.minFactor > 0 && (finalSF <= 0 || pb.minFactor < finalSF)) {
+                finalSF = pb.minFactor;
+                if (report) report->buckles = true;
+            }
+        }
+        {
+            const FailurePrediction fp = gpu::predictFailure(prob, printDir, haveBuckling ? &pb : nullptr, buckleSetup);
+            std::printf("%s", describeFailure(fp, "  ").c_str());
+            if (prob.material.yield > 0 && fp.limit() > 0 && fp.limit() < minSF)
+                std::printf("  THIS IS BELOW THE REQUIRED SAFETY FACTOR %.2f.%s\n", minSF,
+                            fp.buckles() ? " Thicken the squeezed members: a larger minimum thickness or more material." : "");
+        }
         if (report) report->finalSF = finalSF;
         for (size_t i = 0; i < prob.cases.size(); ++i)
             if (analysis.cases[i].enabled)
@@ -380,6 +468,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
             js["final_part"] = {{"min_safety_factor", finalSF}, {"load_cases", finalCases}};
             if (!orientJs.is_null()) for (auto it = orientJs.begin(); it != orientJs.end(); ++it) js["final_part"][it.key()] = it.value();
             if (!printJs.is_null()) for (auto it = printJs.begin(); it != printJs.end(); ++it) js["final_part"][it.key()] = it.value();
+            if (!bucklingJs.is_null()) js["final_part"]["buckling"] = bucklingJs;
         }
         js["compliance_Nmm"] = fin.compliance;
         js["seconds"] = total;
@@ -428,6 +517,11 @@ int main(int argc, char** argv) {
                 if (args[i] == name) return args[i + 1];
             return def;
         };
+        auto hasFlag = [&](const char* name) {
+            for (const auto& a : args) if (a == name) return true;
+            return false;
+        };
+        gNoBuckling = hasFlag("--no-buckling");
         // --stress-limit switches the stress constraint on (and MMA, which it needs).
         auto applyStress = [&](OptSettings& o) {
             const double lim = std::stod(option("--stress-limit", "0"));
@@ -570,7 +664,9 @@ int main(int argc, char** argv) {
             const TriMesh mesh = loadMesh(args[2]);
             const double t0 = now();
             const gpu::Analysis an = gpu::analyzeDensity(gm.problem, es, rf.physical, rf.penal);
-            const gpu::VerifyReport v = gpu::verifyExport(gm.problem, es, mesh, an);
+            const std::string minArg = option("--min-sf", "");
+            const double minSF = !minArg.empty() ? std::stod(minArg) : es.safetyFactor > 0 ? es.safetyFactor : 2.0;
+            gpu::VerifyReport v = gpu::verifyExport(gm.problem, es, mesh, an, minSF);
             std::printf("%s: %zu triangles, %s, %.5g mm^3", args[2].c_str(), v.triangles, v.openEdges == 0 ? "watertight" : "NOT watertight", v.meshVolume);
             if (gs.material.density > 0) std::printf(", %.4g g of %s", v.meshVolume * gs.material.density / 1000.0, gs.material.name.c_str());
             std::printf(" (%.1f s)\n", now() - t0);
@@ -591,12 +687,33 @@ int main(int argc, char** argv) {
             if (gs.material.yield > 0)
                 std::printf("  Lowest safety factor %.3g (away from supports and loads; %.3g including them), yield %.4g MPa%s\n", v.surfaceMinSafetyFactorAway,
                             v.surfaceMinSafetyFactor, gs.material.yield, v.layer.empty() ? "" : " along the layers");
-            const std::string minArg = option("--min-sf", "");
-            const double minSF = !minArg.empty() ? std::stod(minArg) : es.safetyFactor > 0 ? es.safetyFactor : 2.0;
-            const double sf = reportOrientation(gm.problem, es, mesh, v, minSF);
+            gpu::PartBuckling pb;
+            const bool haveBuckling = !hasFlag("--no-buckling");
+            if (haveBuckling) {
+                pb = printBuckling(gs, mesh, gm.problem);
+                gpu::applyBucklingToPrint(v, gm.problem, mesh, minSF, pb.minFactor);
+            }
+            BuildOrientation printed;
+            const double sf = reportOrientation(gm.problem, es, mesh, v, minSF, nullptr, &printed);
             if (!v.layer.empty())
                 std::printf("  Layer-aware safety factor in the suggested orientation %.3g (yield %.4g MPa along, %.4g across the layers, %.4g interlayer shear)\n", sf,
                             gs.material.yield, gs.material.yieldZ, gs.material.interlayerShear());
+            std::printf("%s", describeFailure(gpu::predictFailure(gm.problem, printed, haveBuckling ? &pb : nullptr, &gs), "  ").c_str());
+            return 0;
+        }
+        if (args[0] == "buckling" && args.size() >= 3) {
+            // topopt_cli buckling <setup.generate.json> <part.stl> [--min-sf S]: buckling check of an
+            // exported part alone (THEORY 17.28); needs no result file.
+            const GenerateSetup gs = loadGenerate(args[1]);
+            const TriMesh mesh = loadMesh(args[2]);
+            const GenerateModel gm = buildGenerated(gs);
+            const std::string minArg = option("--min-sf", "");
+            const double minSF = !minArg.empty() ? std::stod(minArg) : gs.settings.safetyFactor > 0 ? gs.settings.safetyFactor : 2.0;
+            const gpu::PartBuckling pb = printBuckling(gs, mesh, gm.problem);
+            BuildOrientation none;
+            none.strengthSF = 0;
+            std::printf("%s", describeFailure(gpu::predictFailure(gm.problem, none, &pb, &gs), "  ").c_str());
+            if (pb.minFactor > 0 && pb.minFactor < minSF) std::printf("  The buckling factor is below the required safety factor %.2f.\n", minSF);
             return 0;
         }
         if (args[0] == "thickness" && args.size() >= 2) {
@@ -743,9 +860,10 @@ int main(int argc, char** argv) {
                     }
                     if (!ini) std::printf("\n== Search run %d: volume fraction %.4f\n", k + 1, v);
                     RunReport rep;
-                    runOptimization(gm.problem, ek, option("--out", ""), option("--export", ""), S, sm, nullptr, fn, ini.get(), nullptr, &rep);
+                    runOptimization(gm.problem, ek, option("--out", ""), option("--export", ""), S, sm, nullptr, fn, ini.get(), nullptr, &rep, &gs);
                     trials.push_back({v, rep.finalSF});
-                    std::printf("== Search run %d: volume fraction %.4f -> final-part safety factor %.3g (required %.3g)\n", k + 1, v, rep.finalSF, S);
+                    std::printf("== Search run %d: volume fraction %.4f (%.2f %% of the free space) -> final-part safety factor %.3g (required %.3g)\n", k + 1, v,
+                                100 * freeSpaceFraction(v, minFrac), rep.finalSF, S);
                     if (rep.finalSF >= 0.98 * S && (bestV < 0 || v < bestV)) bestV = v;
                     const double next = nextSearchVolume(trials, S, minFrac * 1.2 + 0.002, 0.6);
                     if (next < 0) break;
@@ -753,7 +871,8 @@ int main(int argc, char** argv) {
                 }
                 std::printf("\nVolume search (required safety factor %.3g):\n", S);
                 for (size_t k = 0; k < trials.size(); ++k)
-                    std::printf("  run %zu: volume fraction %.4f -> safety factor %.3g%s\n", k + 1, trials[k].volfrac, trials[k].sf, trials[k].sf >= 0.98 * S ? "  (passes)" : "");
+                    std::printf("  run %zu: volume fraction %.4f (%.2f %% of the free space) -> safety factor %.3g%s\n", k + 1, trials[k].volfrac,
+                                100 * freeSpaceFraction(trials[k].volfrac, minFrac), trials[k].sf, trials[k].sf >= 0.98 * S ? "  (passes)" : "");
                 if (bestV < 0) {
                     std::printf("No run reached the required safety factor.\n");
                     return 1;
@@ -771,9 +890,10 @@ int main(int argc, char** argv) {
                         ini = std::make_unique<FieldInitialDensity>(cs.model.problem.grid, std::move(xc));
                     }
                     RunReport rep;
-                    runOptimization(gm.problem, ek, option("--out", ""), option("--export", ""), S, sm, nullptr, fn, ini.get(), nullptr, &rep);
+                    runOptimization(gm.problem, ek, option("--out", ""), option("--export", ""), S, sm, nullptr, fn, ini.get(), nullptr, &rep, &gs);
                 }
-                std::printf("Lightest part with safety factor >= %.3g: volume fraction %.4f\n", S, bestV);
+                std::printf("Lightest part with safety factor >= %.3g: volume fraction %.4f (%.2f %% of the free space; features take %.2f %% of the envelope)\n", S, bestV,
+                            100 * freeSpaceFraction(bestV, minFrac), 100 * minFrac);
                 return 0;
             }
             // Starting design (docs/SPEEDUP_OPTIONS.md): --warm-start <design.bin> from an earlier run, or
@@ -807,18 +927,21 @@ int main(int argc, char** argv) {
             const double sfTarget = es.safetyFactor > 0 && es.stressConstraint ? es.safetyFactor : 0.0;
             const double minSF = sfTarget > 0 ? sfTarget : std::stod(option("--min-sf", "2"));
             RunReport rep;
-            int rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, init.get(), nullptr, &rep);
-            for (int pass = 1; sfTarget > 0 && rc == 0 && pass <= 2 && rep.finalSF > 0 && rep.finalSF < 0.98 * sfTarget; ++pass) {
-                const double scale = rep.finalSF / sfTarget;
-                std::printf("\nSafety factor %.3g of the final part misses the required %.3g: run %d with the stress limit %.4g -> %.4g MPa, from this design\n",
-                            rep.finalSF, sfTarget, pass + 1, es.stressLimit, es.stressLimit * scale);
+            int rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, init.get(), nullptr, &rep, &gs);
+            // A buckling-limited part (THEORY 17.31): a member's buckling load grows as its area squared
+            // and its stress falls as 1 / area, so the stress limit is scaled by the square root of the
+            // shortfall; up to four corrections then (two for strength, as before).
+            for (int pass = 1; sfTarget > 0 && rc == 0 && pass <= (rep.buckles ? 4 : 2) && rep.finalSF > 0 && rep.finalSF < 0.98 * sfTarget; ++pass) {
+                const double scale = rep.buckles ? std::sqrt(rep.finalSF / sfTarget) : rep.finalSF / sfTarget;
+                std::printf("\nSafety factor %.3g of the final part (%s) misses the required %.3g: run %d with the stress limit %.4g -> %.4g MPa, from this design\n",
+                            rep.finalSF, rep.buckles ? "buckling" : "strength", sfTarget, pass + 1, es.stressLimit, es.stressLimit * scale);
                 es.stressLimit *= scale;
                 es.penalStart = es.penalEnd;
                 es.betaStart = 8;
                 es.volStart = 0;
                 FieldInitialDensity prev(gm.problem.grid, rep.design);
                 RunReport next;
-                rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, &prev, nullptr, &next);
+                rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, &prev, nullptr, &next, &gs);
                 rep = std::move(next);
             }
             if (sfTarget > 0 && rep.finalSF > 0)

@@ -26,6 +26,7 @@ const char* featureKindName(FeatureKind k) {
     case FeatureKind::Pad: return "Pad";
     case FeatureKind::Tube: return "Tube / rod";
     case FeatureKind::Block: return "Block";
+    case FeatureKind::Hook: return "Hook / saddle";
     }
     return "Feature";
 }
@@ -100,6 +101,35 @@ inline void tubeCoords(const Feature& f, const double p[3], double& r, double& t
     r = len(q - t * dir);
 }
 
+// Hook frame: the bar axis d (pos -> end, length L), the arc centre m (axis made perpendicular
+// to d) and n = d x m. For a point: position t along the bar, (x, y) across it in (m, n).
+struct HookFrame { V d, m, n; double L; };
+inline HookFrame hookFrame(const Feature& f) {
+    HookFrame h;
+    const V s = vec(f.pos), e = vec(f.end);
+    h.L = len(e - s);
+    h.d = h.L > 0 ? (1.0 / h.L) * (e - s) : V{1, 0, 0};
+    V m = vec(f.axis);
+    m = m - dot(m, h.d) * h.d;
+    if (!(len(m) > 1e-9)) { m = std::abs(h.d.z) < 0.9 ? V{0, 0, 1} : V{1, 0, 0}; m = m - dot(m, h.d) * h.d; }
+    h.m = norm(m);
+    h.n = cross(h.d, h.m);
+    return h;
+}
+inline void hookCoords(const Feature& f, const HookFrame& h, const double p[3], double& t, double& x, double& y) {
+    const V q = vec(p) - vec(f.pos);
+    t = dot(q, h.d); x = dot(q, h.m); y = dot(q, h.n);
+}
+// Signed distance to the wedge |angle from +x| <= halfAngle in the (x, y) plane (exact in 2D).
+inline double wedgeSdf(double x, double y, double halfAngle) {
+    if (halfAngle >= kPi) return -kFar;
+    const double ay = std::abs(y), bx = std::cos(halfAngle), by = std::sin(halfAngle);
+    const double s = std::max(0.0, x * bx + ay * by);
+    const double dist = std::sqrt((x - s * bx) * (x - s * bx) + (ay - s * by) * (ay - s * by));
+    const bool inside = std::atan2(ay, x) <= halfAngle;
+    return inside ? -dist : dist;
+}
+
 // Bounding box of a capped cylinder (centre c, axis w, radius r, half length hl).
 void cylBounds(V c, V w, double r, double hl, double lo[3], double hi[3]) {
     const double cc[3] = {c.x, c.y, c.z}, ww[3] = {w.x, w.y, w.z};
@@ -126,7 +156,8 @@ void featureBounds(const Feature& f, double lo[3], double hi[3]) {
     case FeatureKind::Block:
         boxBounds(vec(f.pos), fr, 0.5 * f.sizeA, 0.5 * f.sizeB, 0.5 * f.height, lo, hi);
         break;
-    case FeatureKind::Tube: {
+    case FeatureKind::Tube:
+    case FeatureKind::Hook: {
         const V s = vec(f.pos), e = vec(f.end);
         cylBounds(0.5 * (s + e), norm(e - s), 0.5 * f.bossDia, 0.5 * len(e - s), lo, hi);
         break;
@@ -170,6 +201,14 @@ double featureSolidSdf(const Feature& f, const double p[3]) {
         double r, t, L;
         tubeCoords(f, p, r, t, L);
         return cylSdf(r, 0.0, t - 0.5 * L, 0.5 * f.bossDia, 0.5 * L);
+    }
+    case FeatureKind::Hook: {
+        // The outside cylinder cut to the arc (the bore and the opening are its void).
+        const HookFrame h = hookFrame(f);
+        double t, x, y;
+        hookCoords(f, h, p, t, x, y);
+        const double r = std::sqrt(x * x + y * y);
+        return std::max(cylSdf(r, 0.0, t - 0.5 * h.L, 0.5 * f.bossDia, 0.5 * h.L), wedgeSdf(x, y, 0.5 * f.arcDeg * kPi / 180.0));
     }
     }
     return kFar;
@@ -219,6 +258,20 @@ double featureVoidSdf(const Feature& f, const double p[3]) {
         return cylSdf(r, 0.0, t - 0.5 * L, 0.5 * f.holeDia, hl);
     }
     case FeatureKind::Block: return kFar;
+    case FeatureKind::Hook: {
+        if (!(f.holeDia > 0)) return kFar;
+        const HookFrame h = hookFrame(f);
+        double t, x, y;
+        hookCoords(f, h, p, t, x, y);
+        const double r = std::sqrt(x * x + y * y), ri = 0.5 * f.holeDia, ro = 0.5 * f.bossDia;
+        const double hl = f.keepClear ? kFar : 0.5 * h.L + 1e-6;
+        // The bar, and the opening: a channel as wide as the bore from the bar's centre, away from
+        // the arc, out past the outside diameter by the bore radius.
+        const double bore = cylSdf(r, 0.0, t - 0.5 * h.L, ri, hl);
+        const double reach = ro + ri;
+        const double channel = boxSdf(x + 0.5 * reach, y, t - 0.5 * h.L, 0.5 * reach, ri, hl);
+        return std::min(bore, channel);
+    }
     }
     return kFar;
 }
@@ -521,6 +574,26 @@ GenerateModel buildGenerated(const GenerateSetup& s) {
                                     if (ei < 0 || ej < 0 || ek < 0 || ei >= g.nx || ej >= g.ny || ek >= g.nz) continue;
                                     on = voidOf[g.elem(ei, ej, ek)] == int(q);
                                 }
+                            } else if (f.kind == FeatureKind::Hook) {
+                                // Inside surface (touches the bore) where the bar bears: within contactDeg of contactDir.
+                                for (int o = 0; o < 8 && !on; ++o) {
+                                    const int ei = ni - (o & 1), ej = nj - ((o >> 1) & 1), ek = nk - (o >> 2);
+                                    if (ei < 0 || ej < 0 || ek < 0 || ei >= g.nx || ej >= g.ny || ek >= g.nz) continue;
+                                    on = voidOf[g.elem(ei, ej, ek)] == int(q);
+                                }
+                                if (on) {
+                                    const HookFrame hf = hookFrame(f);
+                                    const double pnt[3] = {g.origin[0] + ni * g.h, g.origin[1] + nj * g.h, g.origin[2] + nk * g.h};
+                                    double t, x, y;
+                                    hookCoords(f, hf, pnt, t, x, y);
+                                    const double r = std::sqrt(x * x + y * y);
+                                    on = r <= 0.5 * f.holeDia + 0.75 * g.h; // the bore, not the opening's sides
+                                    if (on && f.contactDeg > 0 && f.contactDeg < 360 && r > 0) {
+                                        const V c = vec(f.contactDir);
+                                        const double cx = dot(c, hf.m), cy = dot(c, hf.n), cl = std::sqrt(cx * cx + cy * cy);
+                                        if (cl > 0) on = (x * cx + y * cy) / (r * cl) >= std::cos(0.5 * f.contactDeg * kPi / 180.0) - 1e-9;
+                                    }
+                                }
                             } else if (f.kind == FeatureKind::Pad) {
                                 // Front face (+axis side).
                                 const double pnt[3] = {g.origin[0] + ni * g.h, g.origin[1] + nj * g.h, g.origin[2] + nk * g.h};
@@ -795,6 +868,9 @@ OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
         // from beta = 8: 0.1503). docs/progress/improvements.md #11.
         if (o.overhangDir >= 0) o.lengthBetaStart = std::max(o.lengthBetaStart, 8.0);
     }
+    // Volume fraction of the free space (THEORY 17.29): the optimizer limits the whole envelope.
+    if (s.volfracOfFreeSpace && !(s.massBudget > 0) && o.formulation == Formulation::MinCompliance)
+        o.volfrac = envelopeFraction(o.volfrac, featuresShare(m.problem));
     if (s.massBudget > 0 && o.formulation == Formulation::MinCompliance) {
         if (!(s.material.density > 0)) throw std::runtime_error("generate: a mass budget in grams needs the material's density.");
         size_t inPart = 0;
@@ -1284,12 +1360,24 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
                                 {"Make the boss diameter larger than the hole, e.g. hole + 2 x (2-3 mm of wall)."}, 1));
         if (!(f.height > 0) || ((f.kind == FeatureKind::Pad || f.kind == FeatureKind::Block) && !(f.sizeA > 0 && f.sizeB > 0)))
             out.push_back(issue(Issue::Error, fmt("'%s' has a zero size", f.name.c_str()), "", {"Enter positive sizes in mm."}, 1));
-        if (f.kind == FeatureKind::Tube) {
+        if (f.kind == FeatureKind::Hook) {
+            if (!(f.bossDia > f.holeDia))
+                out.push_back(issue(Issue::Error, fmt("'%s': the outside diameter must be larger than the inside", f.name.c_str()),
+                                    fmt("Inside %.3g mm, outside %.3g mm: there is no material around the bar.", f.holeDia, f.bossDia),
+                                    {"Make the outside diameter the bar plus 2 x (3-5 mm of wall)."}, 1));
+            if (!(f.arcDeg > 0 && f.arcDeg < 360))
+                out.push_back(issue(Issue::Error, fmt("'%s': the arc must wrap between 0 and 360 degrees", f.name.c_str()),
+                                    "A hook needs an opening to go on and off the bar; 360 degrees would be a closed ring (use a tube for that).",
+                                    {"E.g. 200 degrees for a hook over a bar, 90 for a saddle that leans against one."}, 1));
+        }
+        if (f.kind == FeatureKind::Tube || f.kind == FeatureKind::Hook) {
             const double d[3] = {f.end[0] - f.pos[0], f.end[1] - f.pos[1], f.end[2] - f.pos[2]};
             if (std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) <= 0)
                 out.push_back(issue(Issue::Error, fmt("'%s': start and end are the same point", f.name.c_str()), "", {"Enter different start and end points."}, 1));
         }
-        const double minDim = holes ? std::min(f.bossDia - f.holeDia, f.height) : std::min({f.height, f.kind == FeatureKind::Tube ? f.bossDia : f.sizeA, f.kind == FeatureKind::Tube ? f.bossDia : f.sizeB});
+        const double minDim = holes ? std::min(f.bossDia - f.holeDia, f.height)
+                            : f.kind == FeatureKind::Hook ? 0.5 * (f.bossDia - f.holeDia)
+                            : std::min({f.height, f.kind == FeatureKind::Tube ? f.bossDia : f.sizeA, f.kind == FeatureKind::Tube ? f.bossDia : f.sizeB});
         if (minDim > 0 && minDim < 2 * effectiveVoxelSize(s))
             out.push_back(issue(Issue::Warning, fmt("'%s' is only %.1f voxels thick", f.name.c_str(), minDim / effectiveVoxelSize(s)),
                                 fmt("Its thinnest part (%.3g mm) is less than two voxels (%.3g mm each), so it will look blocky in the voxel model and may "
@@ -1502,6 +1590,7 @@ std::vector<Issue> checkGenerate(const GenerateSetup& s) {
             const char* what = "";
             if (f.kind == FeatureKind::HoleMount || f.kind == FeatureKind::BoltPattern) { wall = 0.5 * (f.bossDia - f.holeDia); what = "boss wall"; }
             else if (f.kind == FeatureKind::Tube) { wall = f.holeDia > 0 ? 0.5 * (f.bossDia - f.holeDia) : f.bossDia; what = f.holeDia > 0 ? "tube wall" : "rod"; }
+            else if (f.kind == FeatureKind::Hook) { wall = 0.5 * (f.bossDia - f.holeDia); what = "hook wall"; }
             else { wall = std::min({f.height, f.sizeA, f.sizeB}); what = f.kind == FeatureKind::Pad ? "pad" : "block"; }
             if (wall < o.minThickness - 1e-9)
                 out.push_back(issue(Issue::Warning, fmt("'%s' is thinner than the minimum member thickness", f.name.c_str()),
@@ -1715,6 +1804,7 @@ const char* kindKey(FeatureKind k) {
     case FeatureKind::Pad: return "pad";
     case FeatureKind::Tube: return "tube";
     case FeatureKind::Block: return "block";
+    case FeatureKind::Hook: return "hook";
     }
     return "hole_mount";
 }
@@ -1735,7 +1825,8 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
                                  {"hole_mm", f.holeDia}, {"boss_mm", f.bossDia}, {"height_mm", f.height}, {"circular", f.circular}, {"count", f.count},
                                  {"spacing_a_mm", f.spacingA}, {"spacing_b_mm", f.spacingB}, {"circle_mm", f.circleDia}, {"size_a_mm", f.sizeA},
                                  {"size_b_mm", f.sizeB}, {"end_mm", v3(f.end)}, {"keep_clear", f.keepClear},
-                                 {"head_side", f.headSide}, {"head_dia_mm", f.headDia}, {"head_clear_mm", f.headClear}, {"shank_clear_mm", f.shankClear}});
+                                 {"head_side", f.headSide}, {"head_dia_mm", f.headDia}, {"head_clear_mm", f.headClear}, {"shank_clear_mm", f.shankClear},
+                                 {"arc_deg", f.arcDeg}, {"contact_dir", v3(f.contactDir)}, {"contact_deg", f.contactDeg}});
     for (const KeepOut& k : s.keepOuts)
         j["keep_outs"].push_back({{"name", k.name}, {"kind", k.kind == KeepOutKind::Box ? "box" : k.kind == KeepOutKind::Cylinder ? "cylinder" : "sphere"},
                                   {"pos_mm", v3(k.pos)}, {"axis", v3(k.axis)}, {"angle_deg", k.angleDeg}, {"size_a_mm", k.sizeA}, {"size_b_mm", k.sizeB}, {"size_c_mm", k.sizeC}});
@@ -1748,6 +1839,7 @@ void saveGenerate(const std::string& path, const GenerateSetup& s) {
                               {"load_case", l.loadCase}, {"fix", {l.fix[0], l.fix[1], l.fix[2]}}, {"force_N", v3(l.force)}, {"torque_Nmm", v3(l.torque)}});
     j["reference_feature"] = s.referenceFeature;
     j["mass_budget_g"] = s.massBudget;
+    j["volume_fraction_of"] = s.volfracOfFreeSpace ? "free_space" : "envelope";
     {
         const ShapeRules& r = s.rules;
         j["shape_rules"] = {{"mirror", {r.mirror[0], r.mirror[1], r.mirror[2]}}, {"fold", r.fold}, {"fold_axis", r.foldAxis}, {"flat", r.flat},
@@ -1790,7 +1882,8 @@ GenerateSetup loadGenerate(const std::string& path) {
             Feature f;
             f.name = jf.value("name", "Feature");
             const std::string k = jf.value("kind", "hole_mount");
-            f.kind = k == "bolt_pattern" ? FeatureKind::BoltPattern : k == "pad" ? FeatureKind::Pad : k == "tube" ? FeatureKind::Tube : k == "block" ? FeatureKind::Block : FeatureKind::HoleMount;
+            f.kind = k == "bolt_pattern" ? FeatureKind::BoltPattern : k == "pad" ? FeatureKind::Pad : k == "tube" ? FeatureKind::Tube : k == "block" ? FeatureKind::Block
+                   : k == "hook" ? FeatureKind::Hook : FeatureKind::HoleMount;
             r3(jf, "pos_mm", f.pos); r3(jf, "axis", f.axis); r3(jf, "end_mm", f.end);
             f.angleDeg = jf.value("angle_deg", 0.0);
             f.holeDia = jf.value("hole_mm", f.holeDia); f.bossDia = jf.value("boss_mm", f.bossDia); f.height = jf.value("height_mm", f.height);
@@ -1802,6 +1895,10 @@ GenerateSetup loadGenerate(const std::string& path) {
             f.headDia = jf.value("head_dia_mm", 0.0);
             f.headClear = jf.value("head_clear_mm", 15.0);
             f.shankClear = jf.value("shank_clear_mm", 10.0);
+            f.arcDeg = jf.value("arc_deg", 200.0);
+            if (jf.contains("contact_dir")) r3(jf, "contact_dir", f.contactDir);
+            else for (int a = 0; a < 3; ++a) f.contactDir[a] = f.axis[a];
+            f.contactDeg = jf.value("contact_deg", 0.0);
             s.features.push_back(f);
         }
     if (j.contains("keep_outs"))
@@ -1840,6 +1937,11 @@ GenerateSetup loadGenerate(const std::string& path) {
         }
     s.referenceFeature = j.value("reference_feature", -1);
     s.massBudget = j.value("mass_budget_g", 0.0);
+    {
+        const std::string vo = j.value("volume_fraction_of", std::string("envelope")); // older files: the whole envelope
+        if (vo != "envelope" && vo != "free_space") throw std::runtime_error("volume_fraction_of must be \"free_space\" or \"envelope\", not \"" + vo + "\"");
+        s.volfracOfFreeSpace = vo == "free_space";
+    }
     if (j.contains("shape_rules")) {
         const json& jr = j["shape_rules"];
         ShapeRules& r = s.rules;

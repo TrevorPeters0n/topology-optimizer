@@ -2,6 +2,7 @@
 // verification step. See docs/THEORY.md sections 8 and 9.
 #pragma once
 #include "../core/mesh.h"
+#include "../core/orientation.h"
 #include "../core/printed_mass.h"
 #include "../core/problem.h"
 #include "solver.h"
@@ -70,6 +71,36 @@ struct LayerStrength {
 // The 13 layer orientations of the cube's 26 build directions (6 axes, 12 edge and 8 corner
 // diagonals, opposite directions merged), for the final part `fin` (analysed with keepStress).
 std::vector<LayerStrength> layerStrength(const Problem& problem, const TriMesh& mesh, const Analysis& fin, const std::vector<uint8_t>& skip);
+// The same for any layer normals (unit vectors).
+std::vector<LayerStrength> layerStrengthAxes(const Problem& problem, const TriMesh& mesh, const Analysis& fin, const std::vector<uint8_t>& skip,
+                                             const std::vector<std::array<double, 3>>& axes);
+// Quick estimate for many layer normals: the safety factor from the largest failure index at
+// voxel centres (no extrapolation to the surface), over the voxels not skipped. Used to pick the
+// directions worth the exact check (THEORY 17.27).
+std::vector<double> layerSafetyEstimate(const Problem& problem, const Analysis& fin, const std::vector<uint8_t>& skip,
+                                        const std::vector<std::array<double, 3>>& axes);
+
+// The two print orientations offered to the user (THEORY 17.27), chosen among any angle
+// (printCandidateDirections):
+//  easiest: the best one by support (sortBuildOrientations) whose safety factor reaches requiredSF;
+//           if none does, the strongest;
+//  strongest: the highest safety factor found, whatever support it needs.
+// With an isotropic material the strength is the same every way: both are the easiest by
+// support, and strengthSF is the part's safety factor.
+struct PrintChoice {
+    BuildOrientation easiest, strongest;
+    bool layerAware = false;
+    size_t candidates = 0;       // directions scored for support and estimated for strength
+    size_t exact = 0;            // directions checked exactly
+    double seconds = 0;
+};
+// bucklingFactor > 0 (THEORY 17.28-17.30): the part buckles at that factor whatever the orientation,
+// so an orientation holds min(strength, buckling). easiest is then the least support reaching the
+// required safety factor with that cap; if none can, the least support reaching the best that any
+// orientation achieves (with buckling below every strength: the least support whose strength is not
+// below the buckling factor). strongest stays the strongest by material strength.
+PrintChoice choosePrintOrientations(const Problem& problem, const TriMesh& mesh, const Analysis& fin, const std::vector<uint8_t>& skip, double requiredSF,
+                                    double isotropicSF, double bucklingFactor = 0);
 // The entry whose axis is parallel to dir (either sign); nullptr if none.
 const LayerStrength* layerStrengthFor(const std::vector<LayerStrength>& ls, const double dir[3]);
 
@@ -111,6 +142,8 @@ struct VerifyReport {
     std::vector<LayerStrength> layer;
     // Printed-mass estimate with the material's wall and infill settings (THEORY 17.25).
     PrintedVolume printed;
+    // Print orientations offered (any angle, THEORY 17.27), for the required safety factor.
+    PrintChoice print;
     Analysis meshAnalysis;
 };
 
@@ -119,7 +152,10 @@ struct VerifyReport {
 // removes the staircase that makes surface stresses of an all-or-nothing voxel model unreliable.
 // All load cases are re-solved with the original supports and loads and compared with the
 // analysis of the optimized field; the peak stress is extrapolated to the surface.
-VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, const TriMesh& exported, const Analysis& fieldAnalysis);
+// requiredSF: the safety factor the easiest print orientation must reach (0: settings.safetyFactor, else 2).
+VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, const TriMesh& exported, const Analysis& fieldAnalysis, double requiredSF = 0);
+// The print choice of a verify report made again with the part's buckling factor (see above).
+void applyBucklingToPrint(VerifyReport& v, const Problem& problem, const TriMesh& mesh, double requiredSF, double bucklingFactor);
 
 // Largest von Mises stress extrapolated to the surface: for every solid voxel whose centre is
 // within 1.5 voxels of `surface`, the value there and the values one and two voxels further

@@ -15,7 +15,7 @@
 
 namespace topopt {
 
-enum class FeatureKind { HoleMount, BoltPattern, Pad, Tube, Block };
+enum class FeatureKind { HoleMount, BoltPattern, Pad, Tube, Block, Hook };
 const char* featureKindName(FeatureKind k);
 
 struct Feature {
@@ -47,6 +47,18 @@ struct Feature {
     //   part, or a nut). Each hole of a pattern gets the same.
     int headSide = 0;
     double headDia = 0, headClear = 15.0, shankClear = 10.0;
+    // Hook: an open arc around a bar (or rod) that the part hangs on or leans against (THEORY 17.26).
+    //  pos -> end: the bar's axis over the hook's width; holeDia: inside diameter (bar plus
+    //  clearance); bossDia: outside diameter. axis: direction from the bar's centre to the middle of
+    //  the arc (its component along the bar is ignored); arcDeg: how far the arc wraps (< 360).
+    //  The opposite side stays open: a channel as wide as the inside diameter leads from the bar out
+    //  past the outside diameter, so the part can be lifted off and never closes into a ring.
+    //  keepClear keeps the bar free of material along its whole length.
+    //  Supports and loads act on the inside surface where the bar bears: within contactDeg (full
+    //  width; 0 = the whole arc) around contactDir (its component across the bar).
+    double arcDeg = 200.0;
+    double contactDir[3] = {0, 0, 1};
+    double contactDeg = 0.0;
 };
 
 enum class KeepOutKind { Box, Cylinder, Sphere };
@@ -129,6 +141,11 @@ struct GenerateSetup {
     // feature (-1: automatic, the feature carrying the most mass).
     int referenceFeature = -1;
     std::vector<DeflectionLimit> deflectionLimits;
+    // What settings.volfrac (stiffness goal) is a share of (THEORY 17.29). true: the free space, the
+    // envelope minus the features (0.10 = the generated material fills 10 % of the room around the
+    // features; the features are always full and do not count). false: the whole envelope, features
+    // included (project files written before this option, which keep their meaning).
+    bool volfracOfFreeSpace = false;
     // Material budget in grams for "stiffest part" (MinCompliance); 0 = use settings.volfrac.
     // Converted to a volume fraction of the envelope with the material's density.
     double massBudget = 0;
@@ -229,6 +246,10 @@ double nextSearchVolume(const std::vector<SearchTrial>& trials, double S, double
 // fraction" test). A count of whole voxels reads lower where design voxels are partly filled
 // (improvements.md #13). 0 for an empty part.
 double featuresShare(const Problem& p);
+// Conversions between a share of the free space and a share of the whole envelope (what the
+// optimizer limits), for features taking `share` of the envelope.
+inline double envelopeFraction(double freeFrac, double share) { return share + freeFrac * (1 - share); }
+inline double freeSpaceFraction(double envFrac, double share) { return share < 1 ? (envFrac - share) / (1 - share) : 0.0; }
 
 inline constexpr size_t kCoarseToFineMinVoxels = 300000; // below this the fine run is short anyway
 bool prepareCoarseStage(const GenerateSetup& s, const GenerateModel& fineModel, OptSettings& fine, CoarseStage& out, double betaSwitch = 8,

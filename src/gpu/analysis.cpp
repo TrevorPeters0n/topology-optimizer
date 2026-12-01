@@ -1,10 +1,14 @@
 #include "analysis.h"
 #include "../core/mesh_query.h"
+#include "../core/parallel.h"
 #include "../core/voxelize.h"
 #include "pipeline.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace topopt::gpu {
 
@@ -228,25 +232,57 @@ double layerFailureIndex(const Material& m, const float s[6], const double n[3],
 }
 
 std::vector<LayerStrength> layerStrength(const Problem& problem, const TriMesh& mesh, const Analysis& fin, const std::vector<uint8_t>& skip) {
+    std::vector<std::array<double, 3>> axes;
+    for (int i = -1; i <= 1; ++i)
+        for (int j = -1; j <= 1; ++j)
+            for (int k = -1; k <= 1; ++k) {
+                // One of each opposite pair: the first non-zero component positive (13 directions).
+                const int d[3] = {i, j, k};
+                int first = 0;
+                for (int a = 0; a < 3; ++a) if (d[a] != 0) { first = d[a]; break; }
+                if (first <= 0) continue;
+                const double len = std::sqrt(double(i * i + j * j + k * k));
+                axes.push_back({i / len, j / len, k / len});
+            }
+    return layerStrengthAxes(problem, mesh, fin, skip, axes);
+}
+
+std::vector<double> layerSafetyEstimate(const Problem& problem, const Analysis& fin, const std::vector<uint8_t>& skip,
+                                        const std::vector<std::array<double, 3>>& axes) {
+    const Material& m = problem.material;
+    std::vector<double> sf(axes.size(), 0.0);
+    if (!m.layerAware()) return sf;
+    // Voxels with a stress tensor that are not skipped (supports and loads).
+    std::vector<size_t> rows;
+    for (size_t q = 0; q < fin.stressElems.size(); ++q)
+        if (skip.empty() || !skip[fin.stressElems[q]]) rows.push_back(q);
+    const int threads = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+    parallelFor(axes.size(), axes.size() > 8 ? threads : 1, [&](size_t b, size_t e, int) {
+        for (size_t a = b; a < e; ++a) {
+            double worst = 0;
+            for (size_t c = 0; c < fin.stress6.size(); ++c) {
+                if (c >= fin.cases.size() || !fin.cases[c].enabled || fin.stress6[c].empty()) continue;
+                const std::vector<float>& s6 = fin.stress6[c];
+                for (size_t q : rows) worst = std::max(worst, layerFailureIndex(m, &s6[6 * q], axes[a].data()));
+            }
+            sf[a] = worst > 0 ? 1.0 / worst : 0.0;
+        }
+    });
+    return sf;
+}
+
+std::vector<LayerStrength> layerStrengthAxes(const Problem& problem, const TriMesh& mesh, const Analysis& fin, const std::vector<uint8_t>& skip,
+                                             const std::vector<std::array<double, 3>>& axes) {
     const Material& m = problem.material;
     if (!m.layerAware()) throw std::runtime_error("layerStrength: the material has no strength across layers");
     const Grid& g = problem.grid;
     std::vector<LayerStrength> out;
-    for (int i = -1; i <= 1; ++i)
-        for (int j = -1; j <= 1; ++j)
-            for (int k = -1; k <= 1; ++k) {
-                // One of each opposite pair: the first non-zero component positive.
-                const int d[3] = {i, j, k};
-                int first = 0;
-                for (int a = 2; a >= 0; --a) if (d[a] != 0) first = d[a];
-                if (first <= 0 && !(i == 0 && j == 0 && k == 0)) continue;
-                if (i == 0 && j == 0 && k == 0) continue;
-                LayerStrength ls;
-                const double len = std::sqrt(double(i * i + j * j + k * k));
-                ls.axis[0] = i / len; ls.axis[1] = j / len; ls.axis[2] = k / len;
-                out.push_back(ls);
-            }
-    // (The loop keeps directions whose first non-zero component is positive: 13 of them.)
+    for (const auto& ax : axes) {
+        LayerStrength ls;
+        const double len = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+        for (int a = 0; a < 3; ++a) ls.axis[a] = ax[a] / len;
+        out.push_back(ls);
+    }
     const int nf = int(out.size());
     std::vector<int32_t> slot(g.numElems(), -1);
     for (size_t q = 0; q < fin.stressElems.size(); ++q) slot[fin.stressElems[q]] = int32_t(q);
@@ -279,6 +315,98 @@ std::vector<LayerStrength> layerStrength(const Problem& problem, const TriMesh& 
     return out;
 }
 
+PrintChoice choosePrintOrientations(const Problem& problem, const TriMesh& mesh, const Analysis& fin, const std::vector<uint8_t>& skip, double requiredSF,
+                                    double isotropicSF, double bucklingFactor) {
+    const auto t0 = std::chrono::steady_clock::now();
+    PrintChoice pc;
+    pc.layerAware = problem.material.layerAware();
+    std::vector<BuildOrientation> list = scoreBuildOrientations(mesh, printCandidateDirections(mesh));
+    sortBuildOrientations(list);
+    pc.candidates = list.size();
+    auto done = [&] {
+        pc.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return pc;
+    };
+    if (list.empty()) return done();
+    if (!pc.layerAware || fin.stress6.empty()) {
+        pc.easiest = pc.strongest = list[0];
+        pc.easiest.strengthSF = pc.strongest.strengthSF = isotropicSF;
+        return done();
+    }
+    // Strength estimate for every candidate, then refine around the three strongest: eight
+    // neighbours each, 2.5 degrees away (half the candidate spacing).
+    std::vector<std::array<double, 3>> axes(list.size());
+    for (size_t k = 0; k < list.size(); ++k) axes[k] = {list[k].dir[0], list[k].dir[1], list[k].dir[2]};
+    std::vector<double> est = layerSafetyEstimate(problem, fin, skip, axes);
+    const size_t ranked = list.size(); // entries after this (the refinements) are not in support order
+    {
+        std::vector<size_t> order(list.size());
+        std::iota(order.begin(), order.end(), size_t(0));
+        std::partial_sort(order.begin(), order.begin() + std::min<size_t>(3, order.size()), order.end(), [&](size_t a, size_t b) { return est[a] > est[b]; });
+        std::vector<std::array<double, 3>> extra;
+        const double step = 2.5 * 3.14159265358979323846 / 180.0;
+        for (size_t r = 0; r < std::min<size_t>(3, order.size()); ++r) {
+            const double* d = list[order[r]].dir;
+            double t1[3] = {d[1], -d[0], 0};
+            if (std::abs(d[2]) > 0.9) { t1[0] = 0; t1[1] = d[2]; t1[2] = -d[1]; }
+            const double l1 = std::sqrt(t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
+            for (double& x : t1) x /= l1;
+            const double t2[3] = {d[1] * t1[2] - d[2] * t1[1], d[2] * t1[0] - d[0] * t1[2], d[0] * t1[1] - d[1] * t1[0]};
+            for (int q = 0; q < 8; ++q) {
+                const double a = q * 3.14159265358979323846 / 4, ca = std::cos(a) * std::sin(step), sa = std::sin(a) * std::sin(step);
+                std::array<double, 3> v;
+                for (int i = 0; i < 3; ++i) v[i] = std::cos(step) * d[i] + ca * t1[i] + sa * t2[i];
+                extra.push_back(v);
+            }
+        }
+        const std::vector<BuildOrientation> more = scoreBuildOrientations(mesh, extra);
+        const std::vector<double> moreEst = layerSafetyEstimate(problem, fin, skip, extra);
+        list.insert(list.end(), more.begin(), more.end());
+        est.insert(est.end(), moreEst.begin(), moreEst.end());
+        pc.candidates = list.size();
+    }
+    // Exact check (surface-extrapolated, as the final report) for: the 12 best by support, the 24
+    // best by support whose estimate is near the requirement, and the 8 strongest by estimate.
+    std::vector<size_t> pick;
+    auto add = [&](size_t k) { if (std::find(pick.begin(), pick.end(), k) == pick.end()) pick.push_back(k); };
+    for (size_t k = 0; k < std::min<size_t>(12, ranked); ++k) add(k);
+    for (size_t k = 0, n = 0; k < ranked && n < 24; ++k)
+        if (est[k] >= 0.9 * requiredSF) { add(k); ++n; }
+    {
+        std::vector<size_t> order(list.size());
+        std::iota(order.begin(), order.end(), size_t(0));
+        std::partial_sort(order.begin(), order.begin() + std::min<size_t>(8, order.size()), order.end(), [&](size_t a, size_t b) { return est[a] > est[b]; });
+        for (size_t r = 0; r < std::min<size_t>(8, order.size()); ++r) add(order[r]);
+    }
+    std::vector<std::array<double, 3>> pickAxes;
+    for (size_t k : pick) pickAxes.push_back({list[k].dir[0], list[k].dir[1], list[k].dir[2]});
+    const std::vector<LayerStrength> ls = layerStrengthAxes(problem, mesh, fin, skip, pickAxes);
+    pc.exact = pick.size();
+    for (size_t q = 0; q < pick.size(); ++q) {
+        BuildOrientation& o = list[pick[q]];
+        o.strengthSF = ls[q].minSafetyFactor;
+        o.strengthCase = ls[q].governingCase;
+        o.strengthMode = ls[q].governingCase >= 0 ? ls[q].mode[ls[q].governingCase] : -1;
+        if (ls[q].governingCase >= 0)
+            for (int a = 0; a < 3; ++a) o.strengthAt[a] = ls[q].at[size_t(ls[q].governingCase)][a];
+    }
+    size_t strongest = pick[0];
+    for (size_t k : pick) if (list[k].strengthSF > list[strongest].strengthSF) strongest = k;
+    // What an orientation holds: its strength, capped by buckling (the same for every orientation).
+    auto holds = [&](size_t k) { return bucklingFactor > 0 ? std::min(list[k].strengthSF, bucklingFactor) : list[k].strengthSF; };
+    double best = 0;
+    for (size_t k : pick) best = std::max(best, holds(k));
+    const double target = std::min(requiredSF, best * (1 - 1e-9));
+    size_t easiest = strongest;
+    std::vector<size_t> bySupport = pick;
+    std::sort(bySupport.begin(), bySupport.end());
+    for (size_t k : bySupport)
+        if (k < ranked && holds(k) >= target) { easiest = k; break; }
+    pc.easiest = list[easiest];
+    pc.strongest = list[strongest];
+    return done();
+}
+
 const LayerStrength* layerStrengthFor(const std::vector<LayerStrength>& ls, const double dir[3]) {
     const double len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     if (!(len > 0)) return nullptr;
@@ -287,7 +415,7 @@ const LayerStrength* layerStrengthFor(const std::vector<LayerStrength>& ls, cons
     return nullptr;
 }
 
-VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, const TriMesh& mesh, const Analysis& field) {
+VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, const TriMesh& mesh, const Analysis& field, double requiredSF) {
     VerifyReport r;
     const Grid& g = problem.grid;
     r.openEdges = mesh.countOpenEdges();
@@ -346,7 +474,24 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
     }
     if (problem.material.layerAware()) r.layer = layerStrength(problem, mesh, r.meshAnalysis, bcMask);
     r.printed = printedVolume(mesh, {problem.material.printWall, problem.material.printInfill});
+    const double req = requiredSF > 0 ? requiredSF : settings.safetyFactor > 0 ? settings.safetyFactor : 2.0;
+    r.print = choosePrintOrientations(problem, mesh, r.meshAnalysis, bcMask, req, r.surfaceMinSafetyFactorAway);
+    if (!r.print.layerAware) {
+        // Isotropic: where the part breaks is the peak away from supports and loads.
+        int gov = -1;
+        for (size_t i = 0; i < nc; ++i)
+            if (r.surfaceStressAway[i] > 0 && (gov < 0 || r.surfaceStressAway[i] > r.surfaceStressAway[size_t(gov)])) gov = int(i);
+        for (BuildOrientation* o : {&r.print.easiest, &r.print.strongest}) {
+            o->strengthCase = gov;
+            if (gov >= 0) for (int a = 0; a < 3; ++a) o->strengthAt[a] = r.surfaceStressAwayAt[size_t(gov)][a];
+        }
+    }
     return r;
+}
+
+void applyBucklingToPrint(VerifyReport& v, const Problem& problem, const TriMesh& mesh, double requiredSF, double bucklingFactor) {
+    if (!(bucklingFactor > 0) || !v.print.layerAware) return; // isotropic: every orientation is the same
+    v.print = choosePrintOrientations(problem, mesh, v.meshAnalysis, supportLoadMask(problem, 1), requiredSF, v.surfaceMinSafetyFactorAway, bucklingFactor);
 }
 
 std::vector<uint8_t> supportLoadMask(const Problem& problem, int halo) {

@@ -1803,3 +1803,291 @@ The analysis itself assumes solid material. Where much of the volume is
 deeper than the walls, the printed part is less stiff and less strong
 than reported. The report then says so and gives the wall thickness that
 would print the part solid (the deepest point, within a sample).
+
+### 17.26 Hook feature: an open arc around a bar
+
+A part that hangs on a bar needs a hook, not a ring: it has to come off
+again. The hook is the outside cylinder (diameter `boss_mm`) along the
+bar, cut to a wedge of `arc_deg` around `axis` (the middle of the arc).
+The exact 2D wedge distance (distance to the boundary ray) times the
+cylinder's distance keeps the signed distance usable for the export's
+smooth union.
+
+Two void zones belong to it:
+- the bar: the bore (`hole_mm`), along the whole bar when `keep_clear`;
+- the opening: a channel as wide as the bore, from the bar's centre away
+  from the arc, out past the outside diameter by the bore radius.
+
+Voids win over material, so the optimizer can never close the hook into a
+ring there. Keep-outs beyond that are up to the setup. The test bracket
+keeps the space behind and under the bars empty, so it can be lowered onto
+both bars.
+
+Supports and loads act on the inside surface where the bar bears. These
+are the nodes that touch the bore, lie within 0.75 voxel of its radius,
+and lie within `contact_deg` (full width; 0 = the whole arc) of
+`contact_dir`. A real hook only presses on the bar, but the support also
+holds the part from moving away from the bar. The bearing zone should
+therefore be where the reaction actually points.
+
+On the test bracket that is the top-back of the top bar, about 30 degrees
+from vertical: the weight's moment pulls the hook forward while the
+bracket leans back on the bottom bar. On the saddle only the
+front-to-back direction is held, so it slides freely up and down.
+
+Validation: test_hook (criteria fixed first). Every hook voxel lies in
+the arc, and the volume is within 0.4 % of the analytic annulus sector
+(limit 3 %). The bar and the opening hold no material. The support nodes
+lie only in the bearing zone and cover it across its width. The fields
+survive save and load, and a 360-degree arc is an error.
+
+### 17.27 Print orientation at any angle, and print-ready files
+
+The 26 directions of 17.19 miss the strongest orientation when it is
+tilted. Candidates:
+- 1650 directions spread evenly over the sphere (Fibonacci lattice, about
+  5 degrees apart);
+- the 26 of the cube;
+- every direction that puts a flat face of at least 20 mm^2 on the plate.
+  Triangles are grouped by normal to 0.1 degree, and the build direction
+  is -normal.
+
+Support (17.19) is scored exactly for all of them, in parallel.
+
+Strength has two stages:
+
+1. **Estimate.** For every candidate, the largest layer failure index
+   (12.7) at voxel centres away from supports and loads. There is no
+   extrapolation, so this is a fraction of a second for 1700 directions.
+   Around the three strongest, 8 neighbours each, 2.5 degrees away.
+2. **Exact.** The surface-extrapolated check of 12.7 for:
+   - the 12 best by support;
+   - the 24 best by support whose estimate is at least 0.9 x the required
+     safety factor;
+   - the 8 strongest by estimate.
+
+Offered:
+- **easiest**: the first of the exactly checked ones, in support order
+  (standing on a face first), that reaches the required safety factor;
+- **strongest**: the highest exact safety factor.
+
+If no orientation reaches the requirement, easiest = strongest. A design
+made printable for one direction (`overhang_dir`) keeps that one.
+
+The safety factor of the easiest is the final part's safety factor: the
+volume search and summary.json use it. "Predicted to break at about S x
+the loads" is that factor. It is linear-elastic, with the material's
+typical strengths, and it is what the printed test checks.
+
+**Print-ready files.** For each offered orientation the exported part is
+rotated by the smallest rotation that takes the build direction to +Z
+(Rodrigues), lowest point at z = 0, centred on x = y = 0. That is the
+orientation encoded in the STL itself. The 80-byte binary header names it
+too (`topopt print-ready: plate at z=0, build +Z (was up ...)`), but
+slicers ignore headers; the geometry is what they keep.
+
+Files written next to the export:
+- `<name>_print_easiest.stl`;
+- `<name>_print_strongest.stl`, when the strongest is more than 1 degree
+  from the easiest;
+- `<name>_print.txt`: the orientations, the predicted strength and the
+  OrcaSlicer steps.
+
+OrcaSlicer keeps an imported file's orientation. It must not be
+re-oriented with Auto orient or Lay on face. A tilted orientation stands
+on a point or an edge, so it needs supports and a brim.
+
+The app draws the build plate of the selected orientation as an orange
+grid under the part, with an arrow along the build direction and the label
+"BUILD PLATE ...: this side down".
+
+### 17.28 Buckling (`src/gpu/buckling.cpp`)
+
+**Why.** The strength checks (12, 12.7) are linear static: stress grows in
+proportion to the load and the part fails when the material does. A slender
+member under compression fails differently: at some load it bows out
+sideways and folds, long before its material yields. The first printed test
+bracket (samples/bar_hook_bracket, 10 kg, predicted to break at 2.56 x by
+strength) started folding at about 15 lb (6.8 kg) and then broke. Its thin
+side-frame struts (2.3 to 3.8 mm, 50 to 90 mm long) were the weak point the
+strength check could not see.
+
+**Linear buckling.** The loads are applied once (the usual static solve).
+The stress of every voxel at its centre, sigma, scaled by the voxel's
+modulus (the force it carries), gives the geometric stiffness
+
+    K_G = sum_e  h * sum_ij sigma_ij  int_unit-cube dN_a/dxi_i dN_b/dxi_j  (x I3)
+
+(2x2x2 Gauss, exact for the trilinear voxel). Tension stiffens a member
+against bending, compression softens it. The part buckles at the lowest
+positive load factor lambda of
+
+    (K + lambda K_G) phi = 0,
+
+phi being the shape it folds into. Voxels softer than 1e-3 of the solid
+carry no K_G (empty design space would otherwise form spurious modes).
+
+**Solver.** Lanczos iteration on A = -K^-1 K_G, which is self-adjoint in the
+K inner product; its largest eigenvalue mu gives lambda = 1/mu. Each step is
+one multigrid solve of K on the GPU (relative residual 1e-9) and one K_G
+product on the CPU (8 colours of voxels that share no node, so the scatter
+needs no locks). The basis is K-orthonormalised twice per step, and the
+factor comes from the eigenvalues of the projected matrix Q^T (-K_G) Q.
+That is a true Rayleigh quotient whatever the solve accuracy, so the factor
+converges from above. It stops when the residual estimate of the lowest
+mode is below 1e-3 relative. The columns below converge in 4 or 5 steps.
+In tension there is no positive mu: "does not buckle".
+
+**Resolution.** Trilinear voxels are too stiff in bending when few span a
+member. On a square cantilever column, against Euler with Engesser's shear
+correction (test_buckling), the error was +14 % at 2 voxels across, +3.7 %
+at 4 and +1.1 % at 8. That is an error falling as h^2.
+
+Partial-volume voxels on a round column were worse: +16.8 % at 5 across,
+against a tolerance of 10 % set before the run, which it failed. At 10
+across it was +3.0 %.
+
+Hence two measures:
+- **A finer model for the check.** The voxel size is the coarsest integer
+  division of the part's voxel that puts 4 voxels across the thin members
+  (the 5th percentile of the wall thickness by area, 17.14). It is capped
+  at about 800 000 voxels. The setup is voxelized again at that size, and
+  only voxels inside the exported mesh plus the keep-solid ones (supports,
+  loads) are in the model.
+- **Richardson extrapolation.** Models at v and 2v give
+  lambda = (4 lambda_v - lambda_2v) / 3. This is used only when it behaves
+  like the h^2 error: the coarse factor is above the fine one and the
+  correction is under 25 %. Tolerances were set before running:
+
+  | case | voxels across | single model | extrapolated | tolerance |
+  |---|---|---|---|---|
+  | square column | 4 and 8 | +1.1 % | +0.2 % | 1 % |
+  | round column (mesh) | 5 and 10 | +3.0 % | -1.6 % | 3 % |
+  | 6 x 12 bar turned 30 degrees (mesh, new case) | 6 and 12 | +7.2 % at 6 | +0.4 % | 3 % |
+
+**What it is and is not.** Linear buckling is the bifurcation load of the
+perfect part. It ignores:
+- crooked members and printing flaws;
+- the bending that an off-centre load causes before the fold;
+- the material softening near yield.
+
+So real parts fold somewhat earlier; 10 to 30 % is common for frames, more
+for thin shells. The modulus enters linearly. Printed PLA is often softer
+than the 3500 MPa of the library entries, and the factor scales with the
+modulus actually printed.
+
+**Reported.**
+- The final-part report: per load case "buckles at about F x the loads"
+  and where the mode moves most; "Predicted failure ... by material
+  strength / BUCKLING"; a warning when F is below the required safety
+  factor.
+- The part's safety factor (warning, summary.json `final_part.buckling`,
+  the volume search, the app's headline) is the lower of strength and
+  buckling. The search for the lightest part with safety factor S therefore
+  adds material until it neither breaks nor buckles at S.
+- `_print.txt` gets a buckling paragraph.
+- `topopt_cli buckling <setup> <part.stl>` checks an exported part alone.
+- `--no-buckling` skips it.
+
+It costs about a minute on the test bracket: 750 000 triangles,
+0.33 / 0.67 mm voxels.
+
+**The first test bracket.** It is predicted to buckle at about 1.30 x
+(13 kg), in the lower side-frame strut next to the bottom bar. With the
+hook's grip on the bar narrowed from 120 to 30 degrees the prediction is
+1.26 x. The test folded at about 0.68 x. The remaining factor of about 1.9
+is in line with:
+- a printed modulus of about 2300 MPa instead of 3500 (x 0.66);
+- an imperfection knock-down of about 20 %.
+
+Neither has been measured yet; the material entry is unchanged.
+
+Validation (test_layer_strength parts 5 and 6; criteria fixed first):
+- **Bar under 10 MPa (pull).**
+  - Strongest: layers containing the bar's axis, safety factor
+    5.000 = 50 / 10 (limit 1 %).
+  - Easiest: lying on its 60 x 10 face with no overhang, also 5.000.
+  - Required 6: easiest = strongest.
+  - Isotropic: the part's safety factor.
+- **Rotation.** Up maps to +Z to 1e-16, the lowest z is 0, and volume and
+  height are unchanged. A file read back sits on z = 0.
+
+### 17.29 Volume fraction of the free space
+
+The optimizer limits the mean density over the whole envelope, and the
+features (always full) count towards it. So a volume fraction of 0.15
+left only 0.15 - share for the generated material. On the bar-hook bracket
+the features take 5.6 % of the envelope, which leaves 9.4 %. That is not
+what a user means by "use 15 % of the space".
+
+With `volume_fraction_of: "free_space"` the setup's value f is a share of
+the room around the features. effectiveSettings hands the optimizer
+
+    volfrac = share + f (1 - share),
+
+where share is featuresShare (fill-weighted, as the optimizer counts it).
+The optimizer, the coarse stage and the search work in envelope terms as
+before. Reports give both numbers ("volume fraction 0.1508 (10.00 % of the
+free space)"). With this option the features can never exceed the budget.
+
+Defaults:
+- Setups made in the app (new, templates, examples) use free space.
+- Files without the key keep the old meaning (`envelope`), so earlier parts
+  and the validation runs come out the same.
+
+test_hook part 6 checks the conversion, the inverse and the save/load.
+
+### 17.30 Expected failure: what limits the part, and where
+
+The report leads with one plain statement, the same in the CLI, the app's
+results ("Expected failure") and `_print.txt` (describeFailure,
+src/core/print_export.cpp):
+
+    EXPECTED LIMIT: about L x the design loads (load case: F N = m kg, so
+    about L F N = L m kg).
+
+L is the lower of two limits:
+- **Breaking:** the material's strength, printed the recommended way. The
+  layer-aware factor of 12.7 (or von Mises, isotropic) and its peak
+  location away from supports and loads.
+- **Buckling:** 17.28, with the spot where the mode moves most.
+
+Each is named by the nearest feature, when within 8 mm of its body, and its
+coordinates. The second limit is listed after the first. For buckling there
+is a realistic range: 0.7-0.9 x L, the 10-30 % that real frames fold early.
+The first printed bracket folded at 0.80 x its modulus-corrected
+prediction. The app marks both spots in the 3D view: red is folding,
+orange is breaking.
+
+**Print orientation with buckling.** Buckling does not depend on the print
+orientation: the analysis uses the isotropic modulus. So an orientation
+holds min(strength, buckling). choosePrintOrientations takes the buckling
+factor:
+- **easiest** is the least support whose capped value reaches the required
+  safety factor;
+- if none can, the least support that reaches the best capped value of any
+  orientation. When buckling is below every strength, that means the least
+  support whose strength is not below the buckling factor; tilting the
+  part for strength then gains nothing;
+- **strongest** stays the strongest by material strength. Its notes say
+  that buckling caps it too.
+
+The CLI and app run buckling before choosing (applyBucklingToPrint).
+
+### 17.31 Lightest part within limits, with buckling
+
+Minimum volume (13) is driven by a stress limit, yield / S. Buckling is not
+in the optimizer, so it is caught by the existing correction loop. That loop
+reruns from the design just found with a corrected stress limit when the
+final part misses S.
+
+For a strength shortfall the correction stays linear: limit x SF / S, two
+passes. For a buckling shortfall the limit is scaled by sqrt(SF / S), up to
+four passes. A compressed member's stress goes as 1 / A, and its buckling
+load as I / L^2, which is proportional to A^2 for a member of a given shape.
+So the area must grow by sqrt(S / SF), and so must the stress it is
+allowed.
+
+The search for the stiffness goal (17.24) needs no change: it judges each
+run by min(strength, buckling) already.
+

@@ -17,6 +17,7 @@
 #include "core/generate.h"
 #include "core/warm_start.h"
 #include "core/orientation.h"
+#include "core/print_export.h"
 #include "core/wall_thickness.h"
 #include <functional>
 #include "core/isosurface.h"
@@ -28,6 +29,7 @@
 #include "gfx.h"
 #ifdef TOPOPT_APP_GPU
 #include "gpu/analysis.h"
+#include "gpu/buckling.h"
 #include "gpu/optimizer.h"
 #include "gpu/device.h"
 #endif
@@ -129,6 +131,19 @@ struct Runner {
     std::vector<BuildOrientation> orientations; // print orientations, best first (THEORY 17.19)
     size_t orientSuggested = 0;   // index into orientations
     bool orientFixed = false;     // the design was made printable for that direction
+    // Any-angle print orientations (THEORY 17.27) and where the build plate is for each:
+    // 0 easiest, 1 strongest. plate: four corners of the plate under the part [mm].
+    BuildOrientation printDir[2];
+    bool printLayer = false;      // layer-aware material: the two differ in strength
+    std::array<std::array<double, 3>, 4> plate[2]{};
+    std::vector<std::string> printFiles;  // print-ready STLs and notes written with the last export
+    // Buckling of a generated part (THEORY 17.28): factor 0 = none / not checked. exportMinSF is the
+    // lower of strength (strengthSF) and buckling.
+    double buckleFactor = 0, strengthSF = 0;
+    bool buckleChecked = false;
+    std::array<double, 3> buckleAt{0, 0, 0};
+    std::shared_ptr<GenerateSetup> buckleSetup;
+    FailurePrediction failure[2];         // printed easiest / strongest (THEORY 17.30)
     std::vector<VerifyRow> verifyRows;
     std::vector<std::vector<float>> finalVonMises, finalDispMag; // fields of the final-part model, for the views
 #ifdef TOPOPT_APP_GPU
@@ -142,10 +157,11 @@ struct Runner {
     // Empty: the usual isosurface, clipped by the part mesh when known.
     using SurfaceFn = std::function<TriMesh(const std::vector<float>& filtered, int smooth)>;
     SurfaceFn surfaceFn;
-    void setSurface(SurfaceFn fn) {
+    void setSurface(SurfaceFn fn, std::shared_ptr<GenerateSetup> setup = nullptr) {
         if (th.joinable()) { stop = true; th.join(); }
         std::lock_guard<std::mutex> lk(mu);
         surfaceFn = std::move(fn);
+        buckleSetup = std::move(setup);
     }
 
     void setPartMesh(const TriMesh& m) {
@@ -239,7 +255,13 @@ struct Runner {
             return exportMinSF;
         };
         for (int k = 0; k < 7 && !stop; ++k) {
-            { std::lock_guard<std::mutex> lk(mu); char b[160]; std::snprintf(b, sizeof(b), "Search run %d: volume fraction %.4f\n", k + 1, v); note += b; }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                char b[200];
+                if (gs.volfracOfFreeSpace) std::snprintf(b, sizeof(b), "Search run %d: %.1f %% of the free space\n", k + 1, 100 * freeSpaceFraction(v, minFrac));
+                else std::snprintf(b, sizeof(b), "Search run %d: volume fraction %.4f\n", k + 1, v);
+                note += b;
+            }
             const double sf = runAt(v);
             trials.push_back({v, sf});
             { std::lock_guard<std::mutex> lk(mu); char b[160]; std::snprintf(b, sizeof(b), "  -> final-part safety factor %.3g (required %.3g)\n", sf, S); note += b; }
@@ -253,7 +275,8 @@ struct Runner {
         if (std::abs(trials.back().volfrac - bestV) > 1e-12) runAt(bestV); // show the lightest passing part
         std::lock_guard<std::mutex> lk(mu);
         char b[160];
-        std::snprintf(b, sizeof(b), "Lightest part with safety factor >= %.3g: volume fraction %.4f.\n", S, bestV);
+        if (gs.volfracOfFreeSpace) std::snprintf(b, sizeof(b), "Lightest part with safety factor >= %.3g: %.1f %% of the free space.\n", S, 100 * freeSpaceFraction(bestV, minFrac));
+        else std::snprintf(b, sizeof(b), "Lightest part with safety factor >= %.3g: volume fraction %.4f.\n", S, bestV);
         note += b;
     }
 
@@ -349,10 +372,13 @@ struct Runner {
             { std::lock_guard<std::mutex> lk(mu); phase = "Analysing the final part"; }
             exportAndVerify("", 10);
             double sf = 0;
-            { std::lock_guard<std::mutex> lk(mu); sf = exportMinSF; }
-            if (stop || pass >= 2 || !(o.safetyFactor > 0 && o.stressConstraint && sf > 0 && sf < 0.98 * o.safetyFactor)) break;
+            bool bk = false;
+            { std::lock_guard<std::mutex> lk(mu); sf = exportMinSF; bk = failure[0].buckles(); }
+            // Buckling-limited (THEORY 17.31): scale the stress limit by the square root of the
+            // shortfall, up to four corrections (strength: linear, two, as before).
+            if (stop || pass >= (bk ? 4 : 2) || !(o.safetyFactor > 0 && o.stressConstraint && sf > 0 && sf < 0.98 * o.safetyFactor)) break;
             const double oldLimit = o.stressLimit;
-            o.stressLimit *= sf / o.safetyFactor;
+            o.stressLimit *= bk ? std::sqrt(sf / o.safetyFactor) : sf / o.safetyFactor;
             o.penalStart = o.penalEnd;
             o.betaStart = 8;
             o.volStart = 0;
@@ -360,8 +386,8 @@ struct Runner {
             iterOffset = iterEnd;
             std::lock_guard<std::mutex> lk(mu);
             char buf[256];
-            std::snprintf(buf, sizeof(buf), "The final part's safety factor %.2f missed the required %.2f: running again with the stress limit %.3g -> %.3g MPa.\n",
-                          sf, o.safetyFactor, oldLimit, o.stressLimit);
+            std::snprintf(buf, sizeof(buf), "The final part's safety factor %.2f (%s) missed the required %.2f: running again with the stress limit %.3g -> %.3g MPa.\n",
+                          sf, bk ? "buckling" : "strength", o.safetyFactor, oldLimit, o.stressLimit);
             note += buf;
             phase = "Optimizing (safety-factor correction)";
         }
@@ -389,8 +415,8 @@ struct Runner {
     // Builds the final surface (clipped by the CAD geometry when known), writes it if a path is
     // given, and analyses the final part with partial-volume voxels.
     void exportAndVerify(const std::string& path, int smooth) {
-        Problem p; OptSettings o; std::vector<float> filt, ramp; gpu::Analysis a; TriMesh pm; SurfaceFn sf;
-        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; filt = rhoFilt; a = analysis; ramp = partRamp; pm = partMesh; sf = surfaceFn; }
+        Problem p; OptSettings o; std::vector<float> filt, ramp; gpu::Analysis a; TriMesh pm; SurfaceFn sf; std::shared_ptr<GenerateSetup> bs;
+        { std::lock_guard<std::mutex> lk(mu); p = prob; o = set; filt = rhoFilt; a = analysis; ramp = partRamp; pm = partMesh; sf = surfaceFn; bs = buckleSetup; }
         if (ramp.size() != p.grid.numElems()) ramp.clear();
         if (!sf && ramp.empty() && !pm.tris.empty()) ramp = insideRamp(pm, p.grid);
         const TriMesh mesh = sf ? sf(filt, smooth) : exportSurface(p, filt, 0.5f, smooth, ramp.empty() ? nullptr : &ramp);
@@ -400,8 +426,74 @@ struct Runner {
             if (!parent.empty()) std::filesystem::create_directories(parent);
             saveSTLBinary(path, mesh);
         }
-        const gpu::VerifyReport v = gpu::verifyExport(p, o, mesh, a);
+        gpu::VerifyReport v = gpu::verifyExport(p, o, mesh, a);
+        // Buckling (THEORY 17.28), generated parts only (the setup is needed for the finer voxels),
+        // before the print orientation: it caps what every orientation holds (THEORY 17.30).
+        gpu::PartBuckling pb;
+        if (bs && !stop) {
+            { std::lock_guard<std::mutex> lk(mu); phase = "Checking buckling"; }
+            try {
+                pb = gpu::bucklingOfGeneratedPart(*bs, mesh);
+                gpu::applyBucklingToPrint(v, p, mesh, o.safetyFactor > 0 ? o.safetyFactor : 2.0, pb.minFactor);
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(mu);
+                note += std::string("Buckling check failed: ") + e.what() + "\n";
+            }
+        }
         std::vector<BuildOrientation> orient = rankBuildOrientations(mesh);
+        // Any angle (THEORY 17.27): easiest that is strong enough, and strongest.
+        BuildOrientation pd[2] = {v.print.easiest, v.print.strongest};
+        {
+            const size_t fx = buildOrientationIndex(orient, o.overhangDir);
+            if (fx < orient.size()) {
+                const BuildOrientation iso = pd[0];
+                pd[0] = orient[fx];
+                if (const gpu::LayerStrength* l = gpu::layerStrengthFor(v.layer, pd[0].dir)) {
+                    pd[0].strengthSF = l->minSafetyFactor;
+                    pd[0].strengthCase = l->governingCase;
+                    if (l->governingCase >= 0) {
+                        pd[0].strengthMode = l->mode[size_t(l->governingCase)];
+                        for (int k = 0; k < 3; ++k) pd[0].strengthAt[k] = l->at[size_t(l->governingCase)][k];
+                    }
+                } else { // isotropic: the same strength every way
+                    pd[0].strengthSF = iso.strengthSF; pd[0].strengthCase = iso.strengthCase;
+                    for (int k = 0; k < 3; ++k) pd[0].strengthAt[k] = iso.strengthAt[k];
+                }
+            }
+        }
+        const FailurePrediction fail[2] = {gpu::predictFailure(p, pd[0], bs && pb.voxel > 0 ? &pb : nullptr, bs.get()),
+                                           gpu::predictFailure(p, pd[1], bs && pb.voxel > 0 ? &pb : nullptr, bs.get())};
+        // The build plate under the part for each: the part's outline across the build direction,
+        // at its lowest point, 10 % larger.
+        std::array<std::array<double, 3>, 4> pl[2];
+        for (int q = 0; q < 2; ++q) {
+            const double* d = pd[q].dir;
+            double t1[3] = {d[1], -d[0], 0};
+            if (std::abs(d[2]) > 0.9) { t1[0] = 0; t1[1] = d[2]; t1[2] = -d[1]; }
+            const double l1 = std::sqrt(t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
+            for (double& x : t1) x /= (l1 > 0 ? l1 : 1);
+            const double t2[3] = {d[1] * t1[2] - d[2] * t1[1], d[2] * t1[0] - d[0] * t1[2], d[0] * t1[1] - d[1] * t1[0]};
+            double h0 = 1e300, a0 = 1e300, a1 = -1e300, b0 = 1e300, b1 = -1e300;
+            for (const auto& vv : mesh.verts) {
+                h0 = std::min(h0, vv[0] * d[0] + vv[1] * d[1] + vv[2] * d[2]);
+                const double a = vv[0] * t1[0] + vv[1] * t1[1] + vv[2] * t1[2], b = vv[0] * t2[0] + vv[1] * t2[1] + vv[2] * t2[2];
+                a0 = std::min(a0, a); a1 = std::max(a1, a); b0 = std::min(b0, b); b1 = std::max(b1, b);
+            }
+            const double ea = 0.1 * (a1 - a0) + 2, eb = 0.1 * (b1 - b0) + 2;
+            const double ca[4] = {a0 - ea, a1 + ea, a1 + ea, a0 - ea}, cb[4] = {b0 - eb, b0 - eb, b1 + eb, b1 + eb};
+            for (int c = 0; c < 4; ++c)
+                for (int i = 0; i < 3; ++i) pl[q][c][i] = h0 * d[i] + ca[c] * t1[i] + cb[c] * t2[i];
+        }
+        std::vector<std::string> pfiles;
+        if (!path.empty() && !mesh.tris.empty()) {
+            std::vector<std::string> names;
+            for (const LoadCase& lc : p.cases) names.push_back(lc.name);
+            const double req = o.safetyFactor > 0 ? o.safetyFactor : 2.0;
+            try {
+                pfiles = writePrintFiles(path, mesh, pd[0], v.layer.empty() ? nullptr : &pd[1], names, req, buildOrientationIndex(orient, o.overhangDir) < orient.size(),
+                                         &fail[0], &fail[1]).files;
+            } catch (const std::exception&) {}
+        }
         // Layer-aware material (THEORY 12.7): safety factor per build direction, and the suggestion
         // weighs it (the first with the least support reaching the required safety factor, else the
         // strongest); a design made printable for one direction is printed that way.
@@ -413,13 +505,23 @@ struct Runner {
         size_t sug = suggestBuildOrientation(orient, o.safetyFactor > 0 ? o.safetyFactor : 2.0);
         const size_t fixedIdx = buildOrientationIndex(orient, o.overhangDir);
         if (fixedIdx < orient.size()) sug = fixedIdx;
+        const double strength = v.layer.empty() ? v.surfaceMinSafetyFactorAway : pd[0].strengthSF;
         std::lock_guard<std::mutex> lk(mu);
+        failure[0] = fail[0]; failure[1] = fail[1];
+        buckleChecked = bs != nullptr && pb.voxel > 0;
+        buckleFactor = pb.minFactor;
+        buckleAt = pb.governingCase >= 0 ? pb.fine.cases[size_t(pb.governingCase)].at : std::array<double, 3>{0, 0, 0};
+        strengthSF = strength;
         partRamp = ramp;
         if (!path.empty()) exportedPath = path;
         exportTriangles = v.triangles; exportOpenEdges = v.openEdges; exportVolume = v.meshVolume; exportMassPct = v.massChangePct;
         exportPrinted = v.printed;
         exportMinSFAlong = v.surfaceMinSafetyFactorAway;
-        exportMinSF = v.layer.empty() || orient.empty() ? v.surfaceMinSafetyFactorAway : orient[sug].strengthSF;
+        exportMinSF = buckleFactor > 0 && (strength <= 0 || buckleFactor < strength) ? buckleFactor : strength;
+        printDir[0] = pd[0]; printDir[1] = pd[1];
+        printLayer = !v.layer.empty();
+        plate[0] = pl[0]; plate[1] = pl[1];
+        if (!path.empty()) printFiles = pfiles;
         orientations = orient;
         orientSuggested = orient.empty() ? 0 : sug;
         orientFixed = fixedIdx < orient.size();
@@ -522,10 +624,22 @@ struct App {
     std::vector<BuildOrientation> orientations; // print orientations, best first (THEORY 17.19)
     size_t orientSuggested = 0;   // index into orientations
     bool orientFixed = false;     // the design was made printable for that direction
+    // Any-angle print orientations (THEORY 17.27) and where the build plate is for each:
+    // 0 easiest, 1 strongest. plate: four corners of the plate under the part [mm].
+    BuildOrientation printDir[2];
+    bool printLayer = false;      // layer-aware material: the two differ in strength
+    std::array<std::array<double, 3>, 4> plate[2]{};
+    std::vector<std::string> printFiles;  // print-ready STLs and notes written with the last export
+    double buckleFactor = 0, strengthSF = 0;
+    bool buckleChecked = false;
+    std::array<double, 3> buckleAt{0, 0, 0};
+    FailurePrediction failure[2];         // printed easiest / strongest (THEORY 17.30)
+    bool showFailure = true;              // markers in the 3D view where it folds / breaks
     std::vector<VerifyRow> verifyRows;
     // view
     gfx::Camera cam;
-    gfx::Buffer meshBuf, edgeBuf, voxBuf, boxBuf, axisBuf, glyphBuf, resultBuf;
+    gfx::Buffer meshBuf, edgeBuf, voxBuf, boxBuf, axisBuf, glyphBuf, resultBuf, plateBuf;
+    int plateView = 1;            // build plate shown in the 3D view: 0 none, 1 easiest, 2 strongest orientation
     bool showMesh = true, showVoxels = false, showEdges = false, showBox = true, showResult = true, showGlyphs = true;
     char pathInput[1024] = "";
     bool pressOutsideUi = false;
@@ -536,7 +650,8 @@ struct App {
     double sigChangedAt = 0;
     Issue loadIssue;                    // last load/save error, shown as a card
     bool haveLoadIssue = false;
-    std::string sampleProject;          // the bundled sample, if found
+    std::string sampleProject;          // the bundled 3D bracket sample, if found
+    std::string nemaProject;            // the bundled NEMA 17 motor mount (the tutorial's part), if found
     // Generate mode (docs/GENERATE_PLAN.md): the part is generated from features instead of imported.
     // app.mesh then holds a preview of the features whose face ids are feature indices.
     bool genMode = false;
@@ -598,6 +713,45 @@ void faceColours(const App& app, std::vector<const float*>& col) {
     paint(ItemKind::Force, kColForce);
     paint(ItemKind::Pressure, kColForce);
     for (uint32_t f : app.selection) if (f < col.size()) col[f] = kColSelected;
+}
+
+// The build plate of the chosen print orientation (THEORY 17.27): an orange grid under the part,
+// across the build direction, and an arrow pointing up from it (the direction the layers build).
+void buildPlateBuffer(App& app) {
+    std::vector<gfx::Vertex> v;
+    if (app.plateView == 1 || app.plateView == 2) {
+        const auto& c = app.plate[app.plateView - 1];
+        const double* d = app.printDir[app.plateView - 1].dir;
+        const float r = 1.0f, g = 0.62f, b = 0.12f;
+        const int n = 12;
+        for (int i = 0; i <= n; ++i) {
+            const double t = double(i) / n;
+            double p0[3], p1[3], q0[3], q1[3];
+            for (int a = 0; a < 3; ++a) {
+                p0[a] = c[0][a] + t * (c[1][a] - c[0][a]); p1[a] = c[3][a] + t * (c[2][a] - c[3][a]);
+                q0[a] = c[0][a] + t * (c[3][a] - c[0][a]); q1[a] = c[1][a] + t * (c[2][a] - c[1][a]);
+            }
+            pushLine(v, p0, p1, r, g, b);
+            pushLine(v, q0, q1, r, g, b);
+        }
+        double ctr[3], size = 0;
+        for (int a = 0; a < 3; ++a) { ctr[a] = 0.25 * (c[0][a] + c[1][a] + c[2][a] + c[3][a]); size += (c[2][a] - c[0][a]) * (c[2][a] - c[0][a]); }
+        size = std::sqrt(size);
+        const double L = 0.45 * size;
+        const double tip[3] = {ctr[0] + L * d[0], ctr[1] + L * d[1], ctr[2] + L * d[2]};
+        pushLine(v, ctr, tip, r, g, b);
+        // Arrow head: four short lines back from the tip.
+        double s1[3] = {c[1][0] - c[0][0], c[1][1] - c[0][1], c[1][2] - c[0][2]}, s2[3] = {c[3][0] - c[0][0], c[3][1] - c[0][1], c[3][2] - c[0][2]};
+        const double l1 = std::sqrt(s1[0] * s1[0] + s1[1] * s1[1] + s1[2] * s1[2]), l2 = std::sqrt(s2[0] * s2[0] + s2[1] * s2[1] + s2[2] * s2[2]);
+        for (int a = 0; a < 3; ++a) { s1[a] /= (l1 > 0 ? l1 : 1); s2[a] /= (l2 > 0 ? l2 : 1); }
+        for (int k = 0; k < 4; ++k) {
+            const double sx = k == 0 ? 1 : k == 1 ? -1 : 0, sy = k == 2 ? 1 : k == 3 ? -1 : 0;
+            double h[3];
+            for (int a = 0; a < 3; ++a) h[a] = tip[a] - 0.15 * L * d[a] + 0.06 * L * (sx * s1[a] + sy * s2[a]);
+            pushLine(v, h, tip, r, g, b);
+        }
+    }
+    app.plateBuf.upload(v, GL_LINES);
 }
 
 void buildMeshBuffers(App& app) {
@@ -891,6 +1045,7 @@ void syncGenPreview(App& app) {
 // thickness (docs/THICKNESS_PLAN.md decisions); loaded files keep what they say.
 GenerateSetup withAppDefaults(GenerateSetup g) {
     g.settings.minThickness = 2.0;
+    g.volfracOfFreeSpace = true; // the volume fraction counts the room around the features only
     return g;
 }
 
@@ -1317,7 +1472,8 @@ void startRun(App& app) {
         app.partRamp.clear();
         app.runner->setPartMesh(TriMesh{});
         const Grid grid = gm.problem.grid;
-        app.runner->setSurface([g, grid](const std::vector<float>& f, int smooth) { return generatedSurface(g, grid, f, 0.5f, g.exportUpsample, smooth); });
+        app.runner->setSurface([g, grid](const std::vector<float>& f, int smooth) { return generatedSurface(g, grid, f, 0.5f, g.exportUpsample, smooth); },
+                               std::make_shared<GenerateSetup>(g));
         OptSettings es;
         std::shared_ptr<CoarseStage> cs;
         std::shared_ptr<GenerateSetup> search;
@@ -1408,6 +1564,12 @@ void pollRunner(App& app) {
             app.exportPrinted = r.exportPrinted;
             app.orientations = r.orientations;
             app.orientSuggested = r.orientSuggested; app.orientFixed = r.orientFixed; app.exportMinSFAlong = r.exportMinSFAlong;
+            app.printDir[0] = r.printDir[0]; app.printDir[1] = r.printDir[1]; app.printLayer = r.printLayer;
+            app.plate[0] = r.plate[0]; app.plate[1] = r.plate[1];
+            app.buckleFactor = r.buckleFactor; app.strengthSF = r.strengthSF; app.buckleChecked = r.buckleChecked; app.buckleAt = r.buckleAt;
+            app.failure[0] = r.failure[0]; app.failure[1] = r.failure[1];
+            if (!r.printFiles.empty()) app.printFiles = r.printFiles;
+            buildPlateBuffer(app);
             app.verifyRows = r.verifyRows;
             app.haveVerify = true;
             if (app.partRamp.size() != r.partRamp.size()) app.partRamp = r.partRamp; // surface now follows the CAD geometry
@@ -1782,6 +1944,14 @@ void addFeature(App& app, FeatureKind k) {
     if (k == FeatureKind::Pad) { f.sizeA = 20; f.sizeB = 20; f.height = 3; }
     if (k == FeatureKind::Block) { f.sizeA = 10; f.sizeB = 10; f.height = 10; f.keepClear = false; }
     if (k == FeatureKind::Tube) { f.bossDia = 10; f.holeDia = 0; for (int a = 0; a < 3; ++a) f.end[a] = f.pos[a]; f.end[0] += 40; }
+    if (k == FeatureKind::Hook) {
+        // A hook over a 15 mm bar along X, 20 mm wide, opening downwards; bears on the top of the bar.
+        f.holeDia = 16; f.bossDia = 26; f.arcDeg = 200; f.contactDeg = 120;
+        f.axis[0] = 0; f.axis[1] = 0; f.axis[2] = 1;
+        f.contactDir[0] = 0; f.contactDir[1] = 0; f.contactDir[2] = 1;
+        for (int a = 0; a < 3; ++a) f.end[a] = f.pos[a];
+        f.end[0] += 20;
+    }
     char nm[64];
     std::snprintf(nm, sizeof nm, "%s %zu", featureKindName(k), app.gen.features.size() + 1);
     f.name = nm;
@@ -1835,6 +2005,29 @@ void drawFeatureEditor(App& app, Feature& f, int q) {
         inputMm("inner diameter [mm]", &f.holeDia, 0.0);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("0 = solid rod");
         if (f.holeDia > 0) ImGui::Checkbox("keep the bore open", &f.keepClear);
+    } else if (f.kind == FeatureKind::Hook) {
+        input3("bar from [mm]", f.pos);
+        input3("bar to [mm]", f.end);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Two points on the bar's centre line, the hook's width apart.");
+        inputMm("inside diameter [mm]", &f.holeDia, 0.1);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The bar plus clearance (printed holes come out a little small: + 0.5-1 mm).");
+        inputMm("outside diameter [mm]", &f.bossDia, 0.1);
+        input3("arc towards", f.axis, "%.3g");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Direction from the bar's centre to the middle of the arc. The opposite side stays open.");
+        axisButtons(f.axis, "ax");
+        ImGui::SetNextItemWidth(S(110));
+        ImGui::InputDouble("wrap [deg]", &f.arcDeg, 10, 30, "%.0f");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How far the arc goes around the bar: about 200 for a hook over a bar, 90 for a saddle leaning on one.");
+        f.arcDeg = std::clamp(f.arcDeg, 10.0, 350.0);
+        input3("bar bears towards", f.contactDir, "%.3g");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where on the inside the bar pushes against the part: supports and loads act there.");
+        axisButtons(f.contactDir, "cd");
+        ImGui::SetNextItemWidth(S(110));
+        ImGui::InputDouble("bearing width [deg]", &f.contactDeg, 10, 30, "%.0f");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Width of the bearing zone around 'bar bears towards'; 0 = the whole inside of the arc.");
+        f.contactDeg = std::clamp(f.contactDeg, 0.0, 360.0);
+        ImGui::Checkbox("keep the bar free", &f.keepClear);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("No material in the bar along its whole length (it continues past the hook).");
     } else {
         input3("centre [mm]", f.pos);
         input3("axis", f.axis, "%.3g");
@@ -1936,7 +2129,7 @@ void drawFeatureEditor(App& app, Feature& f, int q) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Twisting moment on this feature about the X, Y and Z axes (newton-millimetres;\n1 N m = 1000 N mm), right-hand rule: "
                               "thumb along the axis, fingers show the turn.\nE.g. a motor's reaction torque about its shaft. A pure twist: no net force.");
-        if (f.kind != FeatureKind::Tube && ImGui::SmallButton("about the feature axis")) {
+        if (f.kind != FeatureKind::Tube && f.kind != FeatureKind::Hook && ImGui::SmallButton("about the feature axis")) {
             const double l = std::sqrt(f.axis[0] * f.axis[0] + f.axis[1] * f.axis[1] + f.axis[2] * f.axis[2]);
             const double mag = std::sqrt(T[0] * T[0] + T[1] * T[1] + T[2] * T[2]);
             if (l > 0) {
@@ -2023,8 +2216,11 @@ void drawFeatureEditor(App& app, Feature& f, int q) {
     if (ImGui::SmallButton("Duplicate")) {
         Feature c = f;
         c.name += " copy";
-        c.pos[0] += 2 * std::max({c.bossDia, c.sizeA, 10.0});
-        if (c.kind == FeatureKind::Tube) c.end[0] += 2 * std::max(c.bossDia, 10.0);
+        // Tubes and hooks move both ends by the same amount (they used to stretch: sizeA counted for the start only).
+        const bool twoEnds = c.kind == FeatureKind::Tube || c.kind == FeatureKind::Hook;
+        const double shift = 2 * (twoEnds ? std::max(c.bossDia, 10.0) : std::max({c.bossDia, c.sizeA, 10.0}));
+        c.pos[0] += shift;
+        if (twoEnds) c.end[0] += shift;
         app.gen.features.push_back(c);
         app.selFeature = int(app.gen.features.size()) - 1;
     }
@@ -2108,9 +2304,9 @@ void drawGenerateWindow(App& app, float height) {
 
     if (stepHeader("1. Features the part must have", stepStatus(app, 1))) {
         ImGui::TextColored(col::muted, "Add:");
-        const FeatureKind kinds[5] = {FeatureKind::HoleMount, FeatureKind::BoltPattern, FeatureKind::Pad, FeatureKind::Tube, FeatureKind::Block};
-        const char* labels[5] = {"Hole mount", "Bolt pattern", "Pad", "Tube", "Block"};
-        for (int q = 0; q < 5; ++q) {
+        const FeatureKind kinds[6] = {FeatureKind::HoleMount, FeatureKind::BoltPattern, FeatureKind::Pad, FeatureKind::Tube, FeatureKind::Block, FeatureKind::Hook};
+        const char* labels[6] = {"Hole mount", "Bolt pattern", "Pad", "Tube", "Block", "Hook"};
+        for (int q = 0; q < 6; ++q) {
             ImGui::SameLine();
             if (ImGui::SmallButton(labels[q])) addFeature(app, kinds[q]);
         }
@@ -2651,7 +2847,8 @@ void drawRunWindow(App& app, float width, float height) {
                     ImGui::TextDisabled("= stress limit %.3g MPa (yield %.3g MPa)", app.opt.stressLimit, app.material.yield);
                 } else if (app.material.yield > 0) {
                     ImGui::TextDisabled("The volume fraction below is the first guess; runs are repeated\n"
-                                        "until the lightest part meeting the safety factor is found.");
+                                        "until the lightest part meeting the safety factor is found\n"
+                                        "(strength and buckling both count).");
                 } else {
                     ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "The material has no yield strength (step 2).");
                 }
@@ -2660,8 +2857,19 @@ void drawRunWindow(App& app, float width, float height) {
         if (!minVol) {
             ImGui::SetNextItemWidth(S(120));
             ImGui::InputDouble("volume fraction [-]", &app.opt.volfrac, 0.05, 0.1, "%.2f");
-            app.opt.volfrac = std::clamp(app.opt.volfrac, 0.02, 1.0);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Share of the part's volume the result may use, e.g. 0.40 = 40 %% of the material.");
+            app.opt.volfrac = std::clamp(app.opt.volfrac, app.genMode && app.gen.volfracOfFreeSpace ? 0.005 : 0.02, 1.0);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip(app.genMode && app.gen.volfracOfFreeSpace
+                                      ? "Share of the free space around the features that the generated material may fill,\n"
+                                        "e.g. 0.10 = 10 %%. The features are always full and are not counted."
+                                      : "Share of the part's volume the result may use, e.g. 0.40 = 40 %% of the material.");
+            if (app.genMode) {
+                ImGui::SameLine();
+                ImGui::Checkbox("of the free space", &app.gen.volfracOfFreeSpace);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("On: the volume fraction counts only the room around the features (they are always full).\n"
+                                      "Off: it counts the whole envelope, features included (older project files).");
+            }
             if (app.genMode) {
                 bool useG = app.gen.massBudget > 0;
                 if (ImGui::Checkbox("budget in grams instead", &useG)) app.gen.massBudget = useG ? 20.0 : 0.0;
@@ -2865,6 +3073,44 @@ void drawRunWindow(App& app, float width, float height) {
         } else {
             ImGui::TextDisabled("Set a yield strength to get safety factors.");
         }
+        if (app.haveVerify) {
+            // Where and how it is expected to fail (THEORY 17.30): the lower of breaking (printed as
+            // shown) and buckling, both marked in the 3D view.
+            const FailurePrediction& f = app.failure[app.plateView == 2 ? 1 : 0];
+            ImGui::SeparatorText(app.plateView == 2 ? "Expected failure (printed the strongest way)" : "Expected failure (printed as recommended)");
+            const double L = f.limit();
+            if (L > 0) {
+                const bool bk = f.buckles();
+                const double N = bk ? f.buckleLoadN : f.breakLoadN;
+                const ImVec4 c = L < app.minSFLimit ? ImVec4(1, 0.35f, 0.35f, 1) : ImVec4(0.5f, 0.9f, 0.5f, 1);
+                if (N > 0) ImGui::TextColored(c, "Holds about %.2f x the loads: %.0f N = %.1f kg\n(design load %.0f N = %.1f kg).", L, L * N, L * N / 9.80665, N, N / 9.80665);
+                else ImGui::TextColored(c, "Holds about %.2f x the loads.", L);
+                auto where = [](const std::string& nearName, const std::array<double, 3>& at) {
+                    char w[160];
+                    if (!nearName.empty()) std::snprintf(w, sizeof w, "near '%s'\n(%.1f, %.1f, %.1f) mm", nearName.c_str(), at[0], at[1], at[2]);
+                    else std::snprintf(w, sizeof w, "at (%.1f, %.1f, %.1f) mm", at[0], at[1], at[2]);
+                    return std::string(w);
+                };
+                if (bk) {
+                    ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "Limit: BUCKLING");
+                    ImGui::TextWrapped("A squeezed member bows out sideways and folds, %s (red marker).", where(f.buckleNear, f.buckleAt).c_str());
+                    if (f.breakSF > 0)
+                        ImGui::TextColored(col::muted, "The material itself would break only at %.2f x (%s),\n%s (orange marker).", f.breakSF,
+                                           f.breakMode >= 0 ? failureModeName(f.breakMode) : "von Mises", where(f.breakNear, f.breakAt).c_str());
+                    ImGui::TextColored(col::muted, "Real prints fold somewhat earlier (crooked members, flaws),\noften 10-30 %%: expect first folding at about %.2f-%.2f x%s.", 0.7 * L, 0.9 * L,
+                                       N > 0 ? (" (" + std::to_string(int(std::lround(0.7 * L * N / 9.80665))) + "-" + std::to_string(int(std::lround(0.9 * L * N / 9.80665))) + " kg)").c_str() : "");
+                } else {
+                    ImGui::TextColored(ImVec4(1, 0.6f, 0.15f, 1), "Limit: BREAKING (%s)", f.breakMode >= 0 ? failureModeName(f.breakMode) : "material yields");
+                    ImGui::TextWrapped("%s (orange marker).", where(f.breakNear, f.breakAt).c_str());
+                    if (f.buckleSF > 0) ImGui::TextColored(col::muted, "Buckling would come only at %.2f x, %s (red marker).", f.buckleSF, where(f.buckleNear, f.buckleAt).c_str());
+                    else if (f.buckleChecked) ImGui::TextColored(col::muted, "It does not buckle under these loads.");
+                    else ImGui::TextColored(col::muted, "Buckling not checked (generated parts only).");
+                }
+                ImGui::Checkbox("show where in the 3D view", &app.showFailure);
+            } else {
+                ImGui::TextDisabled("Not known: the material has no yield strength.");
+            }
+        }
         if (app.massGrams > 0) ImGui::Text("Material: %.4g mm^3, %.3g g", app.materialVolume, app.massGrams);
         else ImGui::Text("Material: %.4g mm^3", app.materialVolume);
         if (app.haveVerify && !app.orientations.empty()) {
@@ -2874,11 +3120,31 @@ void drawRunWindow(App& app, float width, float height) {
             double worst = 0;
             for (const BuildOrientation& o : app.orientations) worst = std::max(worst, o.overhangShare);
             static const char* modes[] = {"in the layers", "layers pulled apart", "layer bond sheared"};
-            if (layered)
-                ImGui::Text("Print with %s up: %.1f %% of the surface needs support,\nsafety factor %.2f printed so (%s)", b.name.c_str(), 100 * b.overhangShare,
-                            b.strengthSF, b.strengthMode >= 0 && b.strengthMode <= 2 ? modes[b.strengthMode] : "");
-            else
-                ImGui::Text("Print with %s up: %.1f %% of the surface needs support", b.name.c_str(), 100 * b.overhangShare);
+            (void)b;
+            // The two print orientations (any angle, THEORY 17.27), and which one the 3D view shows.
+            ImGui::SeparatorText("Print orientation");
+            for (int q = 0; q < (app.printLayer ? 2 : 1); ++q) {
+                const BuildOrientation& o = app.printDir[q];
+                const bool shown = app.plateView == q + 1;
+                ImGui::PushID(q);
+                if (ImGui::RadioButton(q == 0 ? (app.orientFixed ? "made printable" : "easiest") : "strongest", shown)) { app.plateView = shown ? 0 : q + 1; buildPlateBuffer(app); }
+                ImGui::PopID();
+                ImGui::SameLine();
+                if (app.printLayer)
+                {
+                    const FailurePrediction& f = app.failure[q];
+                    if (f.buckles())
+                        ImGui::TextWrapped("%.1f %% needs support; holds %.2f x the loads (buckling; the material alone %.2f x, %s)", 100 * o.overhangShare, f.limit(),
+                                           o.strengthSF, o.strengthMode >= 0 && o.strengthMode <= 2 ? modes[o.strengthMode] : "");
+                    else
+                        ImGui::TextWrapped("%.1f %% needs support; holds %.2f x the loads (breaks: %s)", 100 * o.overhangShare, o.strengthSF,
+                                           o.strengthMode >= 0 && o.strengthMode <= 2 ? modes[o.strengthMode] : "");
+                }
+                else
+                    ImGui::TextWrapped("%.1f %% of the surface needs support", 100 * o.overhangShare);
+            }
+            ImGui::TextColored(col::muted, "The orange grid in the 3D view is the build plate: put that\nside of the part down. Export writes copies already turned\nthat way (..._print_easiest.stl, ..._print_strongest.stl).");
+            ImGui::TextDisabled("26 standard directions (hover)");
             if (ImGui::IsItemHovered()) {
                 std::string tip = "Surface facing down more than 45 degrees from the build direction (not on the plate),\nfor 26 directions. Least support first:\n";
                 if (layered)
@@ -3034,6 +3300,13 @@ void drawRunWindow(App& app, float width, float height) {
         if (ImGui::Button("Export STL") && app.exportPath[0]) { app.haveVerify = false; app.runner->startExport(app.exportPath, app.smoothIters); }
         ImGui::EndDisabled();
         if (!app.exportedPath.empty()) ImGui::TextWrapped("Wrote %s", app.exportedPath.c_str());
+        if (!app.printFiles.empty()) {
+            // Print-ready copies (THEORY 17.27): rotated so the plate side is at z = 0.
+            ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.12f, 1), "For printing (already turned onto the build plate):");
+            for (const std::string& f : app.printFiles) ImGui::BulletText("%s", std::filesystem::path(f).filename().string().c_str());
+            if (ImGui::IsItemHovered() || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+                ImGui::SetTooltip("Import the _print_ STL into the slicer as it is: do not use 'auto orient' or 'lay on face'.\nThe .txt file has the orientations, the predicted strength and the OrcaSlicer steps.");
+        }
         if (gScrollToExport) ImGui::SetScrollHereY(1.0f);
     }
 
@@ -3152,9 +3425,10 @@ std::filesystem::path exeDir() {
     return std::filesystem::current_path();
 }
 
-std::string findSampleProject() {
+// A file of the bundled samples folder (next to the program, or one level up in a build folder).
+std::string findSample(const char* name) {
     const std::filesystem::path d = exeDir();
-    for (const auto& p : {d / "samples" / "l_bracket.topopt.json", d.parent_path() / "samples" / "l_bracket.topopt.json"})
+    for (const auto& p : {d / "samples" / name, d.parent_path() / "samples" / name})
         if (std::filesystem::exists(p)) return p.string();
     return {};
 }
@@ -3199,7 +3473,7 @@ void drawWelcome(App& app, float w, float h) {
     ImGui::PopStyleColor(2);
     if (!app.sampleProject.empty()) {
         ImGui::SameLine();
-        if (ImGui::Button("Try the sample bracket", ImVec2(-FLT_MIN, S(36)))) {
+        if (ImGui::Button("Try the sample: 3D bracket", ImVec2(-FLT_MIN, S(36)))) {
             loadProject(app, app.sampleProject);
             std::snprintf(app.pathInput, sizeof(app.pathInput), "%s", app.path.c_str());
         }
@@ -3221,7 +3495,14 @@ void drawWelcome(App& app, float w, float h) {
     ImGui::PopFont();
     ImGui::PopStyleColor(2);
     ImGui::SameLine();
-    if (ImGui::Button("Example: wall bracket", ImVec2(-FLT_MIN, S(36)))) enterGenerate(app, withAppDefaults(exampleBracket()), "Example: two wall bolts and a hanging 200 N load.");
+    if (ImGui::Button("Example: NEMA 17 motor mount", ImVec2(-FLT_MIN, S(36)))) {
+        // The tutorial's part; the built-in wall bracket if the samples folder is missing.
+        if (!app.nemaProject.empty()) {
+            loadProject(app, app.nemaProject);
+            std::snprintf(app.pathInput, sizeof(app.pathInput), "%s", app.nemaProject.c_str());
+        } else
+            enterGenerate(app, withAppDefaults(exampleBracket()), "Example: two wall bolts and a hanging 200 N load.");
+    }
     if (ImGui::Button("Template: quadcopter frame", ImVec2(-FLT_MIN, S(36))))
         enterGenerate(app, withAppDefaults(quadFrameTemplate(app.quadT)), "Template: 4-motor frame, 250 mm wheelbase. Change the numbers under 'Start from a template'.");
     if (app.haveLoadIssue) { ImGui::Spacing(); drawIssueCard(app, app.loadIssue, 9300); }
@@ -3367,7 +3648,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;
         }
-        app.sampleProject = findSampleProject();
+        app.sampleProject = findSample("bracket_3d.generate.json");
+        app.nemaProject = findSample("nema17_motor_mount.generate.json");
         // Viewport background: a vertical gradient, drawn as a full-screen quad in clip space.
         gfx::Buffer bgBuf;
         {
@@ -3475,6 +3757,51 @@ int main(int argc, char** argv) {
                 if (app.showEdges && app.showMesh) app.edgeBuf.draw();
                 if (app.showBox) app.boxBuf.draw();
                 app.axisBuf.draw();
+                if (app.haveVerify && app.plateView > 0 && !app.plateBuf.empty()) {
+                    glLineWidth(2.0f);
+                    app.plateBuf.draw();
+                    glLineWidth(1.0f);
+                    // Label at the plate's near edge, projected to the screen.
+                    const auto& c = app.plate[app.plateView - 1];
+                    const float px[4] = {float(0.5 * (c[0][0] + c[1][0])), float(0.5 * (c[0][1] + c[1][1])), float(0.5 * (c[0][2] + c[1][2])), 1.0f};
+                    float clip[4] = {0, 0, 0, 0};
+                    for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) clip[r] += vp.m[k * 4 + r] * px[k];
+                    if (clip[3] > 1e-6f && !hideUi) {
+                        const ImVec2 ds = ImGui::GetIO().DisplaySize;
+                        const float sx = (0.5f + 0.5f * clip[0] / clip[3]) * ds.x, sy = (0.5f - 0.5f * clip[1] / clip[3]) * ds.y;
+                        const char* lbl = app.plateView == 1 ? (app.orientFixed ? "BUILD PLATE (made printable): this side down" : "BUILD PLATE (easiest): this side down")
+                                                             : "BUILD PLATE (strongest): this side down";
+                        ImGui::GetForegroundDrawList()->AddText(ImVec2(sx + 1, sy + 1), IM_COL32(0, 0, 0, 220), lbl);
+                        ImGui::GetForegroundDrawList()->AddText(ImVec2(sx, sy), IM_COL32(255, 160, 30, 255), lbl);
+                    }
+                }
+                if (app.haveVerify && app.showFailure && !hideUi) {
+                    // Where it is expected to fail (THEORY 17.30): red = folds (buckling), orange = breaks.
+                    const FailurePrediction& f = app.failure[app.plateView == 2 ? 1 : 0];
+                    auto mark = [&](const std::array<double, 3>& at, ImU32 colr, const char* lbl) {
+                        const float px[4] = {float(at[0]), float(at[1]), float(at[2]), 1.0f};
+                        float clip[4] = {0, 0, 0, 0};
+                        for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) clip[r] += vp.m[k * 4 + r] * px[k];
+                        if (!(clip[3] > 1e-6f)) return;
+                        const ImVec2 ds = ImGui::GetIO().DisplaySize;
+                        const ImVec2 c((0.5f + 0.5f * clip[0] / clip[3]) * ds.x, (0.5f - 0.5f * clip[1] / clip[3]) * ds.y);
+                        ImDrawList* dl = ImGui::GetForegroundDrawList();
+                        dl->AddCircle(c, 14, IM_COL32(0, 0, 0, 200), 0, 5);
+                        dl->AddCircle(c, 14, colr, 0, 3);
+                        dl->AddCircleFilled(c, 4, colr);
+                        dl->AddText(ImVec2(c.x + 19, c.y - 8), IM_COL32(0, 0, 0, 220), lbl);
+                        dl->AddText(ImVec2(c.x + 18, c.y - 9), colr, lbl);
+                    };
+                    char lb[96], lk[96];
+                    if (f.breakSF > 0) {
+                        std::snprintf(lk, sizeof lk, "%s %.2f x", f.buckles() ? "would break at" : "BREAKS HERE at", f.breakSF);
+                        mark(f.breakAt, IM_COL32(255, 150, 30, 255), lk);
+                    }
+                    if (f.buckleSF > 0) {
+                        std::snprintf(lb, sizeof lb, "%s %.2f x", f.buckles() ? "FOLDS HERE at" : "would fold at", f.buckleSF);
+                        mark(f.buckleAt, IM_COL32(255, 60, 60, 255), lb);
+                    }
+                }
                 if (app.showGlyphs) {
                     glDisable(GL_DEPTH_TEST); // arrows stay visible through the part
                     glLineWidth(2.0f);
@@ -3487,6 +3814,13 @@ int main(int argc, char** argv) {
             if (!hideUi) ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); // --hide-ui: the 3D view only (screenshots)
 
             ++frame;
+            // --export <path>: export once the run (and the search, if any) has finished, with or
+            // without a screenshot; the window stays open without one.
+            if (shotPath.empty() && app.haveAnalysis && !exportArg.empty() && !app.runner->active && app.runFinished) {
+                std::snprintf(app.exportPath, sizeof(app.exportPath), "%s", exportArg.c_str());
+                app.runner->startExport(app.exportPath, app.smoothIters);
+                exportArg.clear();
+            }
             if (!shotPath.empty()) {
                 bool ready = frame >= 5;
                 // Scripted result view / export once the analysis is in.

@@ -75,6 +75,7 @@ to `PATH`.
 | file | what it shows |
 |---|---|
 | `bracket_3d.generate.json` | wall bracket, holes on 3 axes (one on (1,1,1)), pipe keep-out, 2 load cases, 2 mm minimum |
+| `bar_hook_bracket.generate.json` | test bracket hanging on two horizontal 15 mm bars 90 mm apart: hook over the top bar, saddle against the bottom one, a weight rod 45 mm out with a lip; keep-outs that keep it removable; layer-aware PLA; lightest part with safety factor 2 for 10 kg |
 | `nema17_motor_mount.generate.json` | the tutorial part: tilted NEMA 17 motor on 2020 extrusion. Pads, hole mounts, bolt pattern, tube; box, cylinder, sphere and a rotated box keep-out; a Z-only support; force, torque about a tilted axis, a mass with an offset, two load cases with g-loads; a deflection limit along a direction; mirror symmetry; a gram budget |
 | `quad_250.generate.json`, `quad_plate.generate.json`, `quad_free.generate.json` | multirotor frames: N-fold symmetry, flat plate, free body |
 | `motor_arm.generate.json`, `wall_bracket_*.generate.json` | smaller examples |
@@ -118,7 +119,7 @@ Indices: `feature` refers to the position in `features` (0-based);
 Common keys:
 
 - `name` (string);
-- `kind`: `hole_mount` | `bolt_pattern` | `pad` | `tube` | `block`;
+- `kind`: `hole_mount` | `bolt_pattern` | `pad` | `tube` | `block` | `hook`;
 - `pos_mm`: the centre (Tube: the start point);
 - `axis` (need not be unit length);
 - `angle_deg`: rotation about the axis; bolt patterns, pads, blocks.
@@ -151,6 +152,7 @@ Resulting directions with angle 0:
 | `pad` | `size_a_mm` (20), `size_b_mm` (20), `height_mm` = thickness, `keep_clear` | a solid rectangular plate; its face points to +w |
 | `block` | `size_a_mm`, `size_b_mm`, `height_mm` | a solid box; `keep_clear` has no effect |
 | `tube` | `pos_mm` = start, `end_mm` = end, `boss_mm` = outer diameter, `hole_mm` = inner diameter (0 = solid rod), `keep_clear` | a cylinder between two points; `axis` is ignored |
+| `hook` | `pos_mm` / `end_mm` = the bar's centre line over the hook's width, `hole_mm` = inside (bar + clearance, e.g. +1), `boss_mm` = outside, `axis` = towards the middle of the arc, `arc_deg` (200; < 360), `contact_dir` (default = `axis`), `contact_deg` (0 = whole arc), `keep_clear` | an open arc around a bar (THEORY 17.26). The side opposite `axis` stays open: a channel of the bore's width leads out past the outside, so it never closes into a ring. Use about 200 degrees for a hook hanging over a bar, 60-100 for a saddle leaning on one |
 
 **`keep_clear`:**
 
@@ -158,7 +160,8 @@ Resulting directions with angle 0:
   anywhere in the envelope, in both directions, so a bolt fits;
 - pad: no material on the +w side over the pad's footprint, so a mating part
   fits;
-- tube: the bore is kept empty along its whole axis line.
+- tube: the bore is kept empty along its whole axis line;
+- hook: the bar is kept empty along its whole line (the opening channel is always kept).
 
 Set it false when material may cover a hole on one side, e.g. a blind
 thread.
@@ -181,7 +184,8 @@ suggests it when a bolt path cuts another feature.
 
 - holes: the hole wall;
 - pad: its front face;
-- tube and block: the whole body.
+- tube and block: the whole body;
+- hook: the inside surface within `contact_deg` of `contact_dir`, where the bar bears. Point `contact_dir` where the bar's reaction pushes (e.g. top-back of a bar the part hangs from and leans forward on); hold only the direction the bar can push in (a saddle: the direction into the bar).
 
 **Features are always solid** and never optimized away. Avoid features
 thinner than about 2 voxels; the checker warns.
@@ -361,6 +365,11 @@ topopt_cli generate <setup.generate.json> [--export <part.stl>] [--out <dir>] [o
   (same report as a run's final part). `--material` checks the part as
   another library material, e.g. `"PLA (FDM, layer-aware)"` for the
   per-orientation strength.
+- `volume_fraction_of` (setup key): `"free_space"` makes `settings.volfrac`
+  a share of the envelope minus the features (THEORY 17.29); `"envelope"`
+  (the default for files without the key) counts the features too.
+- `topopt_cli buckling <setup.generate.json> <part.stl> [--min-sf S]`: the
+  buckling check of an exported part alone (no result file needed).
 - `topopt_cli thickness <part.stl> [--min 2] [--setup setup.generate.json]`:
   wall thickness measured like a slicer (rays inward from every triangle).
 - `topopt_cli info`: GPU and material library.
@@ -407,15 +416,41 @@ Lines in order. Parse these:
 10. `Wall thickness of the export: X % of the generated surface under T mm, Y % under T-step mm`.
 11. **`Final part (...)`**: the numbers to trust.
     - `surface: N triangles, watertight, enclosed volume V mm^3 (+-x % vs the optimized field), mass m g`.
-    - `Print orientation ...`: build directions ranked by the surface that
-      needs support; `<- suggested`.
+    - `Print orientation ...`: the 26 standard build directions ranked by
+      the surface that needs support (the first three, plus the one made
+      printable for).
       - With a layer-aware material each row adds `SF s (what limits it,
         'load case')`. What limits it is one of: `in the layers`, `layers
         pulled apart`, `layer bond sheared`.
-      - The strongest orientation is marked; the last line names the
-        weakest.
+      - The last line names the weakest of them.
       - With `overhang_dir`, the row of that direction is marked `<- made
         printable for this one`.
+    - `Any angle (N directions, M checked exactly)` (THEORY 17.27), then:
+      - `easiest to print:` the least support that reaches the required
+        safety factor (`--min-sf`, the setup's `safety_factor`, else 2);
+      - `strongest:` the highest safety factor at any angle (layer-aware
+        materials only).
+      - Each gives `up = <direction>` and the side that goes on the plate,
+        the support share, the plate contact and height. With a
+        layer-aware material it adds `SF s (what limits it, 'case'):
+        predicted to break at about s x the loads`.
+    - `Buckling (linear, voxels of v and 2v mm, extrapolated)` (THEORY 17.28),
+      generated parts: per load case `buckles at about F x the loads` and
+      where it folds most; `Predicted failure: about X x the loads, by
+      material strength | BUCKLING`; a warning when F is below the required
+      safety factor. Then `Safety factor of the part, buckling included`
+      when buckling is lower: that is the factor acted on (warning, volume
+      search, `summary.json` `final_part.min_safety_factor`, plus
+      `final_part.buckling: {factor, voxel_mm, governing_case,
+      strength_safety_factor}`). A buckling-limited part needs thicker
+      compressed members: raise `min_thickness_mm` or the volume. Linear
+      buckling is an upper limit (real parts fold 10-30 % earlier).
+      `--no-buckling` skips it (about a minute on a 30 x 100 x 75 mm part).
+    - With `--export part.stl`: `print-ready copies ...: part_print_easiest.stl
+      part_print_strongest.stl part_print.txt`. The STLs are the part
+      rotated so the plate side is at z = 0 and the build direction is +Z;
+      the .txt has the orientations and the OrcaSlicer steps. Hand the user
+      the `_print_` file to slice, not the plain export.
     - Per load case: compliance, **peak vM [MPa] away from supports and
       loads**, **safety factor**, location, then the peak including supports
       and loads (a singularity of the rigid support, not a material stress)
@@ -433,8 +468,11 @@ Lines in order. Parse these:
       - With a layer-aware material it reads `... printed +X, layer-aware
         (along the layers only, as in the table: 7.77) 3.63`. The first
         number is the one that counts. The volume search and
-        `summary.json` (`final_part.min_safety_factor`, plus `orientations`
-        and `suggested_orientation`) use it.
+        `summary.json` (`final_part.min_safety_factor`, plus `orientations`,
+        `suggested_orientation`, `print_easiest` and `print_strongest`:
+        `{name, up, plate_side, support_share, plate_area_mm2, height_mm,
+        safety_factor, governed_by, governing_case}`) use it. The
+        safety factor that counts is the easiest orientation's.
 12. With `safety_factor` and the stiffness goal: `== Search run k: volume
     fraction v -> final-part safety factor s`, a summary table, and
     `Lightest part with safety factor >= S: volume fraction v`.

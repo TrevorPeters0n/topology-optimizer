@@ -18,9 +18,25 @@
 //  4. Orientation suggestion (no GPU): strength factors 1.5 / 2.5 / 3.0 in support order and
 //     required 2 -> the second; required 4 -> the third (strongest); no strength values -> the
 //     first. buildOrientationIndex finds +Z for overhangDir 4 and nothing for -1.
+//  5. Any angle (THEORY 17.27), the bar of part 2. Strongest: layers containing the bar's axis
+//     (|up . X| < 0.1), safety factor 50 / 10 = 5 within 1 %. Easiest (required 2): lying on a
+//     60 x 10 face, no overhang, plate contact >= 599 mm^2, up perpendicular to X (1e-6), safety
+//     factor 5 within 1 %. Required 6 (reached by none): easiest = strongest. Isotropic material:
+//     easiest has the part's safety factor (5, 1 %). More than 1650 candidates.
+//  6. Print-ready copies: orientForPrint takes up = (1, 2, 3)/|..| to +Z (1e-12), lowest z = 0,
+//     volume and height (= scoreBuildOrientation's) unchanged (1e-9); up = -Z turns the part over.
+//     writePrintFiles writes the easiest STL (its header starts "topopt print-ready", lowest z 0
+//     when read back, 1e-5) and the notes.
+//  7. Buckling caps the choice (THEORY 17.30): with a buckling factor 1 (below every strength) and
+//     required 2, no orientation reaches 2, so easiest is the least support holding 1: no overhang
+//     (1e-9). With buckling 3 and required 6: easiest has strength >= 3 and no overhang; strongest is
+//     unchanged (strength 5, 1 %).
 #include "check.h"
 #include "core/orientation.h"
 #include "gpu/analysis.h"
+#include "core/print_export.h"
+#include <filesystem>
+#include <fstream>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -172,6 +188,75 @@ int main() {
         const size_t iz = buildOrientationIndex(all, 4);
         tt::checkTrue(iz < all.size() && all[iz].name == "+Z", "overhangDir 4 is +Z");
         tt::checkTrue(buildOrientationIndex(all, -1) == all.size(), "overhangDir -1: none");
+    }
+    std::printf("5. Any-angle print orientation\n");
+    {
+        const gpu::PrintChoice& pc = v.print;
+        const BuildOrientation& st = pc.strongest;
+        const BuildOrientation& ea = pc.easiest;
+        std::printf("  %zu candidates, %zu exact, %.2f s\n", pc.candidates, pc.exact, pc.seconds);
+        std::printf("  strongest: up %s, SF %.4f, support %.1f %%\n", st.name.c_str(), st.strengthSF, 100 * st.overhangShare);
+        std::printf("  easiest:   up %s, SF %.4f, support %.1f %%, plate %.1f mm^2\n", ea.name.c_str(), ea.strengthSF, 100 * ea.overhangShare, ea.plateArea);
+        tt::checkTrue(pc.candidates > 1650, "more than 1650 candidate directions");
+        tt::checkRel(st.strengthSF, 5.0, 0.01, "strongest: safety factor 50 / 10");
+        tt::checkBelow(std::abs(st.dir[0]), 0.1, "strongest: layers contain the bar's axis (|up . X|)");
+        tt::checkBelow(ea.overhangShare, 1e-9, "easiest: no overhang");
+        tt::checkTrue(ea.plateArea >= 599, "easiest: lies on a 60 x 10 face");
+        tt::checkBelow(std::abs(ea.dir[0]), 1e-6, "easiest: up perpendicular to the bar");
+        tt::checkRel(ea.strengthSF, 5.0, 0.01, "easiest: safety factor");
+        const std::vector<uint8_t> mask = gpu::supportLoadMask(p, 1);
+        const gpu::PrintChoice hard = gpu::choosePrintOrientations(p, mesh, fa, mask, 6.0, v.surfaceMinSafetyFactorAway);
+        tt::checkRel(hard.easiest.strengthSF, hard.strongest.strengthSF, 1e-12, "required 6 (none reaches it): easiest = strongest");
+        Material iso = layered; iso.yieldZ = 0;
+        const gpu::VerifyReport vi = verifyBar(bar(iso), mesh);
+        tt::checkRel(vi.print.easiest.strengthSF, 5.0, 0.01, "isotropic: the part's safety factor");
+        tt::checkBelow(vi.print.easiest.overhangShare, 1e-9, "isotropic: easiest has no overhang");
+    }
+
+    std::printf("6. Print-ready copies\n");
+    {
+        const double n = std::sqrt(14.0), d[3] = {1 / n, 2 / n, 3 / n};
+        double R[9];
+        const TriMesh pm = orientForPrint(mesh, d, R);
+        double rd[3];
+        for (int i = 0; i < 3; ++i) rd[i] = R[3 * i] * d[0] + R[3 * i + 1] * d[1] + R[3 * i + 2] * d[2];
+        tt::checkBelow(std::abs(rd[0]) + std::abs(rd[1]) + std::abs(rd[2] - 1), 1e-12, "R takes up to +Z");
+        double zlo = 1e300, zhi = -1e300;
+        for (const auto& q : pm.verts) { zlo = std::min(zlo, q[2]); zhi = std::max(zhi, q[2]); }
+        tt::checkBelow(std::abs(zlo), 1e-9, "lowest point on the plate (z = 0)");
+        tt::checkRel(pm.signedVolume(), mesh.signedVolume(), 1e-9, "volume unchanged");
+        tt::checkRel(zhi, scoreBuildOrientation(mesh, d).height, 1e-9, "height as scored");
+        const double down[3] = {0, 0, -1};
+        const TriMesh flip = orientForPrint(mesh, down, R);
+        tt::checkTrue(R[8] < -0.999999 && flip.signedVolume() > 0, "up = -Z: turned over, still outward");
+        const std::string dir = (std::filesystem::temp_directory_path() / "topopt_print_test").string();
+        std::filesystem::create_directories(dir);
+        const PrintExport pe = writePrintFiles(dir + "/bar.stl", mesh, v.print.easiest, &v.print.strongest, {"pull", "push", "bend"}, 2.0);
+        bool exist = !pe.files.empty();
+        for (const auto& f : pe.files) exist = exist && std::filesystem::exists(f);
+        tt::checkTrue(exist && pe.files[0].find("_print_easiest.stl") != std::string::npos, "print files written");
+        char hdr[19] = {0};
+        std::ifstream(pe.files[0], std::ios::binary).read(hdr, 18);
+        tt::checkTrue(std::string(hdr) == "topopt print-ready", "STL header names the orientation");
+        const TriMesh back = loadSTL(pe.files[0]);
+        double blo = 1e300;
+        for (const auto& q : back.verts) blo = std::min(blo, q[2]);
+        tt::checkBelow(std::abs(blo), 1e-5, "read back: lowest z = 0");
+        std::filesystem::remove_all(dir);
+    }
+    std::printf("7. Buckling caps the orientation choice\n");
+    {
+        const std::vector<uint8_t> mask = gpu::supportLoadMask(p, 1);
+        const gpu::PrintChoice c1 = gpu::choosePrintOrientations(p, mesh, fa, mask, 2.0, v.surfaceMinSafetyFactorAway, 1.0);
+        std::printf("  buckling 1: easiest up %s, support %.2f %%, strength %.3f\n", c1.easiest.name.c_str(), 100 * c1.easiest.overhangShare, c1.easiest.strengthSF);
+        tt::checkBelow(c1.easiest.overhangShare, 1e-9, "buckling 1: easiest has no overhang");
+        tt::checkTrue(c1.easiest.strengthSF >= 1.0, "buckling 1: its strength is not below the buckling factor");
+        const gpu::PrintChoice c3 = gpu::choosePrintOrientations(p, mesh, fa, mask, 6.0, v.surfaceMinSafetyFactorAway, 3.0);
+        std::printf("  buckling 3, required 6: easiest up %s, support %.2f %%, strength %.3f; strongest %.3f\n", c3.easiest.name.c_str(),
+                    100 * c3.easiest.overhangShare, c3.easiest.strengthSF, c3.strongest.strengthSF);
+        tt::checkTrue(c3.easiest.strengthSF >= 3.0, "buckling 3: easiest holds 3");
+        tt::checkBelow(c3.easiest.overhangShare, 1e-9, "buckling 3: easiest has no overhang");
+        tt::checkRel(c3.strongest.strengthSF, 5.0, 0.01, "buckling 3: strongest by strength unchanged");
     }
     return tt::finish("test_layer_strength");
 }

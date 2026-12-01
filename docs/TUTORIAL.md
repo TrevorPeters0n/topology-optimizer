@@ -67,9 +67,9 @@ There are two ways to work:
 | Button | What it does |
 |---|---|
 | **Open a part...** | You already have a part (STEP or STL file, in millimetres) and want to make it lighter. You click its faces to say where it is held and loaded, and the program removes the material that is not needed. See section 21. |
-| **Try the sample bracket** | Opens a sample part for that workflow. |
+| **Try the sample: 3D bracket** | Opens a ready "Generate a part" setup: a wall bracket with holes on three axes, a pipe to clear and two load cases. |
 | **Generate a part** | You do not have a part yet. You place the features it must have (holes, plates, tubes) and the program creates the part from nothing. **This tutorial uses this one.** |
-| **Example: wall bracket** | A ready-made "Generate a part" setup to look at. |
+| **Example: NEMA 17 motor mount** | Opens the finished setup of this tutorial's part. |
 | **Template: quadcopter frame** | A ready-made drone frame setup (section 21). |
 
 Click **Generate a part**.
@@ -580,6 +580,82 @@ Scroll to **Export** at the bottom of the results:
   10). Feature surfaces such as holes and plates stay exact.
 - **Export STL:** writes the file and checks the part again. "Wrote ..."
   confirms it.
+
+### Where will it fail?
+
+At the top of the results, **Expected failure** says in one line how much
+the part holds: "Holds about 2.09 x the loads: 205 N = 20.9 kg". Below
+that it says what gives way first:
+
+- **BUCKLING:** a squeezed member folds;
+- **BREAKING:** the material breaks.
+
+It also says where, by the nearest feature and coordinates. In the 3D view
+a red ring marks where it folds and an orange one where it breaks; untick
+**show where in the 3D view** to hide them. The same text heads the
+`_print.txt` notes written with the export.
+
+### Will it buckle?
+
+Thin members that are squeezed can bow out sideways and fold long before
+the material breaks, the way a ruler pressed end to end does. After each
+run the program checks this on finer voxels. Under the safety factor in
+the results it says one of:
+
+- **Buckling: does not buckle**, or **after the material limit** (green):
+  strength decides.
+- **Buckling comes first** (orange, or red below the required safety
+  factor): the part is predicted to fold at about F x the loads, at the
+  spot given.
+
+When buckling comes first, F becomes the part's safety factor. The search
+for the lightest part with the required safety factor then adds material
+until the part neither breaks nor folds.
+
+The check is for a perfect part. A real print folds somewhat earlier,
+often 10-30 %. A larger **minimum thickness** helps most: a strut's
+buckling load grows with its thickness to the fourth power.
+
+### Which side goes on the build plate
+
+A printed part is weaker across its layers than along them, so the way
+up matters. Under **Print orientation** in the results the program offers
+two orientations, chosen among all angles:
+
+- **easiest:** the least support that still reaches the required safety
+  factor;
+- **strongest:** the highest safety factor, whatever support it needs.
+  This is often a tilted angle.
+
+Each line gives the support share, the safety factor printed that way and
+the predicted breaking load ("breaks at about 4.1 x the loads"). Click
+**easiest** or **strongest** to show it in the 3D view. An orange grid
+appears under the part, with an arrow pointing up and the label "BUILD
+PLATE: this side down". That side of the part goes on the plate.
+
+**Export STL** also writes print-ready copies next to the part:
+
+- `<name>_print_easiest.stl` and `<name>_print_strongest.stl`: the part
+  already turned that way, standing on the plate (lowest point at z = 0,
+  layers building up along Z);
+- `<name>_print.txt`: both orientations, their predicted strength, and
+  these slicer steps.
+
+**OrcaSlicer:**
+
+1. Import the `_print_` file (File > Import > Import 3MF/STL/STEP/SVG/OBJ/AMF...).
+   Orca keeps the file's orientation and drops the part onto the plate.
+2. Don't use **Auto orient** or **Lay on face**. Both turn the part, and
+   the strength numbers hold only for the orientation in the file.
+   Sliding it around the plate or turning it about the vertical axis is
+   fine.
+3. A tilted part rests on a point or an edge. Turn on supports (Support >
+   Enable support, type tree(auto)) and a brim (Others > Brim type: Outer
+   brim only, 5-8 mm) so it can't tip over.
+4. The safety factors assume solid material. For a strength test, set
+   Strength > Sparse infill density to 100 %.
+5. Slice and check in the preview that the layers stack the way the
+   orange arrow showed.
 
 ## 19. The finished part
 

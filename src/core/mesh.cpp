@@ -160,10 +160,16 @@ TriMesh loadSTL(const std::string& path, double weldTol) {
     return m;
 }
 
-void saveSTLBinary(const std::string& path, const TriMesh& mesh) {
+void saveSTLBinary(const std::string& path, const TriMesh& mesh, const std::string& text) {
     std::ofstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot write " + path);
     char header[80] = "binary STL written by topopt";
+    if (!text.empty()) {
+        // Never "solid" first: readers would take the file for ASCII STL.
+        std::fill(header, header + 80, ' ');
+        const std::string t = text.rfind("solid", 0) == 0 ? "topopt " + text : text;
+        std::copy(t.begin(), t.begin() + std::min<size_t>(t.size(), 79), header);
+    }
     f.write(header, 80);
     const uint32_t n = uint32_t(mesh.tris.size());
     f.write(reinterpret_cast<const char*>(&n), 4);

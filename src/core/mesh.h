@@ -30,7 +30,8 @@ struct TriMesh {
 // file are ignored: orientation comes from the vertex order. If the enclosed
 // volume comes out negative the whole mesh is flipped.
 TriMesh loadSTL(const std::string& path, double weldTol = 1e-7);
-void saveSTLBinary(const std::string& path, const TriMesh& mesh);
+// header: up to 79 characters for the file's 80-byte header (empty: a default text).
+void saveSTLBinary(const std::string& path, const TriMesh& mesh, const std::string& header = "");
 
 // STEP import through OpenCASCADE: each B-rep face is tessellated with the given
 // linear deflection [mm]; TriMesh::face holds the B-rep face index. Throws if

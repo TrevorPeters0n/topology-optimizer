@@ -5,6 +5,7 @@
 // lie on the build plate. THEORY 17.19.
 #pragma once
 #include "mesh.h"
+#include <array>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,8 @@ struct BuildOrientation {
     // (isotropic material). Filled in by the caller from gpu::layerStrength.
     double strengthSF = 0;
     int strengthMode = -1;       // what governs it: 0 in the layers, 1 layers pulled apart, 2 layer bond sheared
+    int strengthCase = -1;       // the load case that governs it
+    double strengthAt[3] = {0, 0, 0}; // where it would break [mm] (with strengthSF > 0)
 };
 
 // Index in `list` of the build direction a design was made printable for (OptSettings::overhangDir,
@@ -42,5 +45,24 @@ std::vector<BuildOrientation> rankBuildOrientations(const TriMesh& mesh, double 
 
 // Score of one direction (unit vector).
 BuildOrientation scoreBuildOrientation(const TriMesh& mesh, const double dir[3], double overhangDeg = 45.0, double plateTol = 0.5);
+
+// ---- Any-angle orientation (THEORY 17.27)
+
+// Candidate build directions: about 4 pi / step^2 directions spread evenly over the sphere
+// (Fibonacci lattice; 5 degrees: 1650), the 26 of the cube, and every direction that puts a flat
+// face of at least minFaceArea on the plate (its normal pointing straight down).
+std::vector<std::array<double, 3>> printCandidateDirections(const TriMesh& mesh, double stepDeg = 5.0, double minFaceArea = 20.0);
+// scoreBuildOrientation for many directions at once (in parallel).
+std::vector<BuildOrientation> scoreBuildOrientations(const TriMesh& mesh, const std::vector<std::array<double, 3>>& dirs, double overhangDeg = 45.0,
+                                                     double plateTol = 0.5);
+// Sorts best first, the order of rankBuildOrientations: standing on a face (plate contact of at
+// least minPlateArea) first, then least overhang (in steps of 1 % of the surface), then more contact.
+void sortBuildOrientations(std::vector<BuildOrientation>& list, double minPlateArea = 20.0);
+// "+X", "-Y+Z", ... for the cube's directions; otherwise the unit vector, e.g. "(0.12, -0.70, 0.70)".
+std::string directionName(const double dir[3]);
+// The mesh as it sits on the build plate: rotated so that `dir` (the build direction) becomes +Z,
+// lowest point at z = 0, centred on x = y = 0. The rotation is the smallest one taking dir to +Z.
+// R (optional, row-major 3x3) receives it: printed = R * original + offset.
+TriMesh orientForPrint(const TriMesh& mesh, const double dir[3], double R[9] = nullptr);
 
 } // namespace topopt
