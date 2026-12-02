@@ -371,14 +371,15 @@ struct Runner {
             analyze();
             { std::lock_guard<std::mutex> lk(mu); phase = "Analysing the final part"; }
             exportAndVerify("", 10);
-            double sf = 0;
-            bool bk = false;
-            { std::lock_guard<std::mutex> lk(mu); sf = exportMinSF; bk = failure[0].buckles(); }
-            // Buckling-limited (THEORY 17.31): scale the stress limit by the square root of the
-            // shortfall, up to four corrections (strength: linear, two, as before).
-            if (stop || pass >= (bk ? 4 : 2) || !(o.safetyFactor > 0 && o.stressConstraint && sf > 0 && sf < 0.98 * o.safetyFactor)) break;
-            const double oldLimit = o.stressLimit;
-            o.stressLimit *= bk ? std::sqrt(sf / o.safetyFactor) : sf / o.safetyFactor;
+            double s = 0, b = 0;
+            { std::lock_guard<std::mutex> lk(mu); s = strengthSF; b = buckleChecked ? buckleFactor : 0.0; }
+            // Strength and buckling corrected each on its own (THEORY 17.33), up to three more runs.
+            if (stop || pass >= 3 || !(o.safetyFactor > 0 && o.stressConstraint)) break;
+            const LimitCorrection lc = correctLimits(o.safetyFactor, s, b, o.bucklingFactor > 0);
+            if (lc.done) break;
+            const double oldLimit = o.stressLimit, oldBuckle = o.bucklingFactor;
+            o.stressLimit *= lc.stressScale;
+            o.bucklingFactor *= lc.bucklingScale;
             o.penalStart = o.penalEnd;
             o.betaStart = 8;
             o.volStart = 0;
@@ -386,8 +387,8 @@ struct Runner {
             iterOffset = iterEnd;
             std::lock_guard<std::mutex> lk(mu);
             char buf[256];
-            std::snprintf(buf, sizeof(buf), "The final part's safety factor %.2f (%s) missed the required %.2f: running again with the stress limit %.3g -> %.3g MPa.\n",
-                          sf, bk ? "buckling" : "strength", o.safetyFactor, oldLimit, o.stressLimit);
+            std::snprintf(buf, sizeof(buf), "Final part: strength %.2f, buckling %.2f, required %.2f. Running again: stress limit %.3g -> %.3g MPa, buckling target %.3g -> %.3g.\n",
+                          s, b, o.safetyFactor, oldLimit, o.stressLimit, oldBuckle, o.bucklingFactor);
             note += buf;
             phase = "Optimizing (safety-factor correction)";
         }

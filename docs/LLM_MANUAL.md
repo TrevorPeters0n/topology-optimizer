@@ -368,6 +368,12 @@ topopt_cli generate <setup.generate.json> [--export <part.stl>] [--out <dir>] [o
 - `volume_fraction_of` (setup key): `"free_space"` makes `settings.volfrac`
   a share of the envelope minus the features (THEORY 17.29); `"envelope"`
   (the default for files without the key) counts the features too.
+- Minimum volume with `safety_factor` S also holds buckling: a constraint keeps the voxel model's
+  buckling factor >= S from beta 8 on (THEORY 17.32), and after the run strength and buckling are
+  each corrected (up to three reruns, also removing material when the part is more than 10 %
+  stronger than needed; THEORY 17.33). The iteration log shows `buckling F (n steps)`. Expect about
+  10 x the time per iteration once it is on. `--no-buckling` switches both the constraint and the
+  final check off.
 - `topopt_cli buckling <setup.generate.json> <part.stl> [--min-sf S]`: the
   buckling check of an exported part alone (no result file needed).
 - `topopt_cli thickness <part.stl> [--min 2] [--setup setup.generate.json]`:

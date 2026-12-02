@@ -2074,20 +2074,64 @@ factor:
 
 The CLI and app run buckling before choosing (applyBucklingToPrint).
 
-### 17.31 Lightest part within limits, with buckling
+### 17.31 Lightest part within limits, with buckling (superseded by 17.32-17.33)
 
-Minimum volume (13) is driven by a stress limit, yield / S. Buckling is not
-in the optimizer, so it is caught by the existing correction loop. That loop
-reruns from the design just found with a corrected stress limit when the
-final part misses S.
+The first version had no buckling in the optimizer. A buckling shortfall was corrected only through
+the stress limit, scaled by sqrt(SF / S), up to four passes. A compressed member's stress goes as
+1 / A and its buckling load as A^2 at a given shape. The user's test showed why this was weak: the
+stress limit adds material wherever stress is high, not where the part folds.
 
-For a strength shortfall the correction stays linear: limit x SF / S, two
-passes. For a buckling shortfall the limit is scaled by sqrt(SF / S), up to
-four passes. A compressed member's stress goes as 1 / A, and its buckling
-load as I / L^2, which is proportional to A^2 for a member of a given shape.
-So the area must grow by sqrt(S / SF), and so must the stress it is
-allowed.
+### 17.32 Buckling constraint in the optimizer (`pipeline.cpp`, `buckling_model.cpp`)
 
-The search for the stiffness goal (17.24) needs no change: it judges each
-run by min(strength, buckling) already.
+Each load case gets one constraint, switched on once beta >= 8 (`bucklingBetaStart`). On a grey
+design the modes are not those of the final part.
+
+    S_b * M <= 1,   M = (sum_j mu_j^P)^(1/P),
+
+over the 3 lowest modes, with P = 16 and mu_j = 1 / buckling factor. The p-norm is at least
+max mu_j and smooth when modes cross or are close. S_b is the required factor.
+
+**Model.** K is the optimizer's (E_min + x^p (E0 - E_min)). K_G is built from the stress of the
+modulus relG = fill x^p, with no E_min. Near-empty voxels therefore carry almost no geometric
+stiffness, so there are no spurious modes in the void (Ferrari & Sigmund 2019 do the same).
+
+**Modes.** Lanczos as in 17.28, with the inner solves at relative residual 1e-5: the Ritz values
+stay Rayleigh quotients. Each iteration starts from the sum of the previous iteration's modes.
+
+**Sensitivity.** For a K-normalised mode,
+
+    d mu = phi^T (-dK_G/dx - mu dK/dx) phi - w^T (dK/dx) u,
+    K w = d/du [ phi^T (-K_G(u)) phi ].
+
+The last term is how the stress, and so K_G, changes with the static displacement u. One adjoint
+solve covers all modes: the adjoint loads are summed with the p-norm weights
+(mu_j / M)^(P-1). The result is chained back through the projection and the density filter like
+the other constraints.
+
+**Checked against finite differences** (test_buckling part 6, tolerance set before the run). The
+case is a 3 x 5 x 30 cantilever column of random density 0.4..1, with filter radius 1.5 voxels, at
+8 voxels. All 8 agree to within 1.2e-4 relative, most 1e-5 or better; the limit was 2 %. On a solid
+column the optimizer's factor equals the final check's to 1e-9.
+
+**Stopping.** No convergence stop while the buckling constraint is violated by more than 1 %, or
+within 10 iterations of switching it on.
+
+**Defaults.** Generated parts with minimum volume and a required safety factor S get S_b = S.
+`--no-buckling`, or `bucklingFactor < 0` in the settings, switches it off.
+
+### 17.33 Correcting a lightest-part run
+
+The optimizer's voxel model and the final check differ: the final check uses finer voxels and
+extrapolation (17.28), plus the smooth exported surface. After each run, correctLimits looks at the
+final part's strength s and buckling b:
+
+- **Done** when min(s, b) is in [0.98 S, 1.10 S].
+- **Below the target:** s < 0.98 S scales the stress limit by s / S. b < 0.98 S scales the buckling
+  target by S / b, capped at 1.5. So a buckling shortfall is now edited by the buckling constraint
+  itself, which adds material where the part folds.
+- **Stronger than needed:** min > 1.10 S loosens both, by up to 1.5 on the stress limit and down to
+  0.7 on the buckling target. Material then comes off until one of them holds the part.
+
+Each correction reruns from the design just found (p at its end value, beta 8), at most three
+times. test_volume_search part E checks the rule.
 

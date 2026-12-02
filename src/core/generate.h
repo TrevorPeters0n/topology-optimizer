@@ -251,6 +251,21 @@ double featuresShare(const Problem& p);
 inline double envelopeFraction(double freeFrac, double share) { return share + freeFrac * (1 - share); }
 inline double freeSpaceFraction(double envFrac, double share) { return share < 1 ? (envFrac - share) / (1 - share) : 0.0; }
 
+// Lightest part within limits (minimum volume with a required safety factor S; THEORY 17.33): after
+// a run, the final part's strength safety factor s and buckling factor b (0 = none) decide whether
+// to run again from that design, with the stress limit and the buckling target scaled:
+//  - done when min(s, b) is in [0.98 S, 1.10 S];
+//  - s below 0.98 S: stress limit x s / S; b below 0.98 S: buckling target x S / b (with the
+//    buckling constraint on; without it, stress limit x sqrt(b / S), as a member's buckling load
+//    grows as its area squared);
+//  - min(s, b) above 1.10 S (stronger than needed): both loosened, stress limit x min(s / S, 1.5),
+//    buckling target x max(S / b, 0.7), so material comes off until one of them holds the part.
+struct LimitCorrection {
+    bool done = true;
+    double stressScale = 1, bucklingScale = 1;
+};
+LimitCorrection correctLimits(double S, double strengthSF, double bucklingSF, bool bucklingConstraint);
+
 inline constexpr size_t kCoarseToFineMinVoxels = 300000; // below this the fine run is short anyway
 bool prepareCoarseStage(const GenerateSetup& s, const GenerateModel& fineModel, OptSettings& fine, CoarseStage& out, double betaSwitch = 8,
                         size_t minDesignVoxels = 0);

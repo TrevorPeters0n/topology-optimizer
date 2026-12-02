@@ -10,6 +10,10 @@
 //     rel. 1e-12); the setup check reports an error at volume fraction 0.98 x share, none at
 //     1.05 x share (a warning instead); with 1.05 x share the coarse stage is accepted only if its
 //     own features' share is at most 0.9 x the volume fraction, and at 0.3 it is accepted.
+//  E. Lightest part within limits, the correction after a run (correctLimits, THEORY 17.33), S = 2:
+//     strength 2.05 / buckling 3 -> done; 7.26 / 3.35 (both above) -> stress x 1.5, buckling
+//     target x 0.7; 2.5 / 1.3 -> buckling target x 1.5 (capped), stress unchanged; 1.6 / 2.5 ->
+//     stress x 0.8; 2.5 / 1.5 without the buckling constraint -> stress x sqrt(0.75). Exact (1e-12).
 #include "check.h"
 #include "core/generate.h"
 #include <cmath>
@@ -104,6 +108,23 @@ int main() {
             if (ok) tt::checkBelow(cshare, 0.9 * vf + 1e-12, "D: coarse features share <= 0.9 x volume fraction");
             if (vf == 0.3) tt::checkTrue(ok, "D: coarse stage used at 0.3");
         }
+    }
+    std::printf("E. Correction of a minimum-volume run\n");
+    {
+        const LimitCorrection a = correctLimits(2, 2.05, 3.0, true);
+        tt::checkTrue(a.done, "E. 2.05 / 3: done");
+        const LimitCorrection b = correctLimits(2, 7.26, 3.35, true);
+        tt::checkTrue(!b.done, "E. 7.26 / 3.35: run again");
+        tt::checkRel(b.stressScale, 1.5, 1e-12, "E. 7.26 / 3.35: stress limit x 1.5");
+        tt::checkRel(b.bucklingScale, 0.7, 1e-12, "E. 7.26 / 3.35: buckling target x 0.7");
+        const LimitCorrection c = correctLimits(2, 2.5, 1.3, true);
+        tt::checkRel(c.bucklingScale, 1.5, 1e-12, "E. 2.5 / 1.3: buckling target x 1.5");
+        tt::checkRel(c.stressScale, 1.0, 1e-12, "E. 2.5 / 1.3: stress unchanged");
+        const LimitCorrection d = correctLimits(2, 1.6, 2.5, true);
+        tt::checkRel(d.stressScale, 0.8, 1e-12, "E. 1.6 / 2.5: stress x 0.8");
+        tt::checkRel(d.bucklingScale, 1.0, 1e-12, "E. 1.6 / 2.5: buckling unchanged");
+        const LimitCorrection e = correctLimits(2, 2.5, 1.5, false);
+        tt::checkRel(e.stressScale, std::sqrt(0.75), 1e-12, "E. 2.5 / 1.5 without buckling constraint: stress x sqrt(0.75)");
     }
     return tt::finish("test_volume_search");
 }

@@ -23,6 +23,8 @@ struct IterInfo {
     double stressMax = 0;   // largest relaxed von Mises over the constrained voxels and load cases [MPa] (stress constraint only)
     double stressPN = 0;    // largest normalized p-norm c * PN [MPa]; this is what is held below the limit
     double lengthG = 0;           // minimum-thickness constraint value g (<= lengthEps when met)
+    double bucklingFactor = 0;    // lowest buckling factor of the voxel model (0 = not evaluated / none)
+    int bucklingSteps = 0;        // Lanczos steps this iteration
     size_t floatingRemoved = 0;   // Design voxels of floating pieces set to 0 after this update (removeIslands)
     size_t detachedFeatures = 0;  // feature pieces not connected to the main one (reported, never removed)
     std::string stopReason; // non-empty on the last iteration
@@ -54,7 +56,9 @@ private:
     // MMA constraints, in order. lc = load case; k = index into stressCases_ / stressNorm_.
     // Displacement: k = index into the load case's dispLimits.
     // Length: the minimum-thickness constraint (active once the projection has started).
-    struct Con { enum Kind { Volume, Stress, Compliance, Displacement, Length } kind; int lc; int k; };
+    // Buckling: per load case, the required buckling factor (THEORY 17.32), active once beta >=
+    // bucklingBetaStart.
+    struct Con { enum Kind { Volume, Stress, Compliance, Displacement, Length, Buckling } kind; int lc; int k; };
     std::vector<Con> cons_;
     bool continuationDone() const;
     double moveLimit() const;
@@ -73,11 +77,13 @@ private:
     double volLimit_ = 0;               // robust: limit on the dilated volume (adapted)
     double volumeTarget() const;        // volfrac, or the volume-continuation limit of this iteration
     bool lengthActive() const { return beta_ > 0 && beta_ >= set_.lengthBetaStart; }
+    bool bucklingActive() const { return set_.bucklingFactor > 0 && beta_ > 0 && beta_ >= set_.bucklingBetaStart; }
     double lastVolume_ = 1;             // volume of the design last analysed (minimum volume)
     std::vector<int> stressCases_;      // load cases that carry a stress constraint
     std::vector<double> stressNorm_;    // adaptive normalization c per constraint (0 = not initialised)
     int itersAtFinal_ = 0;              // iterations done since continuation finished
     int lastRemovalIter_ = -1000;       // iteration of the last floating-material removal
+    int bucklingOnIter_ = -1;           // iteration the buckling constraint switched on
     bool finished_ = false;
     std::vector<IterInfo> history_;
     // Shape rules: compact group of each design variable j (empty = no grouping), group sizes.

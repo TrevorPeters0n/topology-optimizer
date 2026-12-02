@@ -258,6 +258,11 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
     res.stats.assign(nc, SolveStats{});
     res.dispQ.assign(nc, {});
     res.dDisp.assign(nc, {});
+    if (set_.bucklingFactor > 0 && bucklingOn_) {
+        res.buckleMu.assign(nc, 0.0);
+        res.buckleFactor.assign(nc, 0.0);
+        res.dBuckle.assign(nc, {});
+    }
     if (set_.stressConstraint) {
         res.stressPN.assign(nc, 0.0);
         res.stressMax.assign(nc, 0.0);
@@ -312,6 +317,7 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
                 deviceCopy(dcCase_[i].data(), tmp_.data(), ne_ * sizeof(real));
             }
         }
+        if (set_.bucklingFactor > 0 && bucklingOn_) evaluateBuckling(i, penal, beta, wantGrad, res);
         if (set_.stressConstraint) {
             // Relaxed von Mises, its p-norm (host, double, scaled by the maximum so large exponents cannot overflow) ...
             stressRelaxed(dims_, g.h, lameL, lameM, set_.stressQ, cls_.data(), set_.stressExcludeSolid, u_[i].data(), xPhys_.data(), fillPtr(), sig_.data());
@@ -375,6 +381,111 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
         filterTranspose(dims_, R_, cls_.data(), invW_.data(), tmp_.data(), dv_.data());
     }
     return res;
+}
+
+// Buckling constraint of load case i (THEORY 17.32), right after its static solve (the solver holds
+// this case's supports). mu_j = 1 / buckling factor of the lowest modes; the constraint uses their
+// p-norm M = (sum mu_j^P)^(1/P) >= max mu_j. For a K-normalised mode phi of (K + lambda K_G) phi = 0,
+//   d mu = phi^T (-dK_G/dx - mu dK/dx) phi - w^T (dK/dx) u,   K w = d/du [phi^T (-K_G(u)) phi],
+// with K_G built from the stress of the modulus relG = fill * xPhys^p (no E_min, so empty voxels
+// carry no geometric stiffness: no spurious modes in the void, Ferrari & Sigmund 2019).
+void Pipeline::evaluateBuckling(size_t i, double penal, double beta, bool wantGrad, EvalResult& res) {
+    if (!buckle_) {
+        buckle_ = std::make_unique<BucklingModel>(*solver_, prob_.material);
+        buckleModes_.assign(prob_.cases.size(), {});
+        buckleY_.assign(prob_.cases.size(), {});
+        buckleW_.assign(prob_.cases.size(), {});
+        buckleSince_.assign(prob_.cases.size(), 0);
+    }
+    BucklingModel& bm = *buckle_;
+    const Grid& g = prob_.grid;
+    const std::vector<real> xp = [&] { std::vector<real> v(ne_); deviceDownload(v.data(), xPhys_.data(), ne_ * sizeof(real)); return v; }();
+    std::vector<uint8_t> cl(ne_);
+    deviceDownload(cl.data(), cls_.data(), ne_);
+    std::vector<double> relG(ne_, 0.0);
+    for (size_t q = 0; q < ne_; ++q) {
+        if (cl[q] == Outside || cl[q] == Void) continue;
+        relG[q] = prob_.fillAt(bm.gridElem(q)) * std::pow(std::clamp(double(xp[q]), 0.0, 1.0), penal);
+    }
+    bm.setState(u_[i].download(), relG, 1e-3);
+    bm.loadMask();
+    LanczosOptions lo;
+    lo.modes = std::max(1, set_.bucklingModes);
+    lo.maxIter = 40;
+    lo.tol = set_.bucklingTol;
+    lo.solveRtol = std::min(1e-5, 1e-2 * set_.bucklingTol); // Ritz values stay Rayleigh quotients with inexact solves
+    int steps = 0, its = 0;
+    // Every 10th evaluation (and the first): Lanczos from the sum of the last modes. In between:
+    // one block inverse-iteration step from the last modes (THEORY 17.32), with the last solves as
+    // initial guesses: the design changes little from one iteration to the next.
+    std::vector<BucklingMode> modes;
+    const bool haveModes = buckleModes_[i].size() == size_t(lo.modes);
+    if (haveModes && ++buckleSince_[i] < 10) {
+        modes = bm.refine(buckleModes_[i], buckleY_[i], lo.solveRtol, &its);
+        steps = 1;
+    } else {
+        std::vector<double> start;
+        if (!buckleModes_[i].empty()) {
+            start.assign(3 * nn_, 0.0);
+            for (const BucklingMode& m : buckleModes_[i])
+                for (size_t k = 0; k < 3 * nn_; ++k) start[k] += m.phi[k];
+        }
+        modes = bm.lanczos(lo, start.empty() ? nullptr : &start, &steps, &its);
+        buckleSince_[i] = 0;
+        buckleY_[i].clear();
+    }
+    res.bucklingSteps += steps;
+    res.pcgIters += its;
+    buckleModes_[i] = modes;
+    if (modes.empty()) { res.buckleMu[i] = 0; res.buckleFactor[i] = 0; return; }
+    const double P = set_.bucklingP;
+    double sum = 0;
+    const double mmax = modes[0].mu;
+    for (const BucklingMode& m : modes) sum += std::pow(m.mu / mmax, P);
+    const double M = mmax * std::pow(sum, 1.0 / P);
+    res.buckleMu[i] = M;
+    res.buckleFactor[i] = 1.0 / mmax;
+    if (!wantGrad) return;
+    const real E0H = real(prob_.material.E * g.h);
+    const real EminH = real(set_.eminRatio * prob_.material.E * g.h);
+    std::vector<double> expl(ne_, 0.0), adj(3 * nn_, 0.0), ge, al;
+    gB_.resize(ne_);
+    fill(ne_, 0, gB_.data());
+    bufPhi_.resize(3 * nn_);
+    bufW_.resize(3 * nn_);
+    for (const BucklingMode& m : modes) {
+        const double a = std::pow(m.mu / M, P - 1); // dM / dmu_j
+        // explicit geometric part: -a * d relG / dxPhys * (phi^T K_G,e(solid stress) phi)
+        bm.geometricEnergy(m.phi, ge);
+        for (size_t q = 0; q < ne_; ++q) {
+            if (cl[q] != Design || ge[q] == 0.0) continue;
+            const double x = std::clamp(double(xp[q]), 1e-9, 1.0);
+            expl[q] -= a * prob_.fillAt(bm.gridElem(q)) * penal * std::pow(x, penal - 1) * ge[q];
+        }
+        // stiffness part: -a mu phi^T dK phi
+        bufPhi_.upload(m.phi);
+        elementEnergy(dims_, bufPhi_.data(), tmp_.data());
+        accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(a * m.mu), fillPtr(), gB_.data());
+        // adjoint load, summed over the modes
+        bm.adjointLoad(m.phi, al);
+        for (size_t k = 0; k < adj.size(); ++k) adj[k] += a * al[k];
+    }
+    // implicit part through u: -w^T dK u, K w = adjoint load
+    std::vector<double>& w = buckleW_[i]; // the last adjoint is the initial guess
+    int ai = 0;
+    bm.solveK(adj, w, std::min(1e-5, 1e-2 * set_.bucklingTol), &ai, true);
+    res.pcgIters += ai;
+    bufW_.upload(w);
+    elementBilinear(dims_, bufW_.data(), u_[i].data(), tmp_.data());
+    accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(1), fillPtr(), gB_.data());
+    // add the explicit part
+    std::vector<real> gb(ne_);
+    deviceDownload(gb.data(), gB_.data(), ne_ * sizeof(real));
+    for (size_t q = 0; q < ne_; ++q) gb[q] += real(expl[q]);
+    deviceUpload(gB_.data(), gb.data(), ne_ * sizeof(real));
+    chainToTilde(gB_.data(), beta, true, etaFE());
+    filterTranspose(dims_, R_, cls_.data(), invW_.data(), gB_.data(), tmp_.data());
+    res.dBuckle[i] = toGrid(tmp_.download());
 }
 
 } // namespace topopt::gpu

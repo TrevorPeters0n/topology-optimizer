@@ -846,7 +846,10 @@ OptSettings effectiveSettings(const GenerateSetup& s, const GenerateModel& m) {
         o.stressConstraint = true;
         o.stressLimit = s.material.yield / o.safetyFactor;
         o.optimizer = OptimizerKind::MMA;
+        // ... and a buckling constraint at the same factor (THEORY 17.32); 0 in the settings = on.
+        if (o.bucklingFactor == 0) o.bucklingFactor = o.safetyFactor;
     }
+    if (o.bucklingFactor < 0) o.bucklingFactor = 0; // negative: switched off
     // Minimum volume: stop when the volume fell by < 1 % over 20 iterations (3D bracket: 78 of 387
     // fine iterations saved for 2.6 % more volume).
     if (o.formulation == Formulation::MinVolume && o.minVolWindow == 0) { o.minVolWindow = 20; o.minVolTol = 0.01; }
@@ -933,6 +936,24 @@ double nextSearchVolume(const std::vector<SearchTrial>& trials, double S, double
     for (const SearchTrial& t : trials)
         if (std::abs(t.volfrac - next) < 1e-6 * next) return -1; // nothing new to try (at a bound)
     return next;
+}
+
+LimitCorrection correctLimits(double S, double s, double b, bool bc) {
+    LimitCorrection c;
+    const double eff = b > 0 ? std::min(s > 0 ? s : b, b) : s;
+    if (!(S > 0) || !(eff > 0) || (eff >= 0.98 * S && eff <= 1.10 * S)) return c;
+    c.done = false;
+    if (eff > 1.10 * S) {
+        if (s > 0) c.stressScale = std::min(s / S, 1.5);
+        if (b > 0 && bc) c.bucklingScale = std::max(S / b, 0.7);
+        return c;
+    }
+    if (s > 0 && s < 0.98 * S) c.stressScale = std::max(s / S, 0.5);
+    if (b > 0 && b < 0.98 * S) {
+        if (bc) c.bucklingScale = std::min(S / b, 1.5);
+        else c.stressScale *= std::sqrt(b / S);
+    }
+    return c;
 }
 
 double featuresShare(const Problem& p) {

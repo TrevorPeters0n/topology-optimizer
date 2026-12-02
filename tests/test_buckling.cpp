@@ -21,11 +21,19 @@
 //     10 across: within 3 %; and a new case, a 6 x 12 mm bar 150 mm long turned 30 degrees about
 //     its axis (not aligned with the voxels), weak-axis I = 12 * 6^3 / 12, from a mesh at 6 and 12
 //     voxels across its thickness: within 3 %; 6 across alone within 8 %.
+//  6. Buckling constraint of the optimizer (THEORY 17.32): a 3 x 5 x 30 voxel cantilever column of
+//     uneven density (0.4..1, fixed seed), density filter radius 1.5 voxels, SIMP p = 3, no
+//     projection; M = p-norm (P 16) of 1/factor over 3 modes. Its gradient with respect to the
+//     design variables against central differences (step 0.02) at 8 voxels: each within 2 % of the
+//     finite difference, or 1e-3 of the largest gradient. And on the solid column the pipeline's
+//     lowest factor equals bucklingAnalysis's (E_min aside) within 1e-4.
 //  4. bucklingVoxelSize: a 3 mm wall at h 1 and 4 across -> h / 2 = 0.5 (the coarsest integer
 //     division of h with at least 4 voxels across).
 #include "check.h"
 #include "core/mesh.h"
 #include "gpu/buckling.h"
+#include "gpu/pipeline.h"
+#include <random>
 #include <cmath>
 #include <cstdio>
 
@@ -197,6 +205,58 @@ int main() {
         std::printf("  reference %.4f N\n", Pb);
         tt::checkRel(fb[0], Pb, 0.08, "turned bar, 6 across alone");
         tt::checkRel(gpu::extrapolateBuckling(fb[0], fb[1]), Pb, 0.03, "turned bar, extrapolated");
+    }
+
+    std::printf("6. Gradient of the buckling constraint\n");
+    {
+        const double o[3] = {0, 0, 0};
+        Problem p = column(3, 5, 30, 1.0, o, -1.0, [](double x, double y) { return x >= 0 && y >= 0; });
+        OptSettings so;
+        so.rmin = 1.5;
+        so.betaMax = 0;
+        so.solverRtol = 1e-10;
+        so.bucklingFactor = 1.0;
+        so.bucklingModes = 3;
+        so.bucklingTol = 1e-7;
+        so.formulation = Formulation::MinCompliance;
+        gpu::Pipeline pipe(p, so);
+        pipe.setBuckling(true);
+        std::mt19937_64 rng(7);
+        std::uniform_real_distribution<double> ud(0.4, 1.0);
+        std::vector<gpu::real> x(p.grid.numElems());
+        for (auto& v : x) v = gpu::real(ud(rng));
+        pipe.setDesign(x);
+        const gpu::EvalResult r0 = pipe.evaluate(3.0, 0.0, true);
+        const std::vector<gpu::real>& dM = r0.dBuckle[0];
+        double gmax = 0;
+        for (gpu::real v : dM) gmax = std::max(gmax, std::abs(double(v)));
+        std::printf("  M = %.6g (lowest factor %.5g), %d Lanczos steps, max |dM/dx| %.3e\n", r0.buckleMu[0], r0.buckleFactor[0], r0.bucklingSteps, gmax);
+        const size_t probe[8] = {7, 40, 100, 151, 222, 300, 377, 449};
+        const double hstep = 0.02;
+        int bad = 0;
+        for (size_t e : probe) {
+            std::vector<gpu::real> xp = x, xm = x;
+            xp[e] = gpu::real(double(x[e]) + hstep);
+            xm[e] = gpu::real(double(x[e]) - hstep);
+            pipe.setDesign(xp);
+            const double Mp = pipe.evaluate(3.0, 0.0, false).buckleMu[0];
+            pipe.setDesign(xm);
+            const double Mm = pipe.evaluate(3.0, 0.0, false).buckleMu[0];
+            const double fd = (Mp - Mm) / (double(xp[e]) - double(xm[e]));
+            const double an = double(dM[e]);
+            const bool ok = std::abs(fd - an) <= 0.02 * std::abs(fd) || std::abs(fd - an) <= 1e-3 * gmax;
+            std::printf("    voxel %3zu: analytic %+.6e, finite difference %+.6e, rel %.2e %s\n", e, an, fd, std::abs(fd - an) / std::max(std::abs(fd), 1e-300),
+                        ok ? "" : "<-- OFF");
+            bad += !ok;
+        }
+        tt::checkTrue(bad == 0, "dM/dx matches central differences (2 %, or 1e-3 of the largest)");
+        // Solid column: the pipeline's lowest factor and bucklingAnalysis's.
+        std::vector<gpu::real> one(p.grid.numElems(), gpu::real(1));
+        pipe.setDesign(one);
+        const gpu::EvalResult rs = pipe.evaluate(3.0, 0.0, false);
+        const std::vector<float> rho(p.grid.numElems(), 1.0f);
+        const gpu::BucklingReport br = gpu::bucklingAnalysis(p, s, rho, 1.0);
+        tt::checkRel(rs.buckleFactor[0], br.cases[0].factor, 1e-4, "solid column: optimizer's factor = final check's");
     }
 
     std::printf("4. Voxel size for the check\n");

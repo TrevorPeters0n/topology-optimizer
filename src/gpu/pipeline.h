@@ -4,6 +4,7 @@
 #pragma once
 #include "../core/problem.h"
 #include "../core/am_filter.h"
+#include "buckling_model.h"
 #include "solver.h"
 #include <memory>
 #include <vector>
@@ -28,6 +29,12 @@ struct EvalResult {
     // Length-scale constraint (settings.minThickness > 0): g and, with wantGrad, dg/dx (host, grid).
     double lengthG = 0;
     std::vector<real> dLength;
+    // Buckling constraint (settings.bucklingFactor > 0, when switched on), per load case: the p-norm
+    // of mu = 1 / buckling factor over the lowest modes, the lowest factor itself (0 = none found)
+    // and, with wantGrad, d(mu p-norm)/dx (host, grid). Empty when off.
+    std::vector<double> buckleMu, buckleFactor;
+    std::vector<std::vector<real>> dBuckle;
+    int bucklingSteps = 0;           // Lanczos steps over the load cases
 };
 
 class Pipeline {
@@ -80,6 +87,8 @@ public:
     Dims dims() const { return dims_; }
     GpuSolver& solver() { return *solver_; }
     void resetWarmStart();
+    // Buckling constraint on or off for the next evaluations (THEORY 17.32).
+    void setBuckling(bool on) { bucklingOn_ = on; }
 
 private:
     Problem prob_;
@@ -120,6 +129,16 @@ private:
     std::vector<int> bcGroup_; // load cases with identical supports share a group
     int currentGroup_ = -1;
     std::unique_ptr<GpuSolver> solver_;
+    // Buckling constraint (THEORY 17.32).
+    bool bucklingOn_ = false;
+    std::unique_ptr<BucklingModel> buckle_;
+    std::vector<std::vector<BucklingMode>> buckleModes_;      // per load case: the last modes
+    std::vector<std::vector<std::vector<double>>> buckleY_;   // their K^-1 K_G images (initial guesses)
+    std::vector<std::vector<double>> buckleW_;                // the last adjoint (initial guess)
+    std::vector<int> buckleSince_;                            // evaluations since the last Lanczos
+    DeviceBuffer<double> bufPhi_, bufW_;
+    DeviceBuffer<real> gB_;
+    void evaluateBuckling(size_t loadCase, double penal, double beta, bool wantGrad, EvalResult& res);
 };
 
 } // namespace topopt::gpu

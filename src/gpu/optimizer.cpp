@@ -94,6 +94,10 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
         if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("The minimum thickness needs the MMA optimizer.");
         cons_.push_back(Con{Con::Length, -1, -1});
     }
+    if (set_.bucklingFactor > 0) {
+        if (set_.optimizer != OptimizerKind::MMA) throw std::runtime_error("The buckling constraint needs the MMA optimizer.");
+        for (int i : activeCases) cons_.push_back(Con{Con::Buckling, i, -1});
+    }
     if (minVol && cons_.empty())
         throw std::runtime_error("Minimum volume needs a stress limit, a compliance limit or a deflection limit; without one the optimum is an empty design.");
     if (cons_.size() > 16) throw std::runtime_error("MMA supports at most 16 constraints (fewer load cases, or no compliance limit).");
@@ -236,6 +240,10 @@ std::vector<double> Optimizer::constraintValues(const EvalResult& r, std::vector
             // skeleton indicator means little).
             g[c] = lengthActive() ? r.lengthG / lengthEpsilon() - 1.0 : -1.0;
             div[c] = 0;
+        } else if (k.kind == Con::Buckling) {
+            // factor >= required  <=>  required * mu <= 1 (mu = 1 / factor, p-norm over the lowest modes)
+            g[c] = bucklingActive() && size_t(k.lc) < r.buckleMu.size() ? set_.bucklingFactor * r.buckleMu[k.lc] - 1.0 : -1.0;
+            div[c] = 0;
         } else {
             const double PN = r.stressPN[k.lc], smax = r.stressMax[k.lc];
             // Adaptive normalization: the p-norm over-estimates the maximum by a factor that depends
@@ -297,6 +305,9 @@ void Optimizer::updateMMA(const EvalResult& r) {
             const double sc = lengthActive() ? 1.0 / lengthEpsilon() : 0.0;
             if (r.dLength.size() == ne)
                 for (int j = 0; j < n; ++j) dg[c][j] = sc * double(r.dLength[designIdx_[j]]);
+        } else if (k.kind == Con::Buckling) {
+            if (bucklingActive() && size_t(k.lc) < r.dBuckle.size() && r.dBuckle[k.lc].size() == ne)
+                for (int j = 0; j < n; ++j) dg[c][j] = set_.bucklingFactor * double(r.dBuckle[k.lc][designIdx_[j]]);
         } else {
             const std::vector<real>& ds = r.dStress[k.lc];
             const double sc = stressNorm_[k.k] / set_.stressLimit;
@@ -346,6 +357,11 @@ void Optimizer::updateMMAGpu(const EvalResult& r) {
             if (r.dLength.size() == ne)
                 for (size_t j = 0; j < n; ++j) h[j] = sc * double(r.dLength[designIdx_[j]]);
             deviceUpload(row, h.data(), n * sizeof(double));
+        } else if (k.kind == Con::Buckling) {
+            std::vector<double> h(n, 0.0);
+            if (bucklingActive() && size_t(k.lc) < r.dBuckle.size() && r.dBuckle[k.lc].size() == ne)
+                for (size_t j = 0; j < n; ++j) h[j] = set_.bucklingFactor * double(r.dBuckle[k.lc][designIdx_[j]]);
+            deviceUpload(row, h.data(), n * sizeof(double));
         } else {
             const std::vector<real>& ds = r.dStress[k.lc];
             const double sc = stressNorm_[k.k] / set_.stressLimit;
@@ -368,6 +384,7 @@ bool Optimizer::step(IterInfo& info) {
     ++iter_;
     const bool early = set_.solverRtolEarly > set_.solverRtol && (penal_ < set_.penalEnd - 1e-12 || beta_ < 8);
     pipe_->solver().params().rtol = early ? set_.solverRtolEarly : set_.solverRtol;
+    pipe_->setBuckling(bucklingActive());
     const EvalResult r = pipe_->evaluate(penal_, beta_, true);
     lastVolume_ = r.volume;
     info = IterInfo{};
@@ -379,6 +396,9 @@ bool Optimizer::step(IterInfo& info) {
     info.pcgIters = r.pcgIters;
     info.compliance = r.compliance;
     info.lengthG = r.lengthG;
+    info.bucklingSteps = r.bucklingSteps;
+    for (double f : r.buckleFactor)
+        if (f > 0) info.bucklingFactor = info.bucklingFactor == 0 ? f : std::min(info.bucklingFactor, f);
     for (size_t k = 0; k < stressCases_.size(); ++k) info.stressMax = std::max(info.stressMax, r.stressMax[stressCases_[k]]);
 
     std::vector<real> physOld;
@@ -431,6 +451,15 @@ bool Optimizer::step(IterInfo& info) {
         if (h0.penal == penal_ && h0.beta == beta_ && h0.volume - r.volume <= set_.minVolTol * h0.volume)
             info.stopReason = "volume no longer falling";
     }
+    // Buckling (THEORY 17.32): no convergence stop while the constraint is still violated by more
+    // than 1 % or within 10 iterations of switching it on.
+    if (bucklingActive() && !info.stopReason.empty()) {
+        double gmax = -1;
+        for (double m : r.buckleMu) gmax = std::max(gmax, set_.bucklingFactor * m - 1.0);
+        if (bucklingOnIter_ < 0) bucklingOnIter_ = iter_;
+        if (gmax > 0.01 || iter_ - bucklingOnIter_ < 10) info.stopReason.clear();
+    }
+    if (bucklingActive() && bucklingOnIter_ < 0) bucklingOnIter_ = iter_;
     if (info.stopReason.empty() && iter_ >= set_.maxIter) info.stopReason = "maximum iteration count";
 
     // --- continuation

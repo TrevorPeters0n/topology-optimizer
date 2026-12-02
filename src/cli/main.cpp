@@ -217,7 +217,8 @@ struct RunReport {
     double finalSF = 0;          // lowest final-part safety factor away from supports and loads (0 = none)
     std::vector<float> design;   // design variables, outside voxels -1
     double materialVolume = 0;   // [mm^3] of the optimized field
-    bool buckles = false;        // the limit is buckling, not strength (THEORY 17.28)
+    double strengthSF = 0;       // strength alone (0 = unknown)
+    double bucklingSF = 0;       // buckling factor of the final part (0 = none / not checked)
 };
 
 int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10,
@@ -263,6 +264,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         std::printf("%5d %14.6e %8.4f %8.4f %6.2f %6.1f %8d %8.3f", info.iter, info.objective, info.volume, info.change,
                     info.penal, info.beta, info.pcgIters, info.seconds);
         if (set.stressConstraint) std::printf("  %13.5g", info.stressMax);
+        if (info.bucklingFactor > 0) std::printf("  buckling %.3g (%d steps)", info.bucklingFactor, info.bucklingSteps);
         std::printf("\n");
         std::fflush(stdout);
     }
@@ -426,10 +428,8 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
         if (haveBuckling) {
             bucklingJs = {{"factor", pb.minFactor}, {"voxel_mm", pb.voxel}, {"governing_case", pb.governingCase >= 0 ? prob.cases[size_t(pb.governingCase)].name : ""},
                           {"strength_safety_factor", finalSF}};
-            if (pb.minFactor > 0 && (finalSF <= 0 || pb.minFactor < finalSF)) {
-                finalSF = pb.minFactor;
-                if (report) report->buckles = true;
-            }
+            if (report) { report->strengthSF = finalSF; report->bucklingSF = pb.minFactor; }
+            if (pb.minFactor > 0 && (finalSF <= 0 || pb.minFactor < finalSF)) finalSF = pb.minFactor;
         }
         {
             const FailurePrediction fp = gpu::predictFailure(prob, printDir, haveBuckling ? &pb : nullptr, buckleSetup);
@@ -438,7 +438,10 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
                 std::printf("  THIS IS BELOW THE REQUIRED SAFETY FACTOR %.2f.%s\n", minSF,
                             fp.buckles() ? " Thicken the squeezed members: a larger minimum thickness or more material." : "");
         }
-        if (report) report->finalSF = finalSF;
+        if (report) {
+            report->finalSF = finalSF;
+            if (!haveBuckling) report->strengthSF = finalSF;
+        }
         for (size_t i = 0; i < prob.cases.size(); ++i)
             if (analysis.cases[i].enabled)
                 finalCases.push_back({{"name", prob.cases[i].name}, {"compliance_Nmm", v.complianceMesh[i]}, {"peak_von_mises_MPa", v.surfaceStressAway[i]},
@@ -828,6 +831,7 @@ int main(int argc, char** argv) {
                 return t;
             };
             OptSettings es = effectiveSettings(gs, gm);
+            if (hasFlag("--no-buckling")) es.bucklingFactor = 0;
             if (!option("--vol-start", "").empty()) es.volStart = std::stod(option("--vol-start", "0")); // 0 = no volume continuation
             if (!option("--length-eps-ref", "").empty()) es.lengthEpsRefVolume = std::stod(option("--length-eps-ref", "0")); // 0 = unscaled
             if (gs.massBudget > 0 && es.formulation == Formulation::MinCompliance)
@@ -928,14 +932,16 @@ int main(int argc, char** argv) {
             const double minSF = sfTarget > 0 ? sfTarget : std::stod(option("--min-sf", "2"));
             RunReport rep;
             int rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, init.get(), nullptr, &rep, &gs);
-            // A buckling-limited part (THEORY 17.31): a member's buckling load grows as its area squared
-            // and its stress falls as 1 / area, so the stress limit is scaled by the square root of the
-            // shortfall; up to four corrections then (two for strength, as before).
-            for (int pass = 1; sfTarget > 0 && rc == 0 && pass <= (rep.buckles ? 4 : 2) && rep.finalSF > 0 && rep.finalSF < 0.98 * sfTarget; ++pass) {
-                const double scale = rep.buckles ? std::sqrt(rep.finalSF / sfTarget) : rep.finalSF / sfTarget;
-                std::printf("\nSafety factor %.3g of the final part (%s) misses the required %.3g: run %d with the stress limit %.4g -> %.4g MPa, from this design\n",
-                            rep.finalSF, rep.buckles ? "buckling" : "strength", sfTarget, pass + 1, es.stressLimit, es.stressLimit * scale);
-                es.stressLimit *= scale;
+            // Strength and buckling corrected each on its own (THEORY 17.33), up to three more runs.
+            for (int pass = 1; sfTarget > 0 && rc == 0 && pass <= 3; ++pass) {
+                const LimitCorrection lc = correctLimits(sfTarget, rep.strengthSF, rep.bucklingSF, es.bucklingFactor > 0);
+                if (lc.done) break;
+                std::printf("\nFinal part: strength %.3g, buckling %.3g, required %.3g: run %d with the stress limit %.4g -> %.4g MPa",
+                            rep.strengthSF, rep.bucklingSF, sfTarget, pass + 1, es.stressLimit, es.stressLimit * lc.stressScale);
+                if (es.bucklingFactor > 0) std::printf(", buckling target %.3g -> %.3g", es.bucklingFactor, es.bucklingFactor * lc.bucklingScale);
+                std::printf(", from this design\n");
+                es.stressLimit *= lc.stressScale;
+                es.bucklingFactor *= lc.bucklingScale;
                 es.penalStart = es.penalEnd;
                 es.betaStart = 8;
                 es.volStart = 0;

@@ -167,6 +167,17 @@ struct OptSettings {
     // act, and the stress there is singular (it would make the constraint unsatisfiable).
     bool stressExcludeSolid = true;
 
+    // ---- buckling constraint (THEORY 17.32); needs MMA ----
+    // Required buckling load factor (0 = off): per enabled load case, the lowest buckling factors of
+    // the voxel model (aggregated over bucklingModes modes by a p-norm of 1 / factor) must stay at
+    // or above it. Switched on once beta >= bucklingBetaStart (a grey design buckles in ways the
+    // final part cannot).
+    double bucklingFactor = 0.0;
+    double bucklingBetaStart = 8.0;
+    int bucklingModes = 3;
+    double bucklingP = 16.0;
+    double bucklingTol = 1e-3;      // Lanczos residual per evaluation (tests use tighter)
+
     // ---- manufacturing rules (THEORY 17.11-17.12) ----
     // Printable without supports: Langelaar's overhang filter along this build direction
     // (0 = +X, 1 = -X, 2 = +Y, 3 = -Y, 4 = +Z, 5 = -Z; -1 = off). Overhangs up to 45 degrees.
