@@ -331,11 +331,13 @@ struct Runner {
         }
         // Required safety factor: if the final part misses it, run again with the stress limit
         // scaled by the measured ratio, from the design just found (at most two corrections).
+        std::vector<std::vector<gpu::BucklingMode>> modes; // handed from one pass to the next
         for (int pass = 0;; ++pass) {
             std::vector<float> design;
             int iterEnd = iterOffset;
             {
                 gpu::Optimizer opt(p, o, init.get()); // scoped: its GPU buffers are released before the analysis allocates
+                if (!modes.empty()) opt.pipeline().setBucklingModes(std::move(modes));
                 { std::lock_guard<std::mutex> lk(mu); gpuMB = gpu::deviceBytesAllocated() / 1048576.0; }
                 gpu::IterInfo info;
                 bool more = true;
@@ -357,6 +359,7 @@ struct Runner {
                 design.resize(xd.size());
                 for (size_t e = 0; e < xd.size(); ++e) design[e] = p.cls[e] == Outside ? -1.f : float(xd[e]);
                 pen = opt.penal(); bet = opt.beta();
+                modes = opt.pipeline().bucklingModes();
                 reason = more ? "stopped by user" : info.stopReason;
                 iterEnd = iterOffset + info.iter;
             }

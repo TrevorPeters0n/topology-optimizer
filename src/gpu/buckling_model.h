@@ -8,6 +8,7 @@
 #include "../core/problem.h"
 #include "solver.h"
 #include <array>
+#include <chrono>
 #include <vector>
 
 namespace topopt::gpu {
@@ -17,6 +18,12 @@ struct LanczosOptions {
     int modes = 1;             // positive modes wanted (largest mu = lowest buckling factors)
     double tol = 1e-3;         // stop when the residual estimates of all wanted modes are below tol
     double solveRtol = 1e-9;
+};
+
+// Wall-clock seconds spent in the model's pieces since the last reset (for profiling).
+struct BucklingTiming {
+    double solve = 0, applyK = 0, applyKG = 0, state = 0;
+    int solves = 0;
 };
 
 struct BucklingMode {
@@ -30,6 +37,7 @@ public:
     BucklingModel(GpuSolver& solver, const Material& m);
 
     size_t storedNodes() const { return nn_; }
+    BucklingTiming& timing() { return timing_; }
     size_t storedElems() const { return ne_; }
     size_t gridElem(size_t q) const { return elemAt_.empty() ? q : size_t(elemAt_[q]); }
     size_t gridNode(size_t q) const { return nodeAt_.empty() ? q : size_t(nodeAt_[q]); }
@@ -74,6 +82,7 @@ private:
     std::vector<std::array<double, 6>> sig0_;       // solid stress x h per stored voxel
     std::vector<uint8_t> mask_;
     DeviceBuffer<double> dA_, dB_;
+    mutable BucklingTiming timing_;
 };
 
 } // namespace topopt::gpu

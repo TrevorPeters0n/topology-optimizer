@@ -2095,8 +2095,33 @@ max mu_j and smooth when modes cross or are close. S_b is the required factor.
 modulus relG = fill x^p, with no E_min. Near-empty voxels therefore carry almost no geometric
 stiffness, so there are no spurious modes in the void (Ferrari & Sigmund 2019 do the same).
 
-**Modes.** Lanczos as in 17.28, with the inner solves at relative residual 1e-5: the Ritz values
-stay Rayleigh quotients. Each iteration starts from the sum of the previous iteration's modes.
+**Modes.** Lanczos as in 17.28 on the first evaluation, inner solves at relative residual 1e-5,
+started from the sum of the last modes when there are any. Between Lanczos runs, the cheap update
+is one step of block inverse iteration from the last modes X: Y = K^-1 (-K_G) X, then
+Rayleigh-Ritz on span[X, Y].
+- The update's solves start from mu_j X_j. That guess is exact for an eigenvector, and unlike the
+  last step's solution it keeps this step's order and sign of the modes.
+- They are solved only to bucklingTol (1e-3). Rayleigh-Ritz applies K and K_G exactly, so a looser
+  solve gives a slightly poorer search space, never a biased value.
+- The adjoint is also solved to bucklingTol, so its error enters the gradient at that relative
+  size.
+
+test_buckling part 7 checks this at the optimizer's settings against a tight reference (M within
+0.5 %, gradient within 2 % of its largest component, cosine >= 0.999).
+
+**How often Lanczos runs.** At each periodic Lanczos, the cheap update is also computed at the
+same design. If the two lowest factors agree within 1 %, the interval doubles (10, 20, 40 at most);
+otherwise it goes back to 10. On the bar-hook bracket the two agreed within 0.01-0.40 % at every
+check. Over 9 consecutive updates, a full Lanczos after each one found the update within 0.05-0.32 %
+(`TOPOPT_BUCKLING_CHECK=2` prints that comparison; `=1` prints the periodic one). Two extra
+"guard" vectors carried in the update brought this to 0.01-0.08 %, but cost 23 % more time, so
+they were left out.
+
+A correction rerun (17.33) starts from the design just found. It takes over that run's modes and
+starts with the cheap update instead of a cold Lanczos.
+
+`TOPOPT_PROFILE_BUCKLING=1` prints where each evaluation's time went. On the bracket (1.08 M
+voxels), 95 % of it was in the stiffness solves; the K and K_G products on the CPU took under 0.6 s.
 
 **Sensitivity.** For a K-normalised mode,
 

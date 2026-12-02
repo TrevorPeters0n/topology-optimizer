@@ -89,6 +89,11 @@ public:
     void resetWarmStart();
     // Buckling constraint on or off for the next evaluations (THEORY 17.32).
     void setBuckling(bool on) { bucklingOn_ = on; }
+    // The last buckling modes per load case, and handing them to a new run on the same grid and
+    // voxels (a correction rerun starts from the design just found: its modes are already known,
+    // so it starts with the cheap update instead of Lanczos). Modes of another size are ignored.
+    const std::vector<std::vector<BucklingMode>>& bucklingModes() const { return buckleModes_; }
+    void setBucklingModes(std::vector<std::vector<BucklingMode>> m) { buckleModes_ = std::move(m); }
 
 private:
     Problem prob_;
@@ -136,6 +141,7 @@ private:
     std::vector<std::vector<std::vector<double>>> buckleY_;   // their K^-1 K_G images (initial guesses)
     std::vector<std::vector<double>> buckleW_;                // the last adjoint (initial guess)
     std::vector<int> buckleSince_;                            // evaluations since the last Lanczos
+    std::vector<int> buckleEvery_;                            // Lanczos interval (10..40, adaptive)
     DeviceBuffer<double> bufPhi_, bufW_;
     DeviceBuffer<real> gB_;
     void evaluateBuckling(size_t loadCase, double penal, double beta, bool wantGrad, EvalResult& res);

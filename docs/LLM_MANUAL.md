@@ -372,7 +372,9 @@ topopt_cli generate <setup.generate.json> [--export <part.stl>] [--out <dir>] [o
   buckling factor >= S from beta 8 on (THEORY 17.32), and after the run strength and buckling are
   each corrected (up to three reruns, also removing material when the part is more than 10 %
   stronger than needed; THEORY 17.33). The iteration log shows `buckling F (n steps)`. Expect about
-  10 x the time per iteration once it is on. `--no-buckling` switches both the constraint and the
+  5 x the time per iteration once it is on (the bracket: about 1.5 s before, 7-8 s after, plus a
+  Lanczos run of about 60 s every 10-40 iterations). `TOPOPT_PROFILE_BUCKLING=1` prints where the
+  time goes; `TOPOPT_BUCKLING_CHECK=1` prints how well the cheap update agrees with Lanczos. `--no-buckling` switches both the constraint and the
   final check off.
 - `topopt_cli buckling <setup.generate.json> <part.stl> [--min-sf S]`: the
   buckling check of an exported part alone (no result file needed).

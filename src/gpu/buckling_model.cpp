@@ -10,6 +10,13 @@
 namespace topopt::gpu {
 namespace {
 
+struct ScopedSeconds {
+    double& acc;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit ScopedSeconds(double& a) : acc(a) {}
+    ~ScopedSeconds() { acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+};
+
 using M8 = std::array<double, 64>;
 
 // Unit-cube integrals of products of the trilinear shape-function gradients,
@@ -120,6 +127,7 @@ BucklingModel::BucklingModel(GpuSolver& solver, const Material& m) : solver_(sol
 }
 
 void BucklingModel::setState(const std::vector<double>& u, const std::vector<double>& relG, double voidBelow) {
+    ScopedSeconds ts(timing_.state);
     if (u.size() != 3 * nn_ || relG.size() != ne_) throw std::runtime_error("BucklingModel::setState: wrong sizes");
     const double f = 0.25 / g_.h, h = g_.h;
     parallelFor(ne_, parallelThreads(ne_), [&](size_t lo, size_t hi, int) {
@@ -152,6 +160,7 @@ void BucklingModel::applyMask(std::vector<double>& v) const {
 }
 
 void BucklingModel::applyKG(const std::vector<double>& x, std::vector<double>& y) const {
+    ScopedSeconds ts(timing_.applyKG);
     const std::array<M8, 6>& G = geometricUnit();
     std::fill(y.begin(), y.end(), 0.0);
     for (const auto& list : colour_)
@@ -178,12 +187,15 @@ void BucklingModel::applyKG(const std::vector<double>& x, std::vector<double>& y
 }
 
 void BucklingModel::applyK(const std::vector<double>& x, std::vector<double>& y) {
+    ScopedSeconds ts(timing_.applyK);
     dA_.upload(x);
     solver_.apply(dA_.data(), dB_.data());
     dB_.download(y.data());
 }
 
 void BucklingModel::solveK(const std::vector<double>& rhs, std::vector<double>& x, double rtol, int* iters, bool guess) {
+    ScopedSeconds ts(timing_.solve);
+    ++timing_.solves;
     const double rtol0 = solver_.params().rtol;
     const int iter0 = solver_.params().maxIter;
     solver_.params().rtol = rtol;
@@ -282,6 +294,10 @@ std::vector<BucklingMode> BucklingModel::refine(const std::vector<BucklingMode>&
         V.push_back(X[j].phi);
         applyKG(X[j].phi, t);
         for (double& x : t) x = -x;
+        // Initial guess mu_j X_j: exact for an eigenvector, and unlike the last solve it keeps the
+        // order and sign of this step's modes (Ritz vectors may swap or flip between steps).
+        prevY[j].assign(n3, 0.0);
+        axpy(X[j].mu, X[j].phi, prevY[j]);
         solveK(t, prevY[j], solveRtol, solveIters, true);
         V.push_back(prevY[j]);
     }

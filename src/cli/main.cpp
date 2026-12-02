@@ -219,11 +219,13 @@ struct RunReport {
     double materialVolume = 0;   // [mm^3] of the optimized field
     double strengthSF = 0;       // strength alone (0 = unknown)
     double bucklingSF = 0;       // buckling factor of the final part (0 = none / not checked)
+    std::vector<std::vector<gpu::BucklingMode>> bucklingModes; // the optimizer's last modes (for a rerun)
 };
 
 int runOptimization(const Problem& prob, const OptSettings& set, const std::string& outDir, const std::string& exportPath = "", double minSF = 2.0, int smoothIters = 10,
                     const TriMesh* partMesh = nullptr, const SurfaceFn& surfaceFn = nullptr, InitialDensitySource* init = nullptr,
-                    std::vector<float>* stageDesign = nullptr, RunReport* report = nullptr, const GenerateSetup* buckleSetup = nullptr) {
+                    std::vector<float>* stageDesign = nullptr, RunReport* report = nullptr, const GenerateSetup* buckleSetup = nullptr,
+                    std::vector<std::vector<gpu::BucklingMode>>* startModes = nullptr) {
     const Grid& g = prob.grid;
     std::printf("Grid %d x %d x %d voxels of %.4g mm (%zu elements, %zu dofs)\n", g.nx, g.ny, g.nz, g.h, g.numElems(), g.numDofs());
     std::printf("Material %s: E = %.6g MPa, nu = %.3g\n", prob.material.name.c_str(), prob.material.E, prob.material.nu);
@@ -248,6 +250,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     for (const std::string& w : supportWarnings(prob)) std::printf("WARNING: %s\n", w.c_str());
     const double t0 = now();
     gpu::Optimizer opt(prob, set, init);
+    if (startModes && !startModes->empty()) opt.pipeline().setBucklingModes(std::move(*startModes));
     std::printf("Multigrid levels: %d\n", opt.pipeline().solver().numLevels());
     printMemory();
     if (set.stressConstraint)
@@ -325,7 +328,7 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
     const std::vector<float> rhoF(rho.begin(), rho.end()), filtF(filt.begin(), filt.end());
     const gpu::Analysis analysis = gpu::analyzeDensity(prob, set, rhoF, opt.penal());
     printAnalysis(prob, analysis, minSF);
-    if (report) { report->design = design; report->materialVolume = analysis.materialVolume; }
+    if (report) { report->design = design; report->materialVolume = analysis.materialVolume; report->bucklingModes = opt.pipeline().bucklingModes(); }
 
     double finalSF = 0;
     nlohmann::json finalCases;
@@ -947,7 +950,8 @@ int main(int argc, char** argv) {
                 es.volStart = 0;
                 FieldInitialDensity prev(gm.problem.grid, rep.design);
                 RunReport next;
-                rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, &prev, nullptr, &next, &gs);
+                rc = runOptimization(gm.problem, es, option("--out", ""), option("--export", ""), minSF, sm, nullptr, fn, &prev, nullptr, &next, &gs,
+                                     &rep.bucklingModes);
                 rep = std::move(next);
             }
             if (sfTarget > 0 && rep.finalSF > 0)

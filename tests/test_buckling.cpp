@@ -27,12 +27,22 @@
 //     design variables against central differences (step 0.02) at 8 voxels: each within 2 % of the
 //     finite difference, or 1e-3 of the largest gradient. And on the solid column the pipeline's
 //     lowest factor equals bucklingAnalysis's (E_min aside) within 1e-4.
+//  7. The same constraint at the optimizer's own settings (bucklingTol 1e-3, solver rtol 1e-5),
+//     where the inner solves are looser and most evaluations take the cheap update from the last
+//     modes instead of Lanczos (THEORY 17.32): the column of part 6, evaluated after each of 6 small
+//     design steps (each voxel +-0.03, fixed seed), against a fresh tight evaluation (part 6's
+//     settings) of the last design. Tolerances fixed before the speed-ups were made: M within
+//     0.5 %; the gradient within 2 % of the reference's largest component at every voxel, and its
+//     cosine with the reference >= 0.999. Handing the modes to a new pipeline (a correction rerun):
+//     its first evaluation of the same design takes the cheap update (1 step), M within 0.5 % of the
+//     reference.
 //  4. bucklingVoxelSize: a 3 mm wall at h 1 and 4 across -> h / 2 = 0.5 (the coarsest integer
 //     division of h with at least 4 voxels across).
 #include "check.h"
 #include "core/mesh.h"
 #include "gpu/buckling.h"
 #include "gpu/pipeline.h"
+#include <algorithm>
 #include <random>
 #include <cmath>
 #include <cstdio>
@@ -257,6 +267,66 @@ int main() {
         const std::vector<float> rho(p.grid.numElems(), 1.0f);
         const gpu::BucklingReport br = gpu::bucklingAnalysis(p, s, rho, 1.0);
         tt::checkRel(rs.buckleFactor[0], br.cases[0].factor, 1e-4, "solid column: optimizer's factor = final check's");
+    }
+
+    std::printf("7. Buckling constraint at the optimizer's settings, after design steps\n");
+    {
+        const double o[3] = {0, 0, 0};
+        Problem p = column(3, 5, 30, 1.0, o, -1.0, [](double x, double y) { return x >= 0 && y >= 0; });
+        OptSettings so;
+        so.rmin = 1.5;
+        so.betaMax = 0;
+        so.bucklingFactor = 1.0;
+        so.bucklingModes = 3;
+        so.formulation = Formulation::MinCompliance;
+        gpu::Pipeline pipe(p, so);
+        pipe.setBuckling(true);
+        std::mt19937_64 rng(11);
+        std::uniform_real_distribution<double> ud(0.4, 1.0);
+        std::vector<gpu::real> x(p.grid.numElems());
+        for (auto& v : x) v = gpu::real(ud(rng));
+        gpu::EvalResult r;
+        int steps = 0;
+        for (int it = 0; it <= 6; ++it) {
+            if (it > 0)
+                for (auto& v : x) v = gpu::real(std::clamp(double(v) + ((rng() & 1) ? 0.03 : -0.03), 0.3, 1.0));
+            pipe.setDesign(x);
+            r = pipe.evaluate(3.0, 0.0, true);
+            steps = r.bucklingSteps;
+        }
+        so.solverRtol = 1e-10;
+        so.bucklingTol = 1e-7;
+        gpu::Pipeline ref(p, so);
+        ref.setBuckling(true);
+        ref.setDesign(x);
+        const gpu::EvalResult rr = ref.evaluate(3.0, 0.0, true);
+        const std::vector<gpu::real>& g = r.dBuckle[0];
+        const std::vector<gpu::real>& gr = rr.dBuckle[0];
+        double gmax = 0, err = 0, dot = 0, n1 = 0, n2 = 0;
+        for (size_t e = 0; e < g.size(); ++e) {
+            gmax = std::max(gmax, std::abs(double(gr[e])));
+            err = std::max(err, std::abs(double(g[e]) - double(gr[e])));
+            dot += double(g[e]) * double(gr[e]);
+            n1 += double(g[e]) * double(g[e]);
+            n2 += double(gr[e]) * double(gr[e]);
+        }
+        const double cosv = dot / std::sqrt(std::max(n1 * n2, 1e-300));
+        std::printf("  last step: %d buckling step(s); M %.6g vs reference %.6g; gradient max error %.3e of %.3e, cosine %.6f\n", steps, r.buckleMu[0], rr.buckleMu[0],
+                    err, gmax, cosv);
+        tt::checkTrue(steps == 1, "the last evaluations take the cheap update (1 step)");
+        tt::checkRel(r.buckleMu[0], rr.buckleMu[0], 5e-3, "M at the optimizer's settings");
+        tt::checkTrue(err <= 0.02 * gmax, "gradient within 2 % of the largest component");
+        tt::checkTrue(cosv >= 0.999, "gradient cosine >= 0.999");
+        so.solverRtol = 1e-5;
+        so.bucklingTol = 1e-3;
+        gpu::Pipeline next(p, so);
+        next.setBuckling(true);
+        next.setBucklingModes(pipe.bucklingModes());
+        next.setDesign(x);
+        const gpu::EvalResult rn = next.evaluate(3.0, 0.0, true);
+        std::printf("  handed to a new pipeline: %d step(s), M %.6g\n", rn.bucklingSteps, rn.buckleMu[0]);
+        tt::checkTrue(rn.bucklingSteps == 1, "a rerun given the modes starts with the cheap update");
+        tt::checkRel(rn.buckleMu[0], rr.buckleMu[0], 5e-3, "M of the rerun's first evaluation");
     }
 
     std::printf("4. Voxel size for the check\n");

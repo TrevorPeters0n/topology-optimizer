@@ -2,6 +2,9 @@
 #include "../core/length_scale.h"
 #include "../core/rigid.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <stdexcept>
 
@@ -392,13 +395,32 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
 void Pipeline::evaluateBuckling(size_t i, double penal, double beta, bool wantGrad, EvalResult& res) {
     if (!buckle_) {
         buckle_ = std::make_unique<BucklingModel>(*solver_, prob_.material);
-        buckleModes_.assign(prob_.cases.size(), {});
+        if (buckleModes_.size() != prob_.cases.size()) buckleModes_.assign(prob_.cases.size(), {});
         buckleY_.assign(prob_.cases.size(), {});
         buckleW_.assign(prob_.cases.size(), {});
         buckleSince_.assign(prob_.cases.size(), 0);
+        buckleEvery_.assign(prob_.cases.size(), 10);
     }
     BucklingModel& bm = *buckle_;
     const Grid& g = prob_.grid;
+    // TOPOPT_PROFILE_BUCKLING=1: one line per evaluation with where the time went (stderr).
+    static const bool profile = std::getenv("TOPOPT_PROFILE_BUCKLING") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    const auto secs = [](Clock::time_point a) { return std::chrono::duration<double>(Clock::now() - a).count(); };
+    const auto tStart = Clock::now();
+    bm.timing() = {};
+    double tEigen = 0, tGrad = 0, tAdj = 0;
+    struct Report {
+        bool on; BucklingModel& bm; const double &eig, &grad, &adj; Clock::time_point t0; const int& steps; const int& its; const int& adjIts;
+        ~Report() {
+            if (!on) return;
+            const BucklingTiming& t = bm.timing();
+            std::fprintf(stderr, "[buckling] total %.2f s: eigen %.2f (%d steps, %d solves %.2f s, %d PCG), K %.2f, K_G %.2f, state %.2f; gradient %.2f; adjoint %.2f s (%d PCG)\n",
+                         std::chrono::duration<double>(Clock::now() - t0).count(), eig, steps, t.solves, t.solve, its, t.applyK, t.applyKG, t.state, grad, adj, adjIts);
+        }
+    };
+    int steps = 0, its = 0, ai = 0;
+    const Report report{profile, bm, tEigen, tGrad, tAdj, tStart, steps, its, ai};
     const std::vector<real> xp = [&] { std::vector<real> v(ne_); deviceDownload(v.data(), xPhys_.data(), ne_ * sizeof(real)); return v; }();
     std::vector<uint8_t> cl(ne_);
     deviceDownload(cl.data(), cls_.data(), ne_);
@@ -410,20 +432,45 @@ void Pipeline::evaluateBuckling(size_t i, double penal, double beta, bool wantGr
     bm.setState(u_[i].download(), relG, 1e-3);
     bm.loadMask();
     LanczosOptions lo;
-    lo.modes = std::max(1, set_.bucklingModes);
+    const size_t want = size_t(std::max(1, set_.bucklingModes));
+    lo.modes = int(want);
     lo.maxIter = 40;
     lo.tol = set_.bucklingTol;
-    lo.solveRtol = std::min(1e-5, 1e-2 * set_.bucklingTol); // Ritz values stay Rayleigh quotients with inexact solves
-    int steps = 0, its = 0;
-    // Every 10th evaluation (and the first): Lanczos from the sum of the last modes. In between:
-    // one block inverse-iteration step from the last modes (THEORY 17.32), with the last solves as
-    // initial guesses: the design changes little from one iteration to the next.
+    lo.solveRtol = std::min(1e-5, 1e-2 * set_.bucklingTol); // Lanczos: the Krylov recurrence needs near-exact solves
+    // The update step and the adjoint only need bucklingTol: the update's Rayleigh-Ritz applies K
+    // and K_G exactly, so a looser solve only gives a slightly poorer search space, never a biased
+    // value; the adjoint's error goes into the gradient at the same relative size (THEORY 17.32,
+    // test_buckling part 7). The solves were 95 % of the buckling time on the bracket.
+    const double updateRtol = std::max(set_.bucklingTol, 1e-12);
+    // TOPOPT_BUCKLING_CHECK=1: print each periodic comparison below; =2: also a full Lanczos after
+    // every cheap update (slow; for measuring how far the update drifts).
+    static const int checkLevel = [] { const char* e = std::getenv("TOPOPT_BUCKLING_CHECK"); return e ? std::atoi(e) : 0; }();
+    // Lanczos on the first evaluation and then every buckleEvery_ evaluations; in between one
+    // block inverse-iteration step from the last modes (THEORY 17.32). At each periodic Lanczos the
+    // cheap update is also computed at the same design: if the two lowest factors agree within 1 %,
+    // the interval doubles (10, 20, 40 at most), otherwise it goes back to 10. On the bracket they
+    // agreed within 0.4 % every time, and the Lanczos runs had been half the buckling time.
     std::vector<BucklingMode> modes;
-    const bool haveModes = buckleModes_[i].size() == size_t(lo.modes);
-    if (haveModes && ++buckleSince_[i] < 10) {
-        modes = bm.refine(buckleModes_[i], buckleY_[i], lo.solveRtol, &its);
+    const auto tE = Clock::now();
+    const bool haveModes = buckleModes_[i].size() >= want && buckleModes_[i][0].phi.size() == 3 * nn_;
+    if (!haveModes) buckleModes_[i].clear();
+    if (haveModes && ++buckleSince_[i] < buckleEvery_[i]) {
+        modes = bm.refine(buckleModes_[i], buckleY_[i], updateRtol, &its);
         steps = 1;
+        if (checkLevel >= 2 && !modes.empty()) {
+            int s2 = 0, i2 = 0;
+            const std::vector<BucklingMode> ref = bm.lanczos(lo, nullptr, &s2, &i2);
+            if (!ref.empty())
+                std::fprintf(stderr, "[buckling check] update factor %.5g, Lanczos %.5g (%+.2f %%), %d steps\n", 1.0 / modes[0].mu, 1.0 / ref[0].mu,
+                             100.0 * (ref[0].mu / modes[0].mu - 1.0), s2);
+        }
     } else {
+        double updMu = 0;
+        if (haveModes) {
+            std::vector<std::vector<double>> y = buckleY_[i];
+            const std::vector<BucklingMode> upd = bm.refine(buckleModes_[i], y, updateRtol, &its);
+            if (!upd.empty()) updMu = upd[0].mu;
+        }
         std::vector<double> start;
         if (!buckleModes_[i].empty()) {
             start.assign(3 * nn_, 0.0);
@@ -431,9 +478,17 @@ void Pipeline::evaluateBuckling(size_t i, double penal, double beta, bool wantGr
                 for (size_t k = 0; k < 3 * nn_; ++k) start[k] += m.phi[k];
         }
         modes = bm.lanczos(lo, start.empty() ? nullptr : &start, &steps, &its);
+        if (updMu > 0 && !modes.empty()) {
+            const double diff = updMu / modes[0].mu - 1.0;
+            buckleEvery_[i] = std::abs(diff) <= 0.01 ? std::min(2 * buckleEvery_[i], 40) : 10;
+            if (checkLevel >= 1)
+                std::fprintf(stderr, "[buckling check] Lanczos factor %.5g, the update would have given %.5g (%+.2f %%): next Lanczos in %d\n",
+                             1.0 / modes[0].mu, 1.0 / updMu, -100.0 * diff / (1.0 + diff), buckleEvery_[i]);
+        }
         buckleSince_[i] = 0;
         buckleY_[i].clear();
     }
+    tEigen = secs(tE);
     res.bucklingSteps += steps;
     res.pcgIters += its;
     buckleModes_[i] = modes;
@@ -446,6 +501,7 @@ void Pipeline::evaluateBuckling(size_t i, double penal, double beta, bool wantGr
     res.buckleMu[i] = M;
     res.buckleFactor[i] = 1.0 / mmax;
     if (!wantGrad) return;
+    const auto tG = Clock::now();
     const real E0H = real(prob_.material.E * g.h);
     const real EminH = real(set_.eminRatio * prob_.material.E * g.h);
     std::vector<double> expl(ne_, 0.0), adj(3 * nn_, 0.0), ge, al;
@@ -472,9 +528,10 @@ void Pipeline::evaluateBuckling(size_t i, double penal, double beta, bool wantGr
     }
     // implicit part through u: -w^T dK u, K w = adjoint load
     std::vector<double>& w = buckleW_[i]; // the last adjoint is the initial guess
-    int ai = 0;
-    bm.solveK(adj, w, std::min(1e-5, 1e-2 * set_.bucklingTol), &ai, true);
+    const auto tA = Clock::now();
+    bm.solveK(adj, w, updateRtol, &ai, true);
     res.pcgIters += ai;
+    tAdj = secs(tA);
     bufW_.upload(w);
     elementBilinear(dims_, bufW_.data(), u_[i].data(), tmp_.data());
     accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(1), fillPtr(), gB_.data());
@@ -486,6 +543,7 @@ void Pipeline::evaluateBuckling(size_t i, double penal, double beta, bool wantGr
     chainToTilde(gB_.data(), beta, true, etaFE());
     filterTranspose(dims_, R_, cls_.data(), invW_.data(), gB_.data(), tmp_.data());
     res.dBuckle[i] = toGrid(tmp_.download());
+    tGrad = secs(tG) - tAdj;
 }
 
 } // namespace topopt::gpu
