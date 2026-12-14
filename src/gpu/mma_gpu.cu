@@ -4,6 +4,9 @@
 #include "mma_gpu.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
@@ -21,6 +24,8 @@ constexpr int kMaxK = 2 * kMaxM + kMaxM * (kMaxM + 1) / 2 + 2; // sums + maxima 
 constexpr int kThreads = 256;
 constexpr int kBlocks = 256;     // fixed: partial sums are combined in a fixed order (reproducible)
 constexpr double kRaa0 = 1e-5;
+// Barrier of the dual subsolver: the interior point's last (epsi from 1 by factors of 10 while > 1e-7).
+constexpr double kDualBarrier = 1e-7;
 
 struct Vec16 { double v[kMaxM]; };
 
@@ -174,6 +179,50 @@ __global__ void kNewton(size_t n, int m, double epsi, Vec16 lam, SubArrays s, co
     blockReduce(acc, K, 0, partial);
 }
 
+// Dual of the barrier subproblem at multipliers lam (THEORY 6.5). Per variable, x(lam) minimizes
+//   (p0 + lam.P)/(U - x) + (q0 + lam.Q)/(x - L) - eps log(x - alfa) - eps log(beta - x)
+// on (alfa, beta): the root of an increasing function, by safeguarded Newton from the previous x.
+// Writes x; sums g_i (m), the Lagrangian part sum_j [...] (1), and with wantHess the lower
+// triangle of sum_j -dg_i/dx dg_k/dx / (d2/dx2 of the above) (m(m+1)/2).
+__global__ void kDual(size_t n, int m, double eps, Vec16 lam, SubArrays s, int wantHess, double* __restrict__ x, double* partial) {
+    double acc[kMaxK];
+    const int K = m + 1 + (wantHess ? m * (m + 1) / 2 : 0);
+    for (int i = 0; i < K; ++i) acc[i] = 0;
+    for (size_t j = blockIdx.x * size_t(blockDim.x) + threadIdx.x; j < n; j += size_t(gridDim.x) * blockDim.x) {
+        double pl = s.p0[j], ql = s.q0[j];
+        for (int i = 0; i < m; ++i) { pl += s.P[size_t(i) * n + j] * lam.v[i]; ql += s.Q[size_t(i) * n + j] * lam.v[i]; }
+        const double L = s.low[j], U = s.upp[j], a = s.alfa[j], b = s.beta[j];
+        double lo = a, hi = b, xj = x[j];
+        if (!(xj > a && xj < b)) xj = 0.5 * (a + b);
+        for (int it = 0; it < 100; ++it) {
+            const double iu = 1.0 / (U - xj), il = 1.0 / (xj - L), ia = 1.0 / (xj - a), ib = 1.0 / (b - xj);
+            const double phi = pl * iu * iu - ql * il * il - eps * ia + eps * ib;
+            const double dphi = 2 * (pl * iu * iu * iu + ql * il * il * il) + eps * (ia * ia + ib * ib);
+            if (phi > 0) hi = xj; else lo = xj;
+            double xn = xj - phi / dphi;
+            if (!(xn > lo && xn < hi)) xn = 0.5 * (lo + hi);
+            const bool done = !(fabs(xn - xj) > 1e-15 * (b - a));
+            xj = xn;
+            if (done) break;
+        }
+        x[j] = xj;
+        const double iu = 1.0 / (U - xj), il = 1.0 / (xj - L), ia = 1.0 / (xj - a), ib = 1.0 / (b - xj);
+        acc[m] += pl * iu + ql * il - eps * (log(xj - a) + log(b - xj));
+        double gg[kMaxM];
+        for (int i = 0; i < m; ++i) {
+            const double Pij = s.P[size_t(i) * n + j], Qij = s.Q[size_t(i) * n + j];
+            acc[i] += Pij * iu + Qij * il;
+            gg[i] = Pij * iu * iu - Qij * il * il;
+        }
+        if (wantHess) {
+            const double inv = 1.0 / (2 * (pl * iu * iu * iu + ql * il * il * il) + eps * (ia * ia + ib * ib));
+            for (int i = 0; i < m; ++i)
+                for (int k = 0; k <= i; ++k) acc[m + 1 + i * (i + 1) / 2 + k] -= gg[i] * gg[k] * inv;
+        }
+    }
+    blockReduce(acc, K, 0, partial);
+}
+
 // Newton step in x (recomputing delx, diagx and G from the unchanged iterate) and the
 // largest step keeping x, xsi, eta strictly feasible: max over 1.01 * (-d/v).
 __global__ void kStep(size_t n, int m, double epsi, Vec16 lam, Vec16 dlam, SubArrays s, const double* __restrict__ x,
@@ -285,7 +334,105 @@ void GpuMMA::update(const std::vector<double>& fval, double xmin, double xmax, d
     subsolve(b);
 }
 
+// Newton on the dual W(lambda) of the barrier subproblem (THEORY 6.5). The barrier is the
+// interior point's last one, so both solve the same problem: in topology optimization the
+// gradients are ~1e-6 per variable, the size of the barrier terms, and the barrier there damps
+// the step (the bar-hook bracket: design change 0.033 per iteration instead of the move limit
+// 0.05); without it the trajectory changes and the stress constraint overshoots.
+// With a_i = 0 (z decouples): y_i(lambda) minimizes c y + d y^2/2 - eps log y - lambda y, the
+// slack s_i = eps / lambda_i, and
+//   W = sum_j [...] + sum_i (c y + d y^2/2 - eps log y - lambda y + eps log lambda - lambda b),
+//   dW/dlambda_i = g_i - y_i - b_i + eps / lambda_i   (the perturbed constraint residual).
+// Converged when that residual is below 1e-11 (1 + |b_i|); false if not within 100 steps.
+bool GpuMMA::subsolveDual(const std::vector<double>& b) {
+    const size_t n = n_;
+    const int m = m_;
+    const int G = gridFor(n);
+    const double c = cPenalty, d = dPenalty, eps = kDualBarrier;
+    const SubArrays sa{p0_.data(), q0_.data(), P_.data(), Q_.data(), low_.data(), upp_.data(), alfa_.data(), beta_.data()};
+    if (lamDual_.size() != size_t(m)) lamDual_.assign(size_t(m), 1.0);
+    std::vector<double> lam = lamDual_, red;
+    struct Eval { double W = 0, worst = 0; std::vector<double> grad, H; };
+    auto yOf = [&](double l) { const double t = l - c; return (t + std::sqrt(t * t + 4 * d * eps)) / (2 * d); };
+    auto evaluate = [&](const std::vector<double>& l, bool hess, Eval& e) {
+        kDual<<<G, kThreads>>>(n, m, eps, toVec(l), sa, hess ? 1 : 0, x_.data(), partial_.data());
+        check(cudaGetLastError(), "MMA dual");
+        finish(partial_, result_, G, m + 1 + (hess ? m * (m + 1) / 2 : 0), 0, red);
+        e.W = red[m];
+        e.worst = 0;
+        e.grad.assign(size_t(m), 0.0);
+        for (int i = 0; i < m; ++i) {
+            const double y = yOf(l[i]);
+            e.W += c * y + 0.5 * d * y * y - eps * std::log(y) - l[i] * y + eps * std::log(l[i]) - l[i] * b[i];
+            e.grad[i] = red[i] - y - b[i] + eps / l[i];
+            e.worst = std::max(e.worst, std::abs(e.grad[i]) / (1.0 + std::abs(b[i])));
+        }
+        if (!std::isfinite(e.W)) e.worst = std::numeric_limits<double>::infinity();
+        if (hess) {
+            e.H.assign(size_t(m) * m, 0.0);
+            for (int i = 0; i < m; ++i)
+                for (int k = 0; k <= i; ++k) e.H[size_t(i) * m + k] = e.H[size_t(k) * m + i] = red[m + 1 + i * (i + 1) / 2 + k];
+            for (int i = 0; i < m; ++i) {
+                const double t = l[i] - c;
+                e.H[size_t(i) * m + i] -= (1 + t / std::sqrt(t * t + 4 * d * eps)) / (2 * d) + eps / (l[i] * l[i]);
+            }
+        }
+    };
+    Eval e, t;
+    newtonSteps_ = 0;
+    for (int it = 0; it < 100; ++it) {
+        evaluate(lam, true, e);
+        lastResidual_ = e.worst;
+        if (e.worst <= 1e-11) { lamDual_ = lam; return true; }
+        if (!std::isfinite(e.worst)) break;
+        ++newtonSteps_;
+        std::vector<double> A(static_cast<size_t>(m) * m), sol;
+        for (size_t k = 0; k < A.size(); ++k) A[k] = -e.H[k]; // positive definite
+        mmaDenseSolve(m, A, e.grad, sol);
+        // Keep lambda > 0 (fraction to the boundary), then backtrack: accept a rise of W
+        // (Armijo) or, where W's round-off hides the rise, a halved residual.
+        double step = 1.0, slope = 0;
+        for (int i = 0; i < m; ++i) {
+            if (sol[i] < 0) step = std::min(step, 0.99 * lam[i] / -sol[i]);
+            slope += e.grad[i] * sol[i];
+        }
+        bool moved = false;
+        for (int ls = 0; ls < 60; ++ls, step *= 0.5) {
+            std::vector<double> ln(static_cast<size_t>(m));
+            for (int i = 0; i < m; ++i) ln[i] = lam[i] + step * sol[i];
+            evaluate(ln, false, t);
+            if (std::isfinite(t.W) && (t.W >= e.W + 1e-4 * step * slope || t.worst <= 0.5 * e.worst)) { lam = ln; moved = true; break; }
+        }
+        if (!moved) break;
+    }
+    lamDual_.assign(size_t(m), 1.0); // start the next one afresh
+    return false;
+}
+
 void GpuMMA::subsolve(const std::vector<double>& b) {
+    if (dualSubsolver) {
+        const bool ok = subsolveDual(b);
+        static const bool compare = std::getenv("TOPOPT_MMA_COMPARE") != nullptr;
+        if (compare) {
+            std::vector<double> xd(n_), xi(n_);
+            x_.download(xd.data());
+            const std::vector<double> lamD = lamDual_;
+            dualSubsolver = false;
+            subsolve(b);
+            dualSubsolver = true;
+            x_.download(xi.data());
+            double dm = 0;
+            for (size_t j = 0; j < n_; ++j) dm = std::max(dm, std::abs(xd[j] - xi[j]));
+            std::printf("[mma] dual %s, max |x_dual - x_ip| %.3e, lambda", ok ? "ok" : "FAILED", dm);
+            for (double l : lamD) std::printf(" %.4e", l);
+            std::printf(", b");
+            for (double v : b) std::printf(" %.4e", v);
+            std::printf("\n");
+            x_.upload(xd);
+        }
+        if (ok) return;
+        ++dualFallbacks_;
+    }
     const size_t n = n_;
     const int m = m_;
     const int G = gridFor(n);

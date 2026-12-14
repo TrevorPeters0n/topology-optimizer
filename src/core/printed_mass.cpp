@@ -1,5 +1,6 @@
 #include "printed_mass.h"
 #include "mesh_query.h"
+#include "parallel.h"
 #include "voxelize.h"
 #include <algorithm>
 #include <chrono>
@@ -75,21 +76,22 @@ PrintedVolume printedVolume(const TriMesh& mesh, const PrintSettings& ps, size_t
     const float inf = 1e20f;
     std::vector<float> dist(g.numElems());
     for (size_t e = 0; e < dist.size(); ++e) dist[e] = vox.cls[e] == uint8_t(Outside) ? 0.0f : inf;
-    std::vector<float> fin, fout;
-    std::vector<int> v;
-    std::vector<float> z;
     const size_t stride[3] = {1, size_t(g.nx), size_t(g.nx) * g.ny};
     for (int a = 0; a < 3; ++a) {
         const int b = (a + 1) % 3, c = (a + 2) % 3;
-        fin.resize(n[a]);
-        fout.resize(n[a]);
-        for (int j = 0; j < n[c]; ++j)
-            for (int i = 0; i < n[b]; ++i) {
-                const size_t base = size_t(i) * stride[b] + size_t(j) * stride[c];
-                for (int q = 0; q < n[a]; ++q) fin[q] = dist[base + q * stride[a]];
-                edt1d(fin.data(), fout.data(), n[a], v, z);
-                for (int q = 0; q < n[a]; ++q) dist[base + q * stride[a]] = fout[q];
-            }
+        // The lines along axis a are independent: in parallel, each thread with its own buffers.
+        parallelFor(size_t(n[c]), std::min(parallelThreads(dist.size()), n[c]), [&](size_t j0, size_t j1, int) {
+            std::vector<float> fin(static_cast<size_t>(n[a])), fout(static_cast<size_t>(n[a]));
+            std::vector<int> v;
+            std::vector<float> z;
+            for (size_t j = j0; j < j1; ++j)
+                for (int i = 0; i < n[b]; ++i) {
+                    const size_t base = size_t(i) * stride[b] + j * stride[c];
+                    for (int q = 0; q < n[a]; ++q) fin[q] = dist[base + q * stride[a]];
+                    edt1d(fin.data(), fout.data(), n[a], v, z);
+                    for (int q = 0; q < n[a]; ++q) dist[base + q * stride[a]] = fout[q];
+                }
+        });
     }
 
     // Classify by the depth below the surface. An outside sample D samples away means the surface
@@ -103,23 +105,33 @@ PrintedVolume printedVolume(const TriMesh& mesh, const PrintSettings& ps, size_t
     const double coreFrom = wall / s + std::sqrt(3.0);
     const float coreFor = float(coreFrom * coreFrom);
     const MeshDistance md(mesh, wall + 2 * s);
+    // Counts per z slab in parallel (integer sums and a maximum: the same in any order).
+    const int threads = std::min(parallelThreads(dist.size()), g.nz);
+    std::vector<size_t> insideT(size_t(threads), 0), shellT(size_t(threads), 0), exactT(size_t(threads), 0);
+    std::vector<float> maxT(size_t(threads), 0.0f);
+    parallelFor(size_t(g.nz), threads, [&](size_t k0, size_t k1, int t) {
+        size_t inside = 0, shell = 0, exact = 0;
+        float maxD2 = 0;
+        for (int k = int(k0); k < int(k1); ++k)
+            for (int j = 0; j < g.ny; ++j)
+                for (int i = 0; i < g.nx; ++i) {
+                    const size_t e = g.elem(i, j, k);
+                    if (vox.cls[e] == uint8_t(Outside)) continue;
+                    ++inside;
+                    const float d2 = dist[e];
+                    maxD2 = std::max(maxD2, d2);
+                    if (d2 < shellFor) { ++shell; continue; }
+                    if (d2 >= coreFor) continue;
+                    const double p[3] = {g.origin[0] + (i + 0.5) * s, g.origin[1] + (j + 0.5) * s, g.origin[2] + (k + 0.5) * s};
+                    double q[3], d = 0;
+                    ++exact;
+                    if (md.closest(p, wall, q, &d)) shell += d < wall;
+                }
+        insideT[size_t(t)] = inside; shellT[size_t(t)] = shell; exactT[size_t(t)] = exact; maxT[size_t(t)] = maxD2;
+    });
     size_t inside = 0, shell = 0, exact = 0;
     float maxD2 = 0;
-    for (int k = 0; k < g.nz; ++k)
-        for (int j = 0; j < g.ny; ++j)
-            for (int i = 0; i < g.nx; ++i) {
-                const size_t e = g.elem(i, j, k);
-                if (vox.cls[e] == uint8_t(Outside)) continue;
-                ++inside;
-                const float d2 = dist[e];
-                maxD2 = std::max(maxD2, d2);
-                if (d2 < shellFor) { ++shell; continue; }
-                if (d2 >= coreFor) continue;
-                const double p[3] = {g.origin[0] + (i + 0.5) * s, g.origin[1] + (j + 0.5) * s, g.origin[2] + (k + 0.5) * s};
-                double q[3], d = 0;
-                ++exact;
-                if (md.closest(p, wall, q, &d)) shell += d < wall;
-            }
+    for (int t = 0; t < threads; ++t) { inside += insideT[size_t(t)]; shell += shellT[size_t(t)]; exact += exactT[size_t(t)]; maxD2 = std::max(maxD2, maxT[size_t(t)]); }
     r.exactQueries = exact;
     r.maxDepth = std::sqrt(double(maxD2)) * s; // upper bound: the surface is at most this far
     // Split the exact mesh volume in the sampled ratio (the sampled total differs by the staircase).

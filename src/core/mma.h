@@ -32,6 +32,8 @@ public:
 
     double asyInit = 0.5, asyIncr = 1.2, asyDecr = 0.7, albefa = 0.1;
     double cPenalty = 1000.0, dPenalty = 1.0, a0 = 1.0;
+    double epsimin = 1e-7;       // the barrier is reduced by 10x while above this
+    double residualFactor = 0.9; // each barrier is solved to max residual <= this x barrier (tests tighten it)
 
 private:
     void subsolve(const std::vector<double>& alfa, const std::vector<double>& beta, const std::vector<double>& p0,

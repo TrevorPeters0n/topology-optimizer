@@ -11,6 +11,11 @@
 //     and with an extra stress-like constraint (m = 3, random gradients) <= 1e-10
 //  4. reported, no threshold: time per update at 512 k and 2 M variables
 //     (m = 1 and m = 3) for both.
+//  5. the dual subproblem solver (GpuMMA::dualSubsolver, THEORY 6.4) against the CPU interior
+//     point: tests 1-3 again with max |x_dual - x_cpu| <= 1e-6, the CPU class solving each barrier
+//     to 1e-6 of it instead of 0.9 (so that both solve the same barrier-1e-7 problem to near
+//     round-off; at 0.9 the interior point's own stopping error is of the size of the barrier
+//     terms), and its time in 4.
 #include "check.h"
 #include "core/benchmarks.h"
 #include "core/mma.h"
@@ -29,10 +34,15 @@ static double maxDiff(const std::vector<double>& a, const std::vector<double>& b
     return d;
 }
 
+static bool gDual = false;
+static double gTol = 1e-10, gCpuFactor = 0.9;
+
 static void toy() {
     std::printf("1. Toy problem (3 variables, 2 constraints), 60 iterations\n");
     MMA cpu(3, 2);
+    cpu.residualFactor = gCpuFactor;
     gpu::GpuMMA gpuM(3, 2);
+    gpuM.dualSubsolver = gDual;
     std::vector<double> xc = {4, 3, 2}, xg = xc, xmin(3, 0.0), xmax(3, 5.0);
     auto eval = [](const std::vector<double>& x, std::vector<double>& df0, std::vector<double>& g, std::vector<std::vector<double>>& dg) {
         const double c1[3] = {5, 2, 1}, c2[3] = {3, 4, 3};
@@ -55,7 +65,7 @@ static void toy() {
     }
     std::printf("  final x cpu (%.9f, %.9f, %.9f), gpu (%.9f, %.9f, %.9f)\n", xc[0], xc[1], xc[2], xg[0], xg[1], xg[2]);
     std::printf("  subproblem residual cpu %.2e, gpu %.2e\n", cpu.lastSubproblemResidual(), gpuM.lastSubproblemResidual());
-    tt::checkBelow(worst, 1e-10, "max |x_gpu - x_cpu| over 60 iterations");
+    tt::checkBelow(worst, gTol, "max |x_gpu - x_cpu| over 60 iterations");
 }
 
 static void separable() {
@@ -67,7 +77,9 @@ static void separable() {
     std::vector<double> a(n);
     for (auto& t : a) t = uni(rng);
     MMA cpu(n, 1);
+    cpu.residualFactor = gCpuFactor;
     gpu::GpuMMA gpuM(n, 1);
+    gpuM.dualSubsolver = gDual;
     std::vector<double> xc(n, v), xg(n, v), xmin(n, 0.01), xmax(n, 1.0), df0(n), g(1);
     std::vector<std::vector<double>> dg(1, std::vector<double>(n, 1.0 / (n * v)));
     auto eval = [&](const std::vector<double>& x) {
@@ -80,8 +92,10 @@ static void separable() {
         eval(xc); cpu.update(xc, df0, g, dg, xmin, xmax, 0.2);
         eval(xg); gpuM.update(xg, df0, g, dg, 0.01, 1.0, 0.2);
         worst = std::max(worst, maxDiff(xc, xg));
+        if (getenv("MMA_TRACE")) std::printf("    it %d diff %.2e cpu res %.1e gpu res %.1e g %.3e\n", it, maxDiff(xc, xg), cpu.lastSubproblemResidual(), gpuM.lastSubproblemResidual(), g[0]);
     }
-    tt::checkBelow(worst, 1e-10, "max |x_gpu - x_cpu| over 150 iterations");
+    if (gDual) std::printf("  dual solves that fell back to the interior point: %d of 150\n", gpuM.dualFallbacks());
+    tt::checkBelow(worst, gTol, "max |x_gpu - x_cpu| over 150 iterations");
 }
 
 static void cantileverStep() {
@@ -107,14 +121,16 @@ static void cantileverStep() {
         g[0] = r.volume / 0.3 - 1.0;
         for (int i = 1; i < m; ++i) g[i] = 0.05 * i;
         MMA cpu(n, m);
+        cpu.residualFactor = gCpuFactor;
         gpu::GpuMMA gpuM(n, m);
+        gpuM.dualSubsolver = gDual;
         std::vector<double> xc = x, xg = x, xmin(n, 0.0), xmax(n, 1.0);
         cpu.update(xc, df0, g, dg, xmin, xmax, 0.2);
         gpuM.update(xg, df0, g, dg, 0.0, 1.0, 0.2);
         double moved = 0;
         for (int j = 0; j < n; ++j) moved = std::max(moved, std::abs(xc[j] - x[j]));
         std::printf("  m = %d: largest design change %.4f, Newton steps (gpu) %d\n", m, moved, gpuM.lastNewtonSteps());
-        tt::checkBelow(maxDiff(xc, xg), 1e-10, m == 1 ? "max |x_gpu - x_cpu|, volume constraint" : "max |x_gpu - x_cpu|, 3 constraints");
+        tt::checkBelow(maxDiff(xc, xg), gTol, m == 1 ? "max |x_gpu - x_cpu|, volume constraint" : "max |x_gpu - x_cpu|, 3 constraints");
     }
 }
 
@@ -131,7 +147,9 @@ static void timing() {
                 for (size_t j = 0; j < n; ++j) dg[i][j] = (i == 0 ? 1.0 : sg(rng)) / (0.4 * n);
             double tc = 0, tg = 0;
             MMA cpu(int(n), m);
+            cpu.residualFactor = gCpuFactor;
             gpu::GpuMMA gpuM(n, m);
+            gpuM.dualSubsolver = gDual;
             std::vector<double> xc = x, xg = x;
             for (int it = 0; it < 3; ++it) {
                 for (size_t j = 0; j < n; ++j) df0[j] = -a[j] / (xc[j] * xc[j]) / n;
@@ -153,6 +171,14 @@ static void timing() {
 }
 
 int main() {
+    toy();
+    separable();
+    cantileverStep();
+    timing();
+    std::printf("\n5. Dual subproblem solver: tests 1-4 again\n");
+    gDual = true;
+    gTol = 1e-6;
+    gCpuFactor = 1e-6;
     toy();
     separable();
     cantileverStep();

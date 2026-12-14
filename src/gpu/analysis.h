@@ -176,6 +176,11 @@ double surfacePeakStress(const Grid& grid, const TriMesh& surface, const std::ve
 void surfacePeakStressMulti(const Grid& grid, const TriMesh& surface, int nf, const std::function<double(size_t, int)>& value,
                             const SurfaceExtrapolation& opt, const std::vector<uint8_t>* skip, double* peak, std::array<double, 3>* where,
                             size_t* srcElem);
+// The same with a skip test per field: skip(e, f) leaves voxel e out of field f's peak (it still
+// counts as a neighbour when values are interpolated).
+void surfacePeakStressMulti(const Grid& grid, const TriMesh& surface, int nf, const std::function<double(size_t, int)>& value,
+                            const SurfaceExtrapolation& opt, const std::function<bool(size_t, int)>& skip, double* peak,
+                            std::array<double, 3>* where, size_t* srcElem);
 
 // Voxels next to the supports and loads of the enabled load cases: every voxel with a held node
 // (any fixed direction) or a loaded node, grown by `halo` voxels. 1 = left out of the peak.

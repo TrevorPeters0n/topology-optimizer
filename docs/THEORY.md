@@ -254,6 +254,11 @@ digits, with the same iteration counts, at about 1/3 of the full-double run
 time on this GPU (consumer GPUs do double arithmetic several times slower than
 float). `-DTOPOPT_DOUBLE=ON` still builds everything in double for comparison.
 
+*(Since then the double CG has been replaced by iterative refinement around a
+float32 CG, 3.7: the double operator, at 1/64 of the float rate on a laptop
+RTX 3050, had become the largest single cost. The argument above still holds:
+the residual that decides convergence is computed in double.)*
+
 ---
 
 ### 3.6 Semi-coarsening for thin parts
@@ -286,6 +291,63 @@ axis:
 
 Hierarchies that full coarsening already handles (every test case before this
 change) are built exactly as before, with the same arithmetic.
+
+### 3.7 Mixed-precision iterative refinement (`GpuSolver::solve`)
+
+**Why.** In 3.5 every CG iteration applied the operator once in double. On a
+GPU whose double rate is 1/64 of its float rate (laptop RTX 3050), that one
+product cost 9.2 ms on the 3.4 M-dof bar-hook grid against 0.6 ms in float;
+with the vector operations, an iteration cost ~21 ms, of which the float
+V-cycle was only ~8 ms. Profiling the 19-minute bar-hook run put
+`kApplyK<double>` at the top of the GPU time.
+
+**What.** Classical iterative refinement (Wilkinson; Carson & Higham 2018 for
+the GMRES/CG variant):
+
+    r = f − K u                         (double)
+    solve K d = r approximately         (float32 CG, float32 V-cycle)
+    u ← u + d                           (double)
+    repeat until ‖f − K u‖ / ‖f‖ ≤ rtol (double)
+
+The inner CG runs to a relative reduction of `max(0.3 rtol / rel, 10⁻⁴)`
+(`rel` = the current true relative residual): just enough to finish in this
+pass, but never beyond what float32 resolves reliably. 10⁻⁴ was measured
+against 10⁻⁶ on the bar-hook bracket: 10⁻⁶ cost 8 % more inner iterations in
+total, because each pass then works on digits the next pass has to recompute
+anyway. At most 8 passes; `maxIter` counts inner iterations over all passes.
+The answer is judged only by the double residual, so it is as accurate as the
+double CG of 3.5 (the float32 floor `ε κ` of 3.5 only limits how much one pass
+can gain, not the final accuracy). Typical solves take 1–3 passes.
+
+**The cancellation fix in the float operator.** The first version failed
+`test_semicoarsen`: on the thin plate (320 x 320 x 2 voxels) the float CG
+stopped after one iteration with `pᵀKp = −75` where double gives `+1.24`. The
+cause is cancellation: for a smooth field each element's `K_e u_e` is a small
+difference of terms of size `|K_e| |u_e|`, and float32 keeps none of its
+digits. The fix uses that rigid translations are in every element matrix's
+null space, so for node `n`
+
+    (K_e u_e)_n = (K_e (u_e − 1 ⊗ u_n))_n
+
+i.e. each node subtracts its own displacement from its element's nodal values
+before multiplying (`kApplyK`). The product is the same; the large common part
+is gone before any rounding. This is free (one subtraction per load) and also
+helps double: the plate's full-coarsening case went from 64 to 20 iterations
+(25 in the refinement build), semi-coarsening from 732 to 231–246, the same
+final error (6–9e-11).
+
+**Fused smoothing steps.** Each Chebyshev step (3.3) is a residual product
+`r = b − A x` followed by an update of `d` and `x` that reads `r` again. The
+two are fused into one kernel (`kApplyKCheb`) that computes `r` per node in
+registers and writes the new iterate. Neighbouring threads still read the old
+`x`, so the new one goes to a second buffer (the level's residual buffer, idle
+during smoothing) and the steps alternate between the two; when the number of
+fused steps would be odd, the first step stays unfused so the result ends in
+`x`. Same operations in the same order: the 3D bracket gave identical digits
+and PCG counts, with 12 % less time per design iteration.
+
+**Effect.** Bar-hook bracket, whole generation: 1136 s → 718 s (mixed
+precision and the cancellation fix), per solver iteration ~21 ms → ~11 ms.
 
 ## 4. Design parametrisation (`src/gpu/pipeline.cpp`, kernels)
 
@@ -467,6 +529,58 @@ Measured on the 60×4×20 cantilever with the default continuation:
 
 Hence MMA is the default. OC remains for filter-only runs without projection,
 where it is fast and where it is validated against the reference algorithm.
+
+### 6.5 The MMA subproblem through its dual (`GpuMMA::dualSubsolver`)
+
+With `a_i = 0` the subproblem of 6.2 decouples per variable once the
+multipliers `λ` are fixed, so it can be solved through its dual: for given
+`λ`, each `x_j` minimizes its own 1-D function, and the dual
+`W(λ) = min_x L(x, λ)` is concave in the `m` multipliers. Newton on `W` needs
+one pass over the variables per step (the gradient is the constraint residual,
+the Hessian `−Σ_j ∂g_i/∂x_j ∂g_k/∂x_j / ∂²L/∂x_j²`), about 10 passes per
+update instead of the interior point's ~1000 (6.2: ~280 Newton steps, each
+with several passes).
+
+**The barrier matters.** The first version solved the exact subproblem and
+changed the optimization: in topology optimization each design gradient is
+~10⁻⁶ (one voxel's share of an O(1) objective), the same size as the interior
+point's final barrier terms `ε/(x_j − α_j)` with `ε = 10⁻⁷`. That barrier
+holds the variables back from their bounds; on the bar-hook bracket the
+design changed by 0.033 per iteration under the interior point and by the
+full move limit 0.05 under the exact dual, and the stress constraint then
+overshot to 1500 MPa within two iterations. So the dual solves the *barrier*
+problem the interior point ends on: per variable the root of
+
+    p/(U−x)² − q/(x−L)² − ε/(x−α) + ε/(β−x) = 0
+
+(increasing in `x`; safeguarded Newton from the previous value), `y_i` from
+`c + d y − ε/y = λ`, and slacks `s_i = ε/λ_i`, so
+
+    ∂W/∂λ_i = g̃_i(x(λ)) − y_i − b_i + ε/λ_i
+
+which keeps `λ > 0` without projections. Converged when that residual is
+below `10⁻¹¹ (1 + |b_i|)`; otherwise the interior point runs.
+
+**Validation** (`test_mma_gpu` part 5): against the CPU interior point with
+each barrier solved to `10⁻⁶ ε` instead of `0.9 ε`, the iterates agree to
+5e-11 (toy problem), 1e-8 (150 iterations of the separable problem) and 5e-12
+(cantilever step). On the bar-hook bracket it matched the interior point to
+~1e-7 per update, except where the interior point's own stopping rule (0.9 ε)
+left it further off (2e-2 once).
+
+**Where it is used.** On for minimum compliance, off (interior point) for
+minimum volume. The 3D bracket (minimum compliance) gave the same final-part
+numbers to 4-5 digits with it (compliance 30.4489 / 11.2850 N mm against
+30.4490 / 11.2850, safety factor 6.62, 70.6 g) and the MMA updates went from
+31.7 s to 20.0 s of the run. The bar-hook bracket (minimum volume with a stress
+limit) came out at 18.47 g and an expected limit of 2.19 x with it, outside the
+acceptance band fixed for this work (17.7 g ± 3 %, 2.05 x ± 5 %;
+`docs/progress/speed_targets.md`), for a saving of ~40 s of 718 s. That
+optimization is sensitive to small per-step differences, and one run cannot
+tell whether this one was noise or systematic, so minimum volume keeps the
+interior point until a study with several runs settles it.
+`TOPOPT_MMA_COMPARE=1` solves every subproblem both ways and prints the
+largest difference in x (diagnostic; slow).
 
 ---
 

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace topopt::gpu {
@@ -105,6 +107,10 @@ Optimizer::Optimizer(const Problem& problem, const OptSettings& settings, Initia
         const int m = int(cons_.size());
         if (set_.mmaOnGpu) {
             gmma_.reset(new GpuMMA(designIdx_.size(), m));
+            // THEORY 6.5: the dual subsolver for minimum compliance (the same barrier subproblem,
+            // ~100x fewer passes); minimum volume with stress keeps the interior point (one
+            // bar-hook run with the dual left the acceptance band).
+            gmma_->dualSubsolver = set_.formulation == Formulation::MinCompliance;
             designIdxDev_.resize(designStored_.size());
             designIdxDev_.upload(designStored_);
         } else {
@@ -386,6 +392,7 @@ bool Optimizer::step(IterInfo& info) {
     pipe_->solver().params().rtol = early ? set_.solverRtolEarly : set_.solverRtol;
     pipe_->setBuckling(bucklingActive());
     const EvalResult r = pipe_->evaluate(penal_, beta_, true);
+    const double tEval = now();
     lastVolume_ = r.volume;
     info = IterInfo{};
     info.iter = iter_;
@@ -405,6 +412,8 @@ bool Optimizer::step(IterInfo& info) {
     if (set_.changeOnPhysical) physOld = pipe_->physicalDensity(); // of the design just analysed
 
     if (set_.optimizer == OptimizerKind::OC) updateOC(); else updateMMA(r);
+    sync();
+    const double tUpdate = now();
     // Floating material: only in the final continuation stage, when the design is nearly black and
     // white (earlier, "connected at 0.5" means little and removal would fight the optimizer).
     if (set_.removeIslands && continuationDone() && itersAtFinal_ >= set_.removeIslandsAfter) {
@@ -489,6 +498,11 @@ bool Optimizer::step(IterInfo& info) {
     }
     sync();
     info.seconds = now() - t0;
+    // TOPOPT_PROFILE=1: where each iteration's time went (stderr).
+    static const bool profile = std::getenv("TOPOPT_PROFILE") != nullptr;
+    if (profile)
+        std::fprintf(stderr, "[iter] %d: total %.3f s = evaluate %.3f (solves %.3f, %d PCG; buckling %.3f) + update %.3f + rest %.3f\n", iter_, info.seconds,
+                     tEval - t0, r.solveSeconds, r.pcgIters, r.bucklingSeconds, tUpdate - tEval, now() - tUpdate);
     history_.push_back(info);
     if (!info.stopReason.empty()) finished_ = true;
     return !finished_;

@@ -16,7 +16,7 @@ namespace topopt::gpu {
 
 struct SolverParams {
     double rtol = 1e-5;       // stop when ||r|| / ||f|| <= rtol
-    int maxIter = 400;
+    int maxIter = 400;        // inner (float32) CG iterations over all refinement steps
     int chebDegree = 3;       // Chebyshev steps per pre/post smoothing
     // Smoother targets eigenvalues in [lmax/ratio, lmax]. 30 (was 4): measured 17-20 % fewer PCG
     // iterations on the bracket mid-run and late in the run (tests/diag_smoother.cpp, MILESTONES).
@@ -104,8 +104,9 @@ private:
     KE24 ke_;
     double lmax_ = 0, kdiag_ = 0;
     std::vector<Level> levels_;
-    DeviceBuffer<double> r_, p_, q_; // outer CG vectors (double)
-    DeviceBuffer<real> rf_, z_;      // preconditioner input/output (float32)
+    DeviceBuffer<double> r_, p_, q_; // outer residual (double), masked load, scratch
+    DeviceBuffer<real> rf_, z_;      // inner CG residual and preconditioned residual (float32)
+    DeviceBuffer<real> pf_, qf_, df_; // inner CG direction, K p, correction (float32)
     std::unique_ptr<RefFE> coarse_;
     std::vector<float> hostB_, hostX_;
     bool masksDirty_ = true;

@@ -33,16 +33,25 @@ public:
     double lastSubproblemResidual() const { return lastResidual_; }
     int iteration() const { return iter_; }
     int lastNewtonSteps() const { return newtonSteps_; }
+    int dualFallbacks() const { return dualFallbacks_; } // dual solves that did not converge
     size_t n() const { return n_; }
 
     double asyInit = 0.5, asyIncr = 1.2, asyDecr = 0.7, albefa = 0.1;
     double cPenalty = 1000.0, dPenalty = 1.0, a0 = 1.0;
+    // Solve the subproblem through its dual (THEORY 6.5): the same barrier problem the interior
+    // point ends on (barrier 1e-7), with x(lambda) per variable and Newton in the m multipliers,
+    // ~10 passes over the variables instead of ~1000. Falls back to the interior point if it does
+    // not converge. Off by default so that the GPU class stays an iterate-by-iterate copy of the
+    // CPU one; the optimizer switches it on.
+    bool dualSubsolver = false;
 
 private:
     void subsolve(const std::vector<double>& b);
+    bool subsolveDual(const std::vector<double>& b);
+    std::vector<double> lamDual_; // last multipliers (warm start)
 
     size_t n_;
-    int m_, iter_ = 0, newtonSteps_ = 0;
+    int m_, iter_ = 0, newtonSteps_ = 0, dualFallbacks_ = 0;
     DeviceBuffer<double> x_, xold1_, xold2_, low_, upp_, alfa_, beta_, p0_, q0_, xsi_, eta_, dx_, xo_, xsio_, etao_;
     DeviceBuffer<double> P_, Q_;
     DeviceBuffer<double> lam_, dlam_, partial_, result_;

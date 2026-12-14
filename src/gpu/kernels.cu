@@ -31,17 +31,21 @@ void check(cudaError_t e, const char* what) {
 void checkLaunch(const char* what) { check(cudaGetLastError(), what); }
 
 // ---------------------------------------------------------------- operator
+// (K x) at stored node n, before the boundary conditions: acc[0..2].
 template <class T>
-__global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __restrict__ mask,
-                        const T* __restrict__ x, const T* __restrict__ b, T* __restrict__ y) {
+__device__ __forceinline__ void nodeKx(const Dims& d, const real* __restrict__ Eh, uint8_t m, long long n,
+                                       const T* __restrict__ x, T acc[3]) {
     const int npx = d.nx + 1, npy = d.ny + 1;
-    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= d.nodes()) return;
     const long long gn = gridNodeOf(d, n);
     const int i = int(gn % npx), j = int((gn / npx) % npy), k = int(gn / ((long long)npx * npy));
-    const uint8_t m = mask[n];
     const T* ke = keOf(T(0), d.ke);
-    T acc[3] = {0, 0, 0};
+    acc[0] = acc[1] = acc[2] = 0;
+    // Each element matrix has rigid translations in its null space, so K_e u_e = K_e (u_e - u_n)
+    // with u_n this node's own displacement: the same product, but the large common part of a
+    // smooth field is removed before multiplying. Without it float32 loses every digit of K p
+    // when K p << |K| |p| (a thin plate bending: p^T K p came out negative), and double loses
+    // some (THEORY 3.7).
+    const T un0 = x[3 * n], un1 = x[3 * n + 1], un2 = x[3 * n + 2];
     if (m != 7) {
         for (int o = 0; o < 8; ++o) {
             const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - (o >> 2);
@@ -54,7 +58,7 @@ __global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __re
             const T* row = ke + (3 * o) * 24;
             for (int c = 0; c < 8; ++c) {
                 const long long nb = storedNodeOf(d, (ei + (c & 1)) + (long long)npx * ((ej + ((c >> 1) & 1)) + (long long)npy * (ek + (c >> 2))));
-                const T ux = x[3 * nb], uy = x[3 * nb + 1], uz = x[3 * nb + 2];
+                const T ux = x[3 * nb] - un0, uy = x[3 * nb + 1] - un1, uz = x[3 * nb + 2] - un2;
                 const int col = 3 * c;
                 s0 += row[col] * ux + row[col + 1] * uy + row[col + 2] * uz;
                 s1 += row[24 + col] * ux + row[24 + col + 1] * uy + row[24 + col + 2] * uz;
@@ -63,12 +67,44 @@ __global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __re
             acc[0] += E * s0; acc[1] += E * s1; acc[2] += E * s2;
         }
     }
+}
+
+template <class T>
+__global__ void kApplyK(Dims d, const real* __restrict__ Eh, const uint8_t* __restrict__ mask,
+                        const T* __restrict__ x, const T* __restrict__ b, T* __restrict__ y) {
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= d.nodes()) return;
+    const uint8_t m = mask[n];
+    T acc[3];
+    nodeKx(d, Eh, m, n, x, acc);
     for (int a = 0; a < 3; ++a) {
         const bool fixed = (m >> a) & 1;
         T v;
         if (b) v = fixed ? T(0) : b[3 * n + a] - acc[a];
         else   v = fixed ? x[3 * n + a] : acc[a];
         y[3 * n + a] = v;
+    }
+}
+
+// One Chebyshev smoothing step fused with its residual: r = b - K x at this node (as kApplyK),
+// then the update of kChebUpdate (mode 0 or 2) with the same arithmetic, writing the new iterate
+// to xOut (not x: neighbouring threads still read x). Saves writing and re-reading r.
+__global__ void kApplyKCheb(Dims d, const real* __restrict__ Eh, const uint8_t* __restrict__ mask, const real* __restrict__ x,
+                            const real* __restrict__ b, const real* __restrict__ invDiag, real* __restrict__ dd,
+                            real* __restrict__ xOut, real c1, real c2, int mode, real sx, real sy, real sz) {
+    const long long n = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= d.nodes()) return;
+    const uint8_t m = mask[n];
+    real acc[3];
+    nodeKx(d, Eh, m, n, x, acc);
+    const real s = c2 * invDiag[n];
+    const real sa[3] = {sx, sy, sz};
+    for (int a = 0; a < 3; ++a) {
+        const long long q = 3 * n + a;
+        const real r = ((m >> a) & 1) ? real(0) : b[q] - acc[a];
+        const real v = (mode ? real(0) : c1 * dd[q]) + (s * sa[a]) * r;
+        dd[q] = v;
+        xOut[q] = x[q] + v;
     }
 }
 
@@ -520,6 +556,12 @@ void applyK(Dims d, const real* Eh, const uint8_t* mask, const T* x, const typen
 }
 template void applyK<float>(Dims, const real*, const uint8_t*, const float*, const float*, float*);
 template void applyK<double>(Dims, const real*, const uint8_t*, const double*, const double*, double*);
+
+void applyKCheb(Dims d, const real* Eh, const uint8_t* mask, const real* x, const real* b, const real* invDiag, real* dd, real* xOut,
+                real c1, real c2, int mode, real sx, real sy, real sz) {
+    kApplyKCheb<<<blocksFor(d.nodes()), kThreads>>>(d, Eh, mask, x, b, invDiag, dd, xOut, c1, c2, mode, sx, sy, sz);
+    checkLaunch("applyKCheb");
+}
 
 void buildDiag(Dims d, const real* Eh, const uint8_t* userMask, real kdiag, uint8_t* effMask, real* invDiag) {
     kBuildDiag<<<blocksFor(d.nodes()), kThreads>>>(d, Eh, userMask, kdiag, effMask, invDiag);

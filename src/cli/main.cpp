@@ -346,7 +346,9 @@ int runOptimization(const Problem& prob, const OptSettings& set, const std::stri
             if (!parent.empty()) std::filesystem::create_directories(parent);
             saveSTLBinary(exportPath, mesh);
         }
+        const double tv = now();
         gpu::VerifyReport v = gpu::verifyExport(prob, set, mesh, analysis, minSF);
+        if (std::getenv("TOPOPT_PROFILE")) std::fprintf(stderr, "[final] export written after %.1f s; verification %.1f s\n", tv - te, now() - tv);
         // Buckling (THEORY 17.28) before the print orientation: it caps what every orientation holds.
         gpu::PartBuckling pb;
         const bool haveBuckling = buckleSetup && !gNoBuckling;
@@ -809,7 +811,9 @@ int main(int argc, char** argv) {
             const int sm = std::stoi(option("--smooth", std::to_string(gs.smoothIters).c_str()));
             const SurfaceFn fn = [&gs, &gm, up, sm](const std::vector<float>& filt) {
                 SurfaceReport sr;
+                const double ts0 = now();
                 TriMesh t = generatedSurface(gs, gm.problem.grid, filt, 0.5f, up, sm, &sr);
+                const double ts1 = now();
                 if (sr.piecesDropped || sr.extraPieces)
                     std::printf("Export: dropped %zu sub-voxel piece(s) not attached to the part (%.3g mm^3)%s\n", sr.piecesDropped, sr.volumeDropped,
                                 sr.extraPieces ? "; WARNING: the part has more than one sizeable piece" : "");
@@ -831,6 +835,7 @@ int main(int argc, char** argv) {
                             " feature walls under %.3g mm: %.4g mm^2\n",
                             tr.areaTotal > 0 ? 100 * tr.areaBelow / tr.areaTotal : 0.0, lim, tr2.areaTotal > 0 ? 100 * tr2.areaBelow / tr2.areaTotal : 0.0,
                             lim - step, lim, tr.exemptAreaBelow);
+                if (std::getenv("TOPOPT_PROFILE")) std::fprintf(stderr, "[final] surface %.1f s, wall thickness %.1f s\n", ts1 - ts0, now() - ts1);
                 return t;
             };
             OptSettings es = effectiveSettings(gs, gm);

@@ -37,9 +37,9 @@ struct Dims {
     TOPOPT_HD long long elems() const { return elemAt ? storedElems : gridElems(); }
 };
 
-// Precision model (docs/THEORY.md section 3.5): `real` (float32) is used for the
-// multigrid preconditioner and all per-voxel fields; the outer CG vectors
-// (displacement, load, residual, search direction) are double. The vector
+// Precision model (docs/THEORY.md sections 3.5 and 3.7): `real` (float32) is used for the
+// multigrid preconditioner, all per-voxel fields and the inner CG of the iterative
+// refinement; the displacement, the load and the true residual are double. The vector
 // kernels below are therefore templates, instantiated in kernels.cu for
 // float and double (and the mixed combinations where noted).
 template <class T> struct Ident { using type = T; };
@@ -75,6 +75,10 @@ void prolongAdd(Dims fine, Dims coarse, const real* xc, const uint8_t* maskFine,
 // mode 0: as written; mode 1: old d ignored and x = d (zero initial guess); mode 2: old d ignored, x += d.
 // axisScale: per-component factor on invDiag (element diagonals differ per axis on
 // semi-coarsened levels; 1 otherwise).
+// Fused smoothing step: xOut = x + d_new, d_new = c1 d + c2 D^-1 (b - K x) (mode 0) or
+// c2 D^-1 (b - K x) (mode 2), as applyK(x, b, r) followed by chebUpdate(r). xOut must not be x.
+void applyKCheb(Dims d, const real* Eh, const uint8_t* mask, const real* x, const real* b, const real* invDiag, real* dd, real* xOut,
+                real c1, real c2, int mode, real sx, real sy, real sz);
 void chebUpdate(size_t nNodes, const real* invDiag, const real* r, real* d, real* x, real c1, real c2, int mode,
                 real sx = 1, real sy = 1, real sz = 1);
 

@@ -18,6 +18,8 @@ struct EvalResult {
     std::vector<double> compliance;  // per load case (0 for disabled cases)
     std::vector<SolveStats> stats;   // per load case
     int pcgIters = 0;                // total over load cases (including adjoint solves)
+    double solveSeconds = 0;         // wall time in static and adjoint solves (profiling)
+    double bucklingSeconds = 0;      // wall time in the buckling constraint (profiling)
     // Stress constraint (settings.stressConstraint), per load case: p-norm and maximum of the
     // relaxed von Mises stress [MPa]; with wantGrad also d(p-norm)/dx on the host.
     std::vector<double> stressPN, stressMax;

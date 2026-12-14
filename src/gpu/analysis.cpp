@@ -3,6 +3,8 @@
 #include "../core/parallel.h"
 #include "../core/voxelize.h"
 #include "pipeline.h"
+#include <cstdlib>
+#include <cstdio>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -139,9 +141,19 @@ double surfacePeakStress(const Grid& g, const TriMesh& surface, const std::vecto
 void surfacePeakStressMulti(const Grid& g, const TriMesh& surface, int nf, const std::function<double(size_t, int)>& value,
                             const SurfaceExtrapolation& opt, const std::vector<uint8_t>* skip, double* peak, std::array<double, 3>* where,
                             size_t* srcElem) {
+    std::function<bool(size_t, int)> skipFn;
+    if (skip) skipFn = [skip](size_t e, int) { return (*skip)[e] != 0; };
+    surfacePeakStressMulti(g, surface, nf, value, opt, skipFn, peak, where, srcElem);
+}
+
+// The scan runs over z slabs in parallel, each with its own running maxima; they are merged in slab
+// order keeping the first strict maximum, which is what the serial scan (voxel order) found.
+void surfacePeakStressMulti(const Grid& g, const TriMesh& surface, int nf, const std::function<double(size_t, int)>& value,
+                            const SurfaceExtrapolation& opt, const std::function<bool(size_t, int)>& skip, double* peakOut,
+                            std::array<double, 3>* whereOut, size_t* srcOut) {
     const MeshDistance md(surface, std::max(2.0, opt.dMax + 0.5) * g.h);
     const int n[3] = {g.nx, g.ny, g.nz};
-    for (int f = 0; f < nf; ++f) { peak[f] = 0; where[f] = {0, 0, 0}; srcElem[f] = 0; }
+    for (int f = 0; f < nf; ++f) { peakOut[f] = 0; whereOut[f] = {0, 0, 0}; srcOut[f] = 0; }
     // The eight voxel centres around a point and their trilinear weights.
     struct Stencil { size_t e[8]; double w[8]; int cnt; };
     auto stencil = [&](const double p[3], Stencil& s) {
@@ -168,18 +180,30 @@ void surfacePeakStressMulti(const Grid& g, const TriMesh& surface, int nf, const
         }
         return wsum > 0 ? v / wsum : 0.0;
     };
+    const int threads = std::max(1, std::min(parallelThreads(g.numElems()), g.nz));
+    std::vector<std::vector<double>> peakT(size_t(threads), std::vector<double>(size_t(nf), 0.0));
+    std::vector<std::vector<std::array<double, 3>>> whereT(size_t(threads), std::vector<std::array<double, 3>>(size_t(nf), {0, 0, 0}));
+    std::vector<std::vector<size_t>> srcT(size_t(threads), std::vector<size_t>(size_t(nf), 0));
+    parallelFor(size_t(g.nz), threads, [&](size_t k0, size_t k1, int t) {
+    double* peak = peakT[size_t(t)].data();
+    std::array<double, 3>* where = whereT[size_t(t)].data();
+    size_t* srcElem = srcT[size_t(t)].data();
     std::vector<double> v0(nf);
-    for (int k = 0; k < g.nz; ++k)
+    std::vector<char> act(nf);
+    for (int k = int(k0); k < int(k1); ++k)
         for (int j = 0; j < g.ny; ++j)
             for (int i = 0; i < g.nx; ++i) {
                 const size_t e = g.elem(i, j, k);
                 bool any = false;
-                for (int f = 0; f < nf; ++f) { v0[f] = value(e, f); any = any || v0[f] > 0; }
+                for (int f = 0; f < nf; ++f) {
+                    v0[f] = value(e, f);
+                    act[f] = v0[f] > 0 && !(skip && skip(e, f));
+                    any = any || act[f];
+                }
                 if (!any) continue;
-                if (skip && (*skip)[e]) continue;
                 const double c[3] = {g.origin[0] + (i + 0.5) * g.h, g.origin[1] + (j + 0.5) * g.h, g.origin[2] + (k + 0.5) * g.h};
                 for (int f = 0; f < nf; ++f)
-                    if (v0[f] > peak[f]) { peak[f] = v0[f]; where[f] = {c[0], c[1], c[2]}; srcElem[f] = e; }
+                    if (act[f] && v0[f] > peak[f]) { peak[f] = v0[f]; where[f] = {c[0], c[1], c[2]}; srcElem[f] = e; }
                 double q[3], d;
                 if (!md.closest(c, opt.dMax * g.h, q, &d) || d < 1e-9 * g.h || d < opt.dMin * g.h) continue;
                 // Unit vector from the surface point to the voxel centre. It points into the material
@@ -191,7 +215,7 @@ void surfacePeakStressMulti(const Grid& g, const TriMesh& surface, int nf, const
                 stencil(pin, sIn); stencil(pout, sOut);
                 bool have2 = false;
                 for (int f = 0; f < nf; ++f) {
-                    if (!(v0[f] > 0)) continue;
+                    if (!act[f]) continue;
                     double wIn, wOut;
                     const double vIn = sample(sIn, f, wIn), vOut = sample(sOut, f, wOut);
                     double v1, dist, sgn;
@@ -213,6 +237,14 @@ void surfacePeakStressMulti(const Grid& g, const TriMesh& surface, int nf, const
                     vs = std::clamp(vs, 0.0, 2.0 * v0[f]);
                     if (vs > peak[f]) { peak[f] = vs; where[f] = {q[0], q[1], q[2]}; srcElem[f] = e; }
                 }
+            }
+    });
+    for (int t = 0; t < threads; ++t)
+        for (int f = 0; f < nf; ++f)
+            if (peakT[size_t(t)][size_t(f)] > peakOut[f]) {
+                peakOut[f] = peakT[size_t(t)][size_t(f)];
+                whereOut[f] = whereT[size_t(t)][size_t(f)];
+                srcOut[f] = srcT[size_t(t)][size_t(f)];
             }
 }
 
@@ -418,6 +450,16 @@ const LayerStrength* layerStrengthFor(const std::vector<LayerStrength>& ls, cons
 VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, const TriMesh& mesh, const Analysis& field, double requiredSF) {
     VerifyReport r;
     const Grid& g = problem.grid;
+    // TOPOPT_PROFILE=1: where the verification time goes (stderr).
+    static const bool profile = std::getenv("TOPOPT_PROFILE") != nullptr;
+    auto clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double tp = clock();
+    auto lap = [&](const char* what) {
+        if (!profile) return;
+        const double t = clock();
+        std::fprintf(stderr, "[verify] %s %.2f s\n", what, t - tp);
+        tp = t;
+    };
     r.openEdges = mesh.countOpenEdges();
     r.triangles = mesh.tris.size();
     r.meshVolume = mesh.signedVolume();
@@ -427,7 +469,9 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
     // Partial-volume model of the final part: stiffness proportional to the fraction of each
     // voxel inside the mesh. Voxels of the original model stay in the system (as void where the
     // mesh has no material) so that every support and load node keeps its meaning.
+    lap("mesh checks");
     const std::vector<float> fill = voxelFill(mesh, g);
+    lap("voxel fill");
     Problem p = problem;
     for (size_t e = 0; e < fill.size(); ++e) {
         if (fill[e] > 0 || problem.cls[e] != Outside) p.cls[e] = Design;
@@ -438,6 +482,7 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
     s.stressConstraint = false;
     // SIMP exponent 1: the modulus is linear in the fill fraction.
     r.meshAnalysis = analyzeDensity(p, s, fill, 1.0, 0.5, problem.material.layerAware());
+    lap("analysis (solves)");
 
     const size_t nc = problem.cases.size();
     auto pct = [](double a, double b) { return b != 0 ? 100.0 * (a - b) / b : 0.0; };
@@ -459,10 +504,31 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
         r.stressChangePct.push_back(pct(m.maxVonMises, f.maxVonMises));
         r.stressP999Field.push_back(f.p999VonMises); r.stressP999Mesh.push_back(m.p999VonMises);
         r.stressP999ChangePct.push_back(pct(m.p999VonMises, f.p999VonMises));
-        if (!m.enabled) continue;
-        r.surfaceStress[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, r.surfaceStressAt[i].data());
-        r.surfaceStressFree[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, r.surfaceStressFreeAt[i].data(), &keepSolid);
-        r.surfaceStressAway[i] = surfacePeakStress(g, mesh, r.meshAnalysis.vonMises[i], {}, r.surfaceStressAwayAt[i].data(), &bcMask);
+    }
+    // Surface peaks of every enabled case, all voxels / without keep-solid voxels / away from
+    // supports and loads: one scan with 3 fields per case (the closest-point queries are shared).
+    {
+        std::vector<size_t> on;
+        for (size_t i = 0; i < nc; ++i) if (r.meshAnalysis.cases[i].enabled) on.push_back(i);
+        const int nf = int(3 * on.size());
+        std::vector<double> peak(static_cast<size_t>(nf));
+        std::vector<std::array<double, 3>> at(static_cast<size_t>(nf));
+        std::vector<size_t> src(static_cast<size_t>(nf));
+        const std::function<double(size_t, int)> value = [&](size_t e, int f) { return double(r.meshAnalysis.vonMises[on[size_t(f / 3)]][e]); };
+        const std::function<bool(size_t, int)> skip = [&](size_t e, int f) { return f % 3 == 1 ? keepSolid[e] != 0 : f % 3 == 2 ? bcMask[e] != 0 : false; };
+        if (nf > 0) surfacePeakStressMulti(g, mesh, nf, value, {}, skip, peak.data(), at.data(), src.data());
+        for (size_t a = 0; a < on.size(); ++a) {
+            const size_t i = on[a];
+            r.surfaceStress[i] = peak[3 * a];
+            r.surfaceStressFree[i] = peak[3 * a + 1];
+            r.surfaceStressAway[i] = peak[3 * a + 2];
+            if (r.surfaceStress[i] > 0) r.surfaceStressAt[i] = at[3 * a];
+            if (r.surfaceStressFree[i] > 0) r.surfaceStressFreeAt[i] = at[3 * a + 1];
+            if (r.surfaceStressAway[i] > 0) r.surfaceStressAwayAt[i] = at[3 * a + 2];
+        }
+    }
+    for (size_t i = 0; i < nc; ++i) {
+        if (!r.meshAnalysis.cases[i].enabled) continue;
         if (problem.material.yield > 0 && r.surfaceStress[i] > 0) {
             const double sf = problem.material.yield / r.surfaceStress[i];
             r.surfaceMinSafetyFactor = r.surfaceMinSafetyFactor == 0 ? sf : std::min(r.surfaceMinSafetyFactor, sf);
@@ -472,10 +538,14 @@ VerifyReport verifyExport(const Problem& problem, const OptSettings& settings, c
             r.surfaceMinSafetyFactorAway = r.surfaceMinSafetyFactorAway == 0 ? sf : std::min(r.surfaceMinSafetyFactorAway, sf);
         }
     }
+    lap("surface stress");
     if (problem.material.layerAware()) r.layer = layerStrength(problem, mesh, r.meshAnalysis, bcMask);
+    lap("layer strength");
     r.printed = printedVolume(mesh, {problem.material.printWall, problem.material.printInfill});
+    lap("printed mass");
     const double req = requiredSF > 0 ? requiredSF : settings.safetyFactor > 0 ? settings.safetyFactor : 2.0;
     r.print = choosePrintOrientations(problem, mesh, r.meshAnalysis, bcMask, req, r.surfaceMinSafetyFactorAway);
+    lap("print orientations");
     if (!r.print.layerAware) {
         // Isotropic: where the part breaks is the peak away from supports and loads.
         int gov = -1;

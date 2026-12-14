@@ -285,6 +285,7 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
         if (modulusFresh) { solver_->setup(); modulusFresh = false; }
         res.stats[i] = solver_->solve(f_[i].data(), u_[i].data());
         res.pcgIters += res.stats[i].iters;
+        res.solveSeconds += res.stats[i].seconds;
         res.compliance[i] = dot(3 * nn_, f_[i].data(), u_[i].data());
         res.objective += lc.weight * res.compliance[i];
         if (!lc.dispLimits.empty()) {
@@ -301,6 +302,7 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
                 rhs_.upload(dofsToStored(w));
                 const SolveStats sa = solver_->solve(rhs_.data(), lamD_[i][k].data());
                 res.pcgIters += sa.iters;
+                res.solveSeconds += sa.seconds;
                 elementBilinear(dims_, lamD_[i][k].data(), u_[i].data(), tmp_.data());
                 fill(ne_, 0, gD_.data());
                 accumulateComplianceSens(ne_, cls_.data(), xPhys_.data(), tmp_.data(), E0H, EminH, real(penal), real(1), fillPtr(), gD_.data());
@@ -320,7 +322,11 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
                 deviceCopy(dcCase_[i].data(), tmp_.data(), ne_ * sizeof(real));
             }
         }
-        if (set_.bucklingFactor > 0 && bucklingOn_) evaluateBuckling(i, penal, beta, wantGrad, res);
+        if (set_.bucklingFactor > 0 && bucklingOn_) {
+            const auto tb = std::chrono::steady_clock::now();
+            evaluateBuckling(i, penal, beta, wantGrad, res);
+            res.bucklingSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count();
+        }
         if (set_.stressConstraint) {
             // Relaxed von Mises, its p-norm (host, double, scaled by the maximum so large exponents cannot overflow) ...
             stressRelaxed(dims_, g.h, lameL, lameM, set_.stressQ, cls_.data(), set_.stressExcludeSolid, u_[i].data(), xPhys_.data(), fillPtr(), sig_.data());
@@ -338,6 +344,7 @@ EvalResult Pipeline::evaluate(double penal, double beta, bool wantGrad) {
                 stressAdjointLoad(dims_, g.h, lameL, lameM, set_.stressQ, set_.stressP, PN, u_[i].data(), xPhys_.data(), sig_.data(), rhs_.data());
                 const SolveStats sa = solver_->solve(rhs_.data(), lam_[i].data());
                 res.pcgIters += sa.iters;
+                res.solveSeconds += sa.seconds;
                 elementBilinear(dims_, lam_[i].data(), u_[i].data(), tmp_.data());
                 stressSensitivity(ne_, cls_.data(), xPhys_.data(), sig_.data(), tmp_.data(), PN, set_.stressP, set_.stressQ, E0H, EminH, real(penal), fillPtr(), gS_.data());
                 chainToTilde(gS_.data(), beta, true, etaFE());

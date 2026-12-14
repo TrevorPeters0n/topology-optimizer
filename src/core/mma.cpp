@@ -90,7 +90,6 @@ void MMA::subsolve(const std::vector<double>& alfa, const std::vector<double>& b
                    const std::vector<double>& q0, const std::vector<std::vector<double>>& P,
                    const std::vector<std::vector<double>>& Q, const std::vector<double>& b, std::vector<double>& x) {
     const int n = n_, m = m_;
-    const double epsimin = 1e-7;
     const std::vector<double>& low = low_;
     const std::vector<double>& upp = upp_;
     const double c = cPenalty, d = dPenalty;
@@ -152,7 +151,7 @@ void MMA::subsolve(const std::vector<double>& alfa, const std::vector<double>& b
     while (epsi > epsimin) {
         double resNorm = residual(epsi, resMax);
         int ittt = 0;
-        while (resMax > 0.9 * epsi && ittt < 200) {
+        while (resMax > residualFactor * epsi && ittt < 200) {
             ++ittt;
             // Newton direction (x, xsi, eta, y, mu, s eliminated -> (m+1) x (m+1) system in lam, z).
             for (auto& a : acc) a.reset(m);
